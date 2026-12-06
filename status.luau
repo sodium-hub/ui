@@ -1,43 +1,2167 @@
--- "Online" (Green) | "Update" (Orange) | "Risk" (Red)
-return {
-    {
-        Name = "Anime Legacy Simulator",
-        Status = "Online",
-        Icon = "https://www.roblox.com/games/106198175232796/Anime-Legacy-Simulator",
-    },
-    {
-        Name = "Anime Dice",
-        Status = "Online",
-        Icon = "https://www.roblox.com/games/113290951185459/Anime-Dice",
-    },
-    {
-        Name = "+1 Loot To Forge",
-        Status = "Online",
-        Icon = "https://www.roblox.com/games/118805555015549/1-Loot-To-Forge",
-    },
-    {
-        Name = "Ride A Pet",
-        Status = "Update",
-        Icon = "https://www.roblox.com/games/124216119978534/Ride-A-Pet",
-    },
-    {
-        Name = "Build A Boat",
-        Status = "Online",
-        Icon = "https://www.roblox.com/games/537413528/Build-A-Boat-For-Treasure",
-    },
-    {
-        Name = "Untitled boxing game",
-        Status = "Online",
-        Icon = "https://www.roblox.com/games/13621938427/STREET-FIGHTER-6-x-UBG",
-    },
-    {
-        Name = "Anime Zero",
-        Status = "Online",
-        Icon = "https://www.roblox.com/games/114574503491412/Anime-Zero",
-    },
-    {
-        Name = "AnimeVerse Card Farm",
-        Status = "Online",
-        Icon = "https://www.roblox.com/games/122649989234281/AnimeVerse-Card-Farm",
-    },
+--[[
+    Saimai Town — Cri 100% (1-Button) + Native Lunge + Fast Recover + Anti-Emo 100%
+    Target PlaceId: 94073499984480
+    ClientGuard-Safe Architecture:
+      - ZERO Tweens, ZERO fake velocity/CFrame hijacks, NEVER modifies WalkSpeed/HipHeight/Sizes.
+      - Manual-Click Safe: `__namecall` preserves `getnamecallmethod()` via `setnamecallmethod`.
+      - 4 Clean Controls:
+        1) 🎯 Cri 100% (All-in-One): Zero-miss `batHeadCrit` (up to 8 checks), target/camLook snap,
+           head-only `meleeContact` block (still breaks heals), 360° grace & swing `SaimaiFaceOrient`.
+        2) 🚀 พุ่งเนียน (ใช้ระบบเกมล้วน): Adaptive native lunge (`5.2..13.5m` Run-Lunge,
+           `13.5..22m` M180/180 spin-dash + `spinBoostEngage`/`retargetBoost` -> `retargetHoming`),
+           letting `Client_SaimaiCamera`'s native homing engine handle all movement cleanly.
+        3) ⚡ รีตัวไว: Instant `stunRecover`, skip `"landAnim"`, ragdoll stand-up reset, auto-revive.
+        4) 😈 กัน Emo 100%: 22m `SaimaiAiming` stagger shield, face Knife stalkers, Knife dodge/hop.
+]]
+
+if type(_G.__SM_CritCleanup) == "function" then
+    pcall(_G.__SM_CritCleanup)
+end
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+
+local LocalPlayer = Players.LocalPlayer
+if not LocalPlayer then
+    Players:GetPropertyChangedSignal("LocalPlayer"):Wait()
+    LocalPlayer = Players.LocalPlayer
+end
+
+local PlayerGui = LocalPlayer:WaitForChild("PlayerGui", 15)
+local CombatRemote = ReplicatedStorage:WaitForChild("CombatRemote", 15)
+local DeathRemote = ReplicatedStorage:FindFirstChild("SaimaiDeathRemote")
+if not CombatRemote then
+    warn("[Saimai Cri100] Missing CombatRemote")
+    return
+end
+
+local VEC_ZERO = Vector3.zero
+local VEC_FWD = Vector3.new(0, 0, -1)
+local SAFE_ZONE_RAD_SQ = 220 * 220
+
+local hasSetIdentity = (type(setthreadidentity) == "function")
+local function safeIdentity()
+    if hasSetIdentity then
+        pcall(setthreadidentity, 8)
+    end
+end
+
+local function getUiRoot()
+    safeIdentity()
+    local okCg, cg = pcall(function() return game:GetService("CoreGui") end)
+    if okCg and cg then
+        return cg
+    end
+    if type(gethui) == "function" then
+        local okHui, hui = pcall(gethui)
+        if okHui and hui then
+            return hui
+        end
+    end
+    return PlayerGui
+end
+
+local uiRoot = getUiRoot()
+if not uiRoot then
+    warn("[Saimai Cri100] Missing UI root")
+    return
+end
+
+local realFireServer = CombatRemote.FireServer
+local realDeathFire = DeathRemote and DeathRemote.FireServer or nil
+
+-- ============================================================================
+-- Configuration & Live State
+-- ============================================================================
+local active = true
+local connections = {}
+local oldNamecall = nil
+local hookWrapper = nil
+local hookInstalled = false
+local RENDER_BIND_NAME = "SM_Cri100EmoBind"
+
+local RANGE_PRESETS = { 8, 15, 22 }
+local FRONT_CONE_DOT = 0.173648 -- SaimaiCamera.luau checkLiveBatHeadCrit (cos ~80 deg)
+
+local state = {
+    -- Master switches (Cri 100% 1-Button + Native Game Lunge + Fast Recover + Anti-Emo 100%)
+    critEnabled = true,       -- All-in-one Cri 100% (retarget + 8-check crit + headOnly + 360° + swing steer)
+    nativeDash = true,        -- Pure native game lunge (BatRunAttack / M180 / spinBoostEngage / retargetBoost)
+    fastRecover = true,       -- Instant stunRecover + landAnim skip + ragdoll snap + auto-revive
+    antiEmo = true,           -- 5-Layer Anti-Emo 100% (AimGuard + Anti-Backstab + Knife Dodge/Hop + Exec Cancel)
+
+    showHighlight = true,
+    rangeIdx = 3,             -- 1=8m, 2=15m, 3=22m
+    minimized = false,
+
+    critsLanded = 0,
+    bodyLanded = 0,
+    swingsTracked = 0,
+    dashesTriggered = 0,
+    fastRecovers = 0,
+    emosBlocked = 0,
 }
+
+local swingState = {
+    active = false,
+    clip = "",
+    startT = 0,
+    dur = 0.6,
+    homingDur = 0.3,
+    earliestCritT = 0.05,
+    bodyFallbackT = 0.48,
+    maxCritRange = 5.8,
+    target = nil,
+    critSent = false,
+    meleeSent = false,
+    critAttempts = 0,
+    lastCritFireT = 0,
+    lastFireDist = math.huge,
+    lastFireInCone = false,
+    critConfirmed = false,
+    critCounted = false,
+    bodyCounted = false,
+    actionBusyUntil = 0,
+}
+
+local emoDefenseState = {
+    knifeAttacker = nil,
+    knifeThreatUntil = 0,
+    lastDodgeT = 0,
+    holdingDodge = false,
+    holdSide = "L",
+    lastJumpT = 0,
+    lastStancePushT = 0,
+    lastEmoCountT = 0,
+}
+
+local deathState = {
+    isDead = (LocalPlayer:GetAttribute("SaimaiDead") == true),
+    reviveReadyAt = 0,
+    reviveSent = false,
+    beingRevived = false,
+    matchBlocked = false,
+    lastClearPedT = 0,
+    listenerBound = false,
+}
+
+local lastStunRecoverT = 0
+local lastManualClickT = 0
+local currentTargetInfo = nil
+local nearestThreatDist = math.huge
+local nearestKnifeInfo = nil
+local currentHighlight = nil
+local currentHighlightTarget = nil
+local currentHighlightInRange = nil
+local orientMode = "none" -- "none" | "crit" | "antiEmo"
+local lastSteppedT = os.clock()
+
+local enemyList = {}
+local enemyByModel = {}
+local playerCache = {}
+local registryConns = {}
+local scanBestBuf = {}
+local scanKnifeBuf = {}
+local critCandBuf = {}
+
+local function trackConn(c)
+    if c then
+        table.insert(connections, c)
+    end
+    return c
+end
+
+local function getLockRange()
+    return RANGE_PRESETS[state.rangeIdx] or 22
+end
+
+-- ============================================================================
+-- Event-Driven LocalPlayer, Character & Enemy Registry (Zero Per-Frame Scans)
+-- ============================================================================
+local myCache = {
+    char = nil,
+    hrp = nil,
+    hum = nil,
+    fo = nil,
+    weapon = tostring(LocalPlayer:GetAttribute("SaimaiWeapon") or "fist"),
+    dead = (LocalPlayer:GetAttribute("SaimaiDead") == true),
+    inLobby = (LocalPlayer:GetAttribute("SaimaiInLobby") == true),
+    relaxSafe = (LocalPlayer:GetAttribute("SaimaiRelaxSafe") == true),
+    safe5v5 = (LocalPlayer:GetAttribute("Saimai5v5Safe") == true),
+    matchId = LocalPlayer:GetAttribute("Saimai5v5MatchId"),
+    team = LocalPlayer:GetAttribute("Saimai5v5Team"),
+    stamina = tonumber(LocalPlayer:GetAttribute("Stamina") or 100) or 100,
+    menuOpen = false,
+    ragdoll = false,
+    carried = false,
+    healing = false,
+    healFreeMove = false,
+    reviving = false,
+    aiming = false,
+    textBoxFocused = (UserInputService:GetFocusedTextBox() ~= nil),
+}
+
+local function recomputeMyMenuOpen()
+    myCache.menuOpen = (LocalPlayer:GetAttribute("SaimaiInventoryOpen") == true
+        or LocalPlayer:GetAttribute("RainbowMenuOpen") == true
+        or LocalPlayer:GetAttribute("SaimaiAdminOpen") == true
+        or LocalPlayer:GetAttribute("SaimaiRoomBrowserOpen") == true
+        or LocalPlayer:GetAttribute("Saimai5v5MenuOpen") == true
+        or LocalPlayer:GetAttribute("SaimaiDressingOpen") == true
+        or LocalPlayer:GetAttribute("SaimaiAnimBrowserOpen") == true)
+end
+recomputeMyMenuOpen()
+
+trackConn(UserInputService.TextBoxFocused:Connect(function()
+    myCache.textBoxFocused = true
+end))
+trackConn(UserInputService.TextBoxFocusReleased:Connect(function()
+    myCache.textBoxFocused = (UserInputService:GetFocusedTextBox() ~= nil)
+end))
+
+trackConn(LocalPlayer.AttributeChanged:Connect(function(attr)
+    if attr == "SaimaiWeapon" then
+        myCache.weapon = tostring(LocalPlayer:GetAttribute("SaimaiWeapon") or "fist")
+    elseif attr == "SaimaiDead" then
+        myCache.dead = (LocalPlayer:GetAttribute("SaimaiDead") == true)
+    elseif attr == "SaimaiInLobby" then
+        myCache.inLobby = (LocalPlayer:GetAttribute("SaimaiInLobby") == true)
+    elseif attr == "SaimaiRelaxSafe" then
+        myCache.relaxSafe = (LocalPlayer:GetAttribute("SaimaiRelaxSafe") == true)
+    elseif attr == "Saimai5v5Safe" then
+        myCache.safe5v5 = (LocalPlayer:GetAttribute("Saimai5v5Safe") == true)
+    elseif attr == "Saimai5v5MatchId" then
+        myCache.matchId = LocalPlayer:GetAttribute("Saimai5v5MatchId")
+    elseif attr == "Saimai5v5Team" then
+        myCache.team = LocalPlayer:GetAttribute("Saimai5v5Team")
+    elseif attr == "Stamina" then
+        myCache.stamina = tonumber(LocalPlayer:GetAttribute("Stamina") or 100) or 100
+    elseif attr == "SaimaiInventoryOpen" or attr == "RainbowMenuOpen" or attr == "SaimaiAdminOpen"
+        or attr == "SaimaiRoomBrowserOpen" or attr == "Saimai5v5MenuOpen"
+        or attr == "SaimaiDressingOpen" or attr == "SaimaiAnimBrowserOpen" then
+        recomputeMyMenuOpen()
+    end
+end))
+
+local myCharConns = {}
+local function clearMyCharConns()
+    for i = #myCharConns, 1, -1 do
+        local c = myCharConns[i]
+        myCharConns[i] = nil
+        pcall(function() c:Disconnect() end)
+    end
+end
+
+local function bindMyHRP(hrp)
+    myCache.hrp = hrp
+    myCache.fo = hrp and hrp:FindFirstChild("SaimaiFaceOrient") or nil
+    if not hrp then return end
+    table.insert(myCharConns, hrp.ChildAdded:Connect(function(ch)
+        if ch.Name == "SaimaiFaceOrient" then
+            myCache.fo = ch
+        end
+    end))
+    table.insert(myCharConns, hrp.ChildRemoved:Connect(function(ch)
+        if ch == myCache.fo then
+            myCache.fo = nil
+        end
+    end))
+end
+
+local function bindMyChar(ch)
+    clearMyCharConns()
+    myCache.char = ch
+    myCache.hrp = nil
+    myCache.hum = nil
+    myCache.fo = nil
+    myCache.ragdoll = false
+    myCache.carried = false
+    myCache.healing = false
+    myCache.healFreeMove = false
+    myCache.reviving = false
+    myCache.aiming = false
+    if not ch then return end
+
+    myCache.hum = ch:FindFirstChildOfClass("Humanoid")
+    bindMyHRP(ch:FindFirstChild("HumanoidRootPart"))
+    myCache.ragdoll = (ch:GetAttribute("SaimaiRagdoll") == true)
+    myCache.carried = (ch:GetAttribute("SaimaiCarried") == true)
+    myCache.healing = (ch:GetAttribute("SaimaiHealing") == true)
+    myCache.healFreeMove = (ch:GetAttribute("SaimaiHealFreeMove") == true)
+    myCache.reviving = (ch:GetAttribute("SaimaiReviving") == true)
+    myCache.aiming = (ch:GetAttribute("SaimaiAiming") == true)
+
+    table.insert(myCharConns, ch.ChildAdded:Connect(function(child)
+        if child.Name == "HumanoidRootPart" then
+            bindMyHRP(child)
+        elseif child:IsA("Humanoid") then
+            myCache.hum = child
+        end
+    end))
+    table.insert(myCharConns, ch.ChildRemoved:Connect(function(child)
+        if child == myCache.hrp then
+            myCache.hrp = nil
+            myCache.fo = nil
+        elseif child == myCache.hum then
+            myCache.hum = nil
+        end
+    end))
+    table.insert(myCharConns, ch.AttributeChanged:Connect(function(attr)
+        if attr == "SaimaiRagdoll" then
+            myCache.ragdoll = (ch:GetAttribute("SaimaiRagdoll") == true)
+        elseif attr == "SaimaiCarried" then
+            myCache.carried = (ch:GetAttribute("SaimaiCarried") == true)
+        elseif attr == "SaimaiHealing" then
+            myCache.healing = (ch:GetAttribute("SaimaiHealing") == true)
+        elseif attr == "SaimaiHealFreeMove" then
+            myCache.healFreeMove = (ch:GetAttribute("SaimaiHealFreeMove") == true)
+        elseif attr == "SaimaiReviving" then
+            myCache.reviving = (ch:GetAttribute("SaimaiReviving") == true)
+        elseif attr == "SaimaiAiming" then
+            myCache.aiming = (ch:GetAttribute("SaimaiAiming") == true)
+        end
+    end))
+end
+
+bindMyChar(LocalPlayer.Character)
+
+local function isMenuOrBusy()
+    if myCache.textBoxFocused or myCache.dead or myCache.inLobby or myCache.menuOpen then
+        return true
+    end
+    local ch = myCache.char
+    if not ch or ch.Parent == nil then
+        return true
+    end
+    if myCache.ragdoll or myCache.carried or (myCache.healing and not myCache.healFreeMove) or myCache.reviving then
+        return true
+    end
+    local hum = myCache.hum
+    if not hum or hum.Health <= 0 then
+        return true
+    end
+    return false
+end
+
+local function isRelaxSafeNow()
+    if myCache.relaxSafe or myCache.safe5v5 then
+        return true
+    end
+    local hrp = myCache.hrp
+    if hrp then
+        local p = hrp.Position
+        local dx = p.X - 0
+        local dz = p.Z - 6000
+        if (dx * dx + dz * dz) < SAFE_ZONE_RAD_SQ then
+            return true
+        end
+    end
+    return false
+end
+
+local function isAirborneNow()
+    local hum = myCache.hum
+    if not hum then return false end
+    local st = hum:GetState()
+    if st == Enum.HumanoidStateType.Jumping or st == Enum.HumanoidStateType.Freefall or hum.Jump then
+        return true
+    end
+    local hrp = myCache.hrp
+    if hrp and hum.FloorMaterial == Enum.Material.Air and math.abs(hrp.AssemblyLinearVelocity.Y) > 2.5 then
+        return true
+    end
+    return false
+end
+
+local function removeEnemyModel(model)
+    local idx = enemyByModel[model]
+    if not idx then return end
+    local entry = enemyList[idx]
+    local lastIdx = #enemyList
+    if idx ~= lastIdx then
+        local moved = enemyList[lastIdx]
+        enemyList[idx] = moved
+        enemyByModel[moved.model] = idx
+    end
+    enemyList[lastIdx] = nil
+    enemyByModel[model] = nil
+
+    if entry and entry.conns then
+        for i = #entry.conns, 1, -1 do
+            pcall(function() entry.conns[i]:Disconnect() end)
+            entry.conns[i] = nil
+        end
+    end
+end
+
+local function registerEnemyModel(model, plr)
+    if not model or model == LocalPlayer.Character or typeof(model) ~= "Instance" or not model:IsA("Model") then
+        return nil
+    end
+    local existingIdx = enemyByModel[model]
+    if existingIdx then
+        local e = enemyList[existingIdx]
+        if plr and not e.plr then
+            e.plr = plr
+            e.plrState = playerCache[plr]
+        end
+        return e
+    end
+
+    local conns = {}
+    local entry = {
+        model = model,
+        plr = plr,
+        plrState = plr and playerCache[plr] or nil,
+        hrp = model:FindFirstChild("HumanoidRootPart"),
+        head = model:FindFirstChild("Head"),
+        hum = model:FindFirstChildOfClass("Humanoid"),
+        hasKnifePart = (model:FindFirstChild("SaimaiKnife") ~= nil),
+        safe5v5 = (model:GetAttribute("Saimai5v5Safe") == true),
+        relaxSafe = (model:GetAttribute("SaimaiRelaxSafe") == true),
+        spawnProt = (model:GetAttribute("SaimaiSpawnProtected") == true),
+        dead = (model:GetAttribute("SaimaiDead") == true),
+        healing = (model:GetAttribute("SaimaiHealing") == true),
+        healFreeMove = (model:GetAttribute("SaimaiHealFreeMove") == true),
+        reviving = (model:GetAttribute("SaimaiReviving") == true),
+        ragdoll = (model:GetAttribute("SaimaiRagdoll") == true),
+        conns = conns,
+    }
+
+    table.insert(conns, model.ChildAdded:Connect(function(ch)
+        local n = ch.Name
+        if n == "HumanoidRootPart" then
+            entry.hrp = ch
+        elseif n == "Head" then
+            entry.head = ch
+        elseif n == "SaimaiKnife" then
+            entry.hasKnifePart = true
+        elseif ch:IsA("Humanoid") then
+            entry.hum = ch
+        end
+    end))
+    table.insert(conns, model.ChildRemoved:Connect(function(ch)
+        if ch == entry.hrp then
+            entry.hrp = nil
+        elseif ch == entry.head then
+            entry.head = nil
+        elseif ch == entry.hum then
+            entry.hum = nil
+        elseif ch.Name == "SaimaiKnife" then
+            entry.hasKnifePart = (model:FindFirstChild("SaimaiKnife") ~= nil)
+        end
+    end))
+    table.insert(conns, model.AttributeChanged:Connect(function(attr)
+        if attr == "Saimai5v5Safe" then
+            entry.safe5v5 = (model:GetAttribute("Saimai5v5Safe") == true)
+        elseif attr == "SaimaiRelaxSafe" then
+            entry.relaxSafe = (model:GetAttribute("SaimaiRelaxSafe") == true)
+        elseif attr == "SaimaiSpawnProtected" then
+            entry.spawnProt = (model:GetAttribute("SaimaiSpawnProtected") == true)
+        elseif attr == "SaimaiDead" then
+            entry.dead = (model:GetAttribute("SaimaiDead") == true)
+        elseif attr == "SaimaiHealing" then
+            entry.healing = (model:GetAttribute("SaimaiHealing") == true)
+        elseif attr == "SaimaiHealFreeMove" then
+            entry.healFreeMove = (model:GetAttribute("SaimaiHealFreeMove") == true)
+        elseif attr == "SaimaiReviving" then
+            entry.reviving = (model:GetAttribute("SaimaiReviving") == true)
+        elseif attr == "SaimaiRagdoll" then
+            entry.ragdoll = (model:GetAttribute("SaimaiRagdoll") == true)
+        end
+    end))
+    table.insert(conns, model.AncestryChanged:Connect(function(_, parent)
+        if not parent then
+            removeEnemyModel(model)
+        end
+    end))
+
+    local idx = #enemyList + 1
+    enemyList[idx] = entry
+    enemyByModel[model] = idx
+    return entry
+end
+
+local function ensureEnemyEntry(model)
+    local idx = enemyByModel[model]
+    if idx then return enemyList[idx] end
+    if typeof(model) ~= "Instance" or not model:IsA("Model") or model == LocalPlayer.Character then
+        return nil
+    end
+    local plr = Players:GetPlayerFromCharacter(model)
+    return registerEnemyModel(model, plr)
+end
+
+local function isEntryAlive(entry)
+    local hum = entry.hum
+    local hrp = entry.hrp
+    local head = entry.head
+    local model = entry.model
+    if not hum or not hrp or not head or hrp.Parent ~= model or head.Parent ~= model or hum.Parent ~= model then
+        return false
+    end
+    if hum.Health <= 0 then
+        return false
+    end
+    if entry.dead or entry.safe5v5 or entry.relaxSafe or entry.spawnProt then
+        return false
+    end
+    local pInfo = entry.plrState
+    if pInfo then
+        if pInfo.dead or pInfo.safe5v5 then
+            return false
+        end
+        if myCache.matchId ~= nil and myCache.team ~= nil and pInfo.matchId == myCache.matchId and pInfo.team == myCache.team then
+            return false
+        end
+    end
+    return true
+end
+
+local function isValidEnemyModel(model)
+    if not model or model == LocalPlayer.Character then
+        return false
+    end
+    local idx = enemyByModel[model]
+    if idx then
+        return isEntryAlive(enemyList[idx])
+    end
+    if typeof(model) ~= "Instance" or not model:IsA("Model") then
+        return false
+    end
+    if model:GetAttribute("Saimai5v5Safe") == true
+        or model:GetAttribute("SaimaiRelaxSafe") == true
+        or model:GetAttribute("SaimaiSpawnProtected") == true
+        or model:GetAttribute("SaimaiDead") == true then
+        return false
+    end
+    local hum = model:FindFirstChildOfClass("Humanoid")
+    local hrp = model:FindFirstChild("HumanoidRootPart")
+    local head = model:FindFirstChild("Head")
+    return hum ~= nil and hum.Health > 0 and hrp ~= nil and head ~= nil
+end
+
+local function bindPlayer(plr)
+    if plr == LocalPlayer or playerCache[plr] then return end
+    local pConns = {}
+    local pState = {
+        dead = (plr:GetAttribute("SaimaiDead") == true),
+        safe5v5 = (plr:GetAttribute("Saimai5v5Safe") == true),
+        matchId = plr:GetAttribute("Saimai5v5MatchId"),
+        team = plr:GetAttribute("Saimai5v5Team"),
+        weapon = plr:GetAttribute("SaimaiWeapon"),
+        conns = pConns,
+    }
+    playerCache[plr] = pState
+
+    table.insert(pConns, plr.AttributeChanged:Connect(function(attr)
+        if attr == "SaimaiDead" then
+            pState.dead = (plr:GetAttribute("SaimaiDead") == true)
+        elseif attr == "Saimai5v5Safe" then
+            pState.safe5v5 = (plr:GetAttribute("Saimai5v5Safe") == true)
+        elseif attr == "Saimai5v5MatchId" then
+            pState.matchId = plr:GetAttribute("Saimai5v5MatchId")
+        elseif attr == "Saimai5v5Team" then
+            pState.team = plr:GetAttribute("Saimai5v5Team")
+        elseif attr == "SaimaiWeapon" then
+            pState.weapon = plr:GetAttribute("SaimaiWeapon")
+        end
+    end))
+    table.insert(pConns, plr.CharacterAdded:Connect(function(ch)
+        registerEnemyModel(ch, plr)
+    end))
+    table.insert(pConns, plr.CharacterRemoving:Connect(function(ch)
+        removeEnemyModel(ch)
+    end))
+    if plr.Character then
+        registerEnemyModel(plr.Character, plr)
+    end
+end
+
+local function unbindPlayer(plr)
+    if plr.Character then
+        removeEnemyModel(plr.Character)
+    end
+    local pState = playerCache[plr]
+    if pState then
+        playerCache[plr] = nil
+        for i = #pState.conns, 1, -1 do
+            pcall(function() pState.conns[i]:Disconnect() end)
+            pState.conns[i] = nil
+        end
+    end
+end
+
+local function bindNpcFolder(folder)
+    if not folder then return end
+    for _, m in ipairs(folder:GetChildren()) do
+        registerEnemyModel(m, nil)
+    end
+    table.insert(registryConns, folder.ChildAdded:Connect(function(m)
+        registerEnemyModel(m, nil)
+    end))
+    table.insert(registryConns, folder.ChildRemoved:Connect(function(m)
+        removeEnemyModel(m)
+    end))
+end
+
+for _, p in ipairs(Players:GetPlayers()) do
+    bindPlayer(p)
+end
+table.insert(registryConns, Players.PlayerAdded:Connect(bindPlayer))
+table.insert(registryConns, Players.PlayerRemoving:Connect(unbindPlayer))
+
+for _, folderName in ipairs({ "SaimaiDummies", "SaimaiBots" }) do
+    local folder = workspace:FindFirstChild(folderName)
+    if folder then
+        bindNpcFolder(folder)
+    end
+end
+table.insert(registryConns, workspace.ChildAdded:Connect(function(ch)
+    if ch.Name == "SaimaiDummies" or ch.Name == "SaimaiBots" then
+        bindNpcFolder(ch)
+    end
+end))
+
+local function cleanupRegistry()
+    clearMyCharConns()
+    for i = #registryConns, 1, -1 do
+        pcall(function() registryConns[i]:Disconnect() end)
+        registryConns[i] = nil
+    end
+    for plr, _ in pairs(playerCache) do
+        unbindPlayer(plr)
+    end
+    for i = #enemyList, 1, -1 do
+        removeEnemyModel(enemyList[i].model)
+    end
+end
+
+-- Fast Zero-Allocation Geometry Builder (populates optional reuseBuf or returns fresh table)
+local function populateGeometryFromEntry(entry, myPos, tPos, dx, dz, dist, dy, outBuf)
+    local out = outBuf or {}
+    local headCF = entry.head.CFrame
+    local hlX, hlZ = headCF.LookVector.X, headCF.LookVector.Z
+    local hlMag = math.sqrt(hlX * hlX + hlZ * hlZ)
+    if hlMag < 0.001 then
+        local rCF = entry.hrp.CFrame
+        hlX, hlZ = rCF.LookVector.X, rCF.LookVector.Z
+        hlMag = math.sqrt(hlX * hlX + hlZ * hlZ)
+    end
+    local headLook = (hlMag > 0.001) and Vector3.new(hlX / hlMag, 0, hlZ / hlMag) or VEC_FWD
+    local invDist = (dist > 0.05) and (1 / dist) or 0
+    local flatDirX = (dist > 0.05) and (dx * invDist) or 0
+    local flatDirZ = (dist > 0.05) and (dz * invDist) or -1
+    local frontDot = (dist > 0.1) and (headLook.X * (-flatDirX) + headLook.Z * (-flatDirZ)) or 1
+
+    out.model = entry.model
+    out.hrp = entry.hrp
+    out.head = entry.head
+    out.hum = entry.hum
+    out.headLook = headLook
+    out.dist = dist
+    out.dy = dy
+    out.flatDirX = flatDirX
+    out.flatDirZ = flatDirZ
+    out.flatDir = (dist > 0.05) and Vector3.new(flatDirX, 0, flatDirZ) or VEC_FWD
+    out.frontDot = frontDot
+    out.inFrontCone = (dist <= 0.42) or (frontDot >= FRONT_CONE_DOT)
+    out.isHealLocked = (entry.healing and not entry.healFreeMove) or entry.reviving
+    out.isRagdolled = entry.ragdoll
+    out.hasKnife = entry.hasKnifePart or (entry.plrState ~= nil and entry.plrState.weapon == "knife")
+    return out
+end
+
+local function evaluateTargetGeometry(myHRP, model, outBuf)
+    if not myHRP or not model then return nil end
+    local entry = ensureEnemyEntry(model)
+    if not entry or not entry.hrp or not entry.head then return nil end
+    local myPos = myHRP.Position
+    local tPos = entry.hrp.Position
+    local dx = tPos.X - myPos.X
+    local dz = tPos.Z - myPos.Z
+    local dist = math.sqrt(dx * dx + dz * dz)
+    local dy = math.abs(tPos.Y - myPos.Y)
+    return populateGeometryFromEntry(entry, myPos, tPos, dx, dz, dist, dy, outBuf)
+end
+
+-- Unified Single-Pass Environment Scanner (replaces 3 separate full scans + table.sort per frame!)
+local function scanEnvironment(maxDist, preferredModel, outBestBuf, outKnifeBuf)
+    local myHRP = myCache.hrp
+    if not myHRP then
+        return nil, nil, math.huge
+    end
+    local myPos = myHRP.Position
+    local mx, my, mz = myPos.X, myPos.Y, myPos.Z
+
+    local cam = workspace.CurrentCamera
+    local camLookX, camLookZ = 0, -1
+    if cam then
+        local lv = cam.CFrame.LookVector
+        local m = math.sqrt(lv.X * lv.X + lv.Z * lv.Z)
+        if m > 0.01 then
+            camLookX, camLookZ = lv.X / m, lv.Z / m
+        end
+    end
+
+    local checkKnife = (outKnifeBuf ~= nil) or state.antiEmo
+    local scanMax = checkKnife and math.max(maxDist, 22) or maxDist
+    local scanMaxSq = scanMax * scanMax
+    local lockMaxSq = maxDist * maxDist
+
+    local bestEntry, bestPos, bestDx, bestDz, bestDist, bestDy = nil, nil, 0, 0, 0, 0
+    local bestScore = -math.huge
+
+    local knifeEntry, knifePos, knifeDx, knifeDz, knifeDy = nil, nil, 0, 0, 0
+    local knifeDist = 22.0001
+
+    local nearestThreat = math.huge
+
+    for i = 1, #enemyList do
+        local e = enemyList[i]
+        if not isEntryAlive(e) then continue end
+
+        local tPos = e.hrp.Position
+        local dy = math.abs(tPos.Y - my)
+        if dy > 5.2 then continue end
+
+        local dx = tPos.X - mx
+        local dz = tPos.Z - mz
+        local dSq = dx * dx + dz * dz
+        if dSq > scanMaxSq then continue end
+
+        local dist = math.sqrt(dSq)
+        local isHealLocked = (e.healing and not e.healFreeMove) or e.reviving
+        local isRagdolled = e.ragdoll
+        if dist < nearestThreat and not isRagdolled then
+            nearestThreat = dist
+        end
+
+        if checkKnife and dist <= knifeDist and not isRagdolled and not isHealLocked then
+            local hasKnife = e.hasKnifePart or (e.plrState ~= nil and e.plrState.weapon == "knife")
+            if hasKnife then
+                knifeDist = dist
+                knifeEntry = e
+                knifePos = tPos
+                knifeDx = dx
+                knifeDz = dz
+                knifeDy = dy
+            end
+        end
+
+        if dSq <= lockMaxSq then
+            local invDist = (dist > 0.1) and (1 / dist) or 0
+            local dirX = (dist > 0.1) and (dx * invDist) or 0
+            local dirZ = (dist > 0.1) and (dz * invDist) or -1
+            local aimDot = (dist > 0.1) and (camLookX * dirX + camLookZ * dirZ) or 1
+
+            local score = aimDot * 135 - dist * 7
+            if not isHealLocked then score += 380 end
+            if not isRagdolled then score += 260 end
+            if dist <= 5.8 then score += 190 end
+            if e.model == preferredModel then score += 210 end
+            if dist <= 0.42 then
+                score += 90
+            else
+                local hcf = e.head.CFrame
+                local hx, hz = hcf.LookVector.X, hcf.LookVector.Z
+                local hm = math.sqrt(hx * hx + hz * hz)
+                if hm > 0.001 and ((hx / hm) * (-dirX) + (hz / hm) * (-dirZ)) >= FRONT_CONE_DOT then
+                    score += 90
+                end
+            end
+
+            if score > bestScore then
+                bestScore = score
+                bestEntry = e
+                bestPos = tPos
+                bestDx = dx
+                bestDz = dz
+                bestDist = dist
+                bestDy = dy
+            end
+        end
+    end
+
+    local bestGeom = bestEntry and populateGeometryFromEntry(bestEntry, myPos, bestPos, bestDx, bestDz, bestDist, bestDy, outBestBuf) or nil
+    local knifeGeom = (outKnifeBuf and knifeEntry) and populateGeometryFromEntry(knifeEntry, myPos, knifePos, knifeDx, knifeDz, knifeDist, knifeDy, outKnifeBuf) or nil
+    return bestGeom, knifeGeom, nearestThreat
+end
+
+local function findBestTarget(maxDist, preferredModel)
+    local best = scanEnvironment(maxDist, preferredModel, nil, nil)
+    return best
+end
+
+local function findNearestKnifeThreat(maxDist)
+    local myHRP = myCache.hrp
+    if not myHRP then return nil end
+    local myPos = myHRP.Position
+    local mx, my, mz = myPos.X, myPos.Y, myPos.Z
+    local maxSq = maxDist * maxDist
+    local closestEntry, cPos, cDx, cDz, cDy = nil, nil, 0, 0, 0
+    local closestDist = maxDist + 0.0001
+
+    for i = 1, #enemyList do
+        local e = enemyList[i]
+        if not isEntryAlive(e) or e.ragdoll or (e.healing and not e.healFreeMove) or e.reviving then continue end
+        local hasKnife = e.hasKnifePart or (e.plrState ~= nil and e.plrState.weapon == "knife")
+        if not hasKnife then continue end
+        local tPos = e.hrp.Position
+        local dy = math.abs(tPos.Y - my)
+        if dy > 5.2 then continue end
+        local dx = tPos.X - mx
+        local dz = tPos.Z - mz
+        local dSq = dx * dx + dz * dz
+        if dSq <= maxSq then
+            local dist = math.sqrt(dSq)
+            if dist <= closestDist then
+                closestDist = dist
+                closestEntry = e
+                cPos = tPos
+                cDx = dx
+                cDz = dz
+                cDy = dy
+            end
+        end
+    end
+    return closestEntry and populateGeometryFromEntry(closestEntry, myPos, cPos, cDx, cDz, closestDist, cDy) or nil
+end
+
+local function findCritWindowTarget(maxCritRange, preferredModel, outBuf)
+    local myHRP = myCache.hrp
+    if not myHRP then return nil end
+    local myPos = myHRP.Position
+    local mx, my, mz = myPos.X, myPos.Y, myPos.Z
+    local maxSq = maxCritRange * maxCritRange
+
+    local bestEntry, bestPos, bestDx, bestDz, bestDist, bestDy = nil, nil, 0, 0, 0, 0
+    local bestScore = -math.huge
+
+    for i = 1, #enemyList do
+        local e = enemyList[i]
+        if not isEntryAlive(e) or e.ragdoll or (e.healing and not e.healFreeMove) or e.reviving then continue end
+        local tPos = e.hrp.Position
+        local dy = math.abs(tPos.Y - my)
+        if dy > 4.2 then continue end
+        local dx = tPos.X - mx
+        local dz = tPos.Z - mz
+        local dSq = dx * dx + dz * dz
+        if dSq > maxSq then continue end
+
+        local dist = math.sqrt(dSq)
+        local sc = -dist * 1.5
+        if e.model == preferredModel then sc += 120 end
+        if dist <= 0.42 then
+            sc += 220
+        else
+            local invD = 1 / dist
+            local hcf = e.head.CFrame
+            local hx, hz = hcf.LookVector.X, hcf.LookVector.Z
+            local hm = math.sqrt(hx * hx + hz * hz)
+            if hm > 0.001 and ((hx / hm) * (-(dx * invD)) + (hz / hm) * (-(dz * invD))) >= FRONT_CONE_DOT then
+                sc += 220
+            end
+        end
+        if sc > bestScore then
+            bestScore = sc
+            bestEntry = e
+            bestPos = tPos
+            bestDx = dx
+            bestDz = dz
+            bestDist = dist
+            bestDy = dy
+        end
+    end
+    return bestEntry and populateGeometryFromEntry(bestEntry, myPos, bestPos, bestDx, bestDz, bestDist, bestDy, outBuf) or nil
+end
+
+-- ============================================================================
+-- Visual Target Highlight (CoreGui, Dirty-Checked)
+-- ============================================================================
+local HL_GREEN_FILL = Color3.fromRGB(34, 197, 94)
+local HL_GREEN_OUTLINE = Color3.fromRGB(134, 239, 172)
+local HL_PURP_FILL = Color3.fromRGB(147, 51, 234)
+local HL_PURP_OUTLINE = Color3.fromRGB(216, 180, 254)
+
+local function clearHighlight()
+    if currentHighlight then
+        pcall(function() currentHighlight:Destroy() end)
+        currentHighlight = nil
+        currentHighlightTarget = nil
+        currentHighlightInRange = nil
+    end
+end
+
+local function updateTargetHighlight(targetInfo)
+    if not active or not state.showHighlight or not targetInfo then
+        if currentHighlight then
+            clearHighlight()
+        end
+        return
+    end
+    local model = targetInfo.model
+    local inRange = (targetInfo.dist <= 5.8)
+    if currentHighlightTarget ~= model or not currentHighlight or not currentHighlight.Parent then
+        clearHighlight()
+        safeIdentity()
+        local hl = Instance.new("Highlight")
+        hl.Name = "__SM_CritTargetHL"
+        hl.Adornee = model
+        hl.FillTransparency = 0.84
+        hl.OutlineTransparency = 0.18
+        hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+        hl.FillColor = inRange and HL_GREEN_FILL or HL_PURP_FILL
+        hl.OutlineColor = inRange and HL_GREEN_OUTLINE or HL_PURP_OUTLINE
+        hl.Parent = uiRoot
+        currentHighlight = hl
+        currentHighlightTarget = model
+        currentHighlightInRange = inRange
+        return
+    end
+
+    if currentHighlightInRange ~= inRange then
+        currentHighlightInRange = inRange
+        currentHighlight.FillColor = inRange and HL_GREEN_FILL or HL_PURP_FILL
+        currentHighlight.OutlineColor = inRange and HL_GREEN_OUTLINE or HL_PURP_OUTLINE
+    end
+end
+
+-- ============================================================================
+-- Clean 3-Control Draggable HUD (1 Button Cri 100% + Fast Recover + Anti-Emo)
+-- ============================================================================
+for _, container in ipairs({ uiRoot, PlayerGui }) do
+    if container then
+        local oldHud = container:FindFirstChild("SaimaiCritHUD")
+        if oldHud then pcall(function() oldHud:Destroy() end) end
+        local oldHl = container:FindFirstChild("__SM_CritTargetHL")
+        if oldHl then pcall(function() oldHl:Destroy() end) end
+    end
+end
+
+safeIdentity()
+
+local hudGui = Instance.new("ScreenGui")
+hudGui.Name = "SaimaiCritHUD"
+hudGui.ResetOnSpawn = false
+hudGui.IgnoreGuiInset = true
+hudGui.DisplayOrder = 990
+hudGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+hudGui.Parent = uiRoot
+
+local mainFrame = Instance.new("Frame")
+mainFrame.Name = "MainFrame"
+mainFrame.AnchorPoint = Vector2.new(1, 0)
+mainFrame.Position = UDim2.new(1, -20, 0, 74)
+mainFrame.Size = UDim2.fromOffset(330, 184)
+mainFrame.BackgroundColor3 = Color3.fromRGB(14, 11, 24)
+mainFrame.BorderSizePixel = 0
+mainFrame.Parent = hudGui
+
+Instance.new("UICorner", mainFrame).CornerRadius = UDim.new(0, 12)
+local ms = Instance.new("UIStroke")
+ms.Color = Color3.fromRGB(34, 197, 94)
+ms.Thickness = 1.2
+ms.Transparency = 0.35
+ms.Parent = mainFrame
+
+local mList = Instance.new("UIListLayout")
+mList.SortOrder = Enum.SortOrder.LayoutOrder
+mList.Parent = mainFrame
+
+local header = Instance.new("Frame")
+header.LayoutOrder = 1
+header.Size = UDim2.new(1, 0, 0, 34)
+header.BackgroundColor3 = Color3.fromRGB(24, 18, 42)
+header.BorderSizePixel = 0
+header.Parent = mainFrame
+Instance.new("UICorner", header).CornerRadius = UDim.new(0, 12)
+
+local hmask = Instance.new("Frame")
+hmask.AnchorPoint = Vector2.new(0, 1)
+hmask.Position = UDim2.new(0, 0, 1, 0)
+hmask.Size = UDim2.new(1, 0, 0, 10)
+hmask.BackgroundColor3 = Color3.fromRGB(24, 18, 42)
+hmask.BorderSizePixel = 0
+hmask.Parent = header
+
+local titleLbl = Instance.new("TextLabel")
+titleLbl.BackgroundTransparency = 1
+titleLbl.Position = UDim2.fromOffset(10, 0)
+titleLbl.Size = UDim2.new(1, -128, 1, 0)
+titleLbl.Font = Enum.Font.GothamBold
+titleLbl.Text = "🎯 Saimai · Cri 100%"
+titleLbl.TextColor3 = Color3.fromRGB(248, 240, 255)
+titleLbl.TextSize = 12
+titleLbl.TextXAlignment = Enum.TextXAlignment.Left
+titleLbl.TextTruncate = Enum.TextTruncate.AtEnd
+titleLbl.Parent = header
+
+local function makeHdrBtn(txt, rightOff, w, bg, sz)
+    local b = Instance.new("TextButton")
+    b.AnchorPoint = Vector2.new(1, 0.5)
+    b.Position = UDim2.new(1, -rightOff, 0.5, 0)
+    b.Size = UDim2.fromOffset(w, 22)
+    b.BackgroundColor3 = bg
+    b.Font = Enum.Font.GothamBold
+    b.Text = txt
+    b.TextColor3 = Color3.fromRGB(240, 236, 250)
+    b.TextSize = sz or 12
+    b.Parent = header
+    Instance.new("UICorner", b).CornerRadius = UDim.new(0, 6)
+    return b
+end
+
+local rangeHdrBtn = makeHdrBtn("22m", 83, 32, Color3.fromRGB(59, 44, 96), 10)
+local espHdrBtn = makeHdrBtn("👁", 58, 22, Color3.fromRGB(15, 118, 110), 12)
+local minBtn = makeHdrBtn("−", 33, 22, Color3.fromRGB(48, 40, 72), 12)
+local closeBtn = makeHdrBtn("×", 8, 22, Color3.fromRGB(150, 42, 62), 12)
+
+local body = Instance.new("Frame")
+body.LayoutOrder = 2
+body.Size = UDim2.new(1, 0, 0, 150)
+body.BackgroundTransparency = 1
+body.Parent = mainFrame
+
+local bPad = Instance.new("UIPadding")
+bPad.PaddingTop = UDim.new(0, 8)
+bPad.PaddingBottom = UDim.new(0, 9)
+bPad.PaddingLeft = UDim.new(0, 10)
+bPad.PaddingRight = UDim.new(0, 10)
+bPad.Parent = body
+
+local bList = Instance.new("UIListLayout")
+bList.SortOrder = Enum.SortOrder.LayoutOrder
+bList.Padding = UDim.new(0, 6)
+bList.Parent = body
+
+local targetBox = Instance.new("Frame")
+targetBox.LayoutOrder = 1
+targetBox.Size = UDim2.new(1, 0, 0, 44)
+targetBox.BackgroundColor3 = Color3.fromRGB(24, 20, 38)
+targetBox.BorderSizePixel = 0
+targetBox.Parent = body
+Instance.new("UICorner", targetBox).CornerRadius = UDim.new(0, 9)
+local targetStroke = Instance.new("UIStroke")
+targetStroke.Color = Color3.fromRGB(70, 58, 102)
+targetStroke.Thickness = 1.2
+targetStroke.Parent = targetBox
+
+local tPad = Instance.new("UIPadding")
+tPad.PaddingLeft = UDim.new(0, 9)
+tPad.PaddingRight = UDim.new(0, 9)
+tPad.PaddingTop = UDim.new(0, 5)
+tPad.PaddingBottom = UDim.new(0, 5)
+tPad.Parent = targetBox
+
+local targetMainLbl = Instance.new("TextLabel")
+targetMainLbl.Size = UDim2.new(1, 0, 0, 18)
+targetMainLbl.BackgroundTransparency = 1
+targetMainLbl.Font = Enum.Font.GothamBold
+targetMainLbl.Text = "🔎 ไม่มีเป้าหมายในระยะ"
+targetMainLbl.TextColor3 = Color3.fromRGB(238, 232, 252)
+targetMainLbl.TextSize = 12
+targetMainLbl.TextXAlignment = Enum.TextXAlignment.Left
+targetMainLbl.TextTruncate = Enum.TextTruncate.AtEnd
+targetMainLbl.Parent = targetBox
+
+local targetSubLbl = Instance.new("TextLabel")
+targetSubLbl.Position = UDim2.fromOffset(0, 18)
+targetSubLbl.Size = UDim2.new(1, 0, 0, 16)
+targetSubLbl.BackgroundTransparency = 1
+targetSubLbl.Font = Enum.Font.Gotham
+targetSubLbl.Text = "Cri 100% + รีตัวไว + กัน Emo 100%"
+targetSubLbl.TextColor3 = Color3.fromRGB(172, 160, 205)
+targetSubLbl.TextSize = 10
+targetSubLbl.TextXAlignment = Enum.TextXAlignment.Left
+targetSubLbl.TextTruncate = Enum.TextTruncate.AtEnd
+targetSubLbl.Parent = targetBox
+
+-- 2x2 Clean Button Grid (Cri 100% + Native Lunge + Fast Recover + Anti-Emo 100%)
+local gridFrame = Instance.new("Frame")
+gridFrame.LayoutOrder = 2
+gridFrame.Size = UDim2.new(1, 0, 0, 61)
+gridFrame.BackgroundTransparency = 1
+gridFrame.Parent = body
+
+local gLayout = Instance.new("UIGridLayout")
+gLayout.CellSize = UDim2.new(0.5, -3, 0, 28)
+gLayout.CellPadding = UDim2.fromOffset(6, 5)
+gLayout.SortOrder = Enum.SortOrder.LayoutOrder
+gLayout.Parent = gridFrame
+
+local function makeGridBtn(order, text)
+    local b = Instance.new("TextButton")
+    b.LayoutOrder = order
+    b.BackgroundColor3 = Color3.fromRGB(36, 31, 56)
+    b.AutoButtonColor = true
+    b.Font = Enum.Font.GothamBold
+    b.Text = text
+    b.TextColor3 = Color3.fromRGB(255, 255, 255)
+    b.TextSize = 10
+    b.Parent = gridFrame
+    Instance.new("UICorner", b).CornerRadius = UDim.new(0, 7)
+    return b
+end
+
+local criBtn = makeGridBtn(1, "🎯 Cri 100%: ON")
+local dashBtn = makeGridBtn(2, "🚀 พุ่งเนียน: ON")
+local recoverBtn = makeGridBtn(3, "⚡ รีตัวไว: ON")
+local antiEmoBtn = makeGridBtn(4, "😈 กัน Emo 100%: ON")
+
+local footerLbl = Instance.new("TextLabel")
+footerLbl.LayoutOrder = 3
+footerLbl.Size = UDim2.new(1, 0, 0, 16)
+footerLbl.BackgroundTransparency = 1
+footerLbl.Font = Enum.Font.GothamMedium
+footerLbl.Text = "คริ: 0/0 | พุ่ง: 0 | รีไว: 0 | กันEmo: 0"
+footerLbl.TextColor3 = Color3.fromRGB(168, 156, 204)
+footerLbl.TextSize = 10
+footerLbl.TextXAlignment = Enum.TextXAlignment.Left
+footerLbl.TextTruncate = Enum.TextTruncate.AtEnd
+footerLbl.Parent = body
+
+-- Dragging
+do
+    local dragging = false
+    local dragStart, startPos
+    trackConn(header.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            dragStart = input.Position
+            startPos = mainFrame.Position
+        end
+    end))
+    trackConn(UserInputService.InputChanged:Connect(function(input)
+        if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+            local delta = input.Position - dragStart
+            mainFrame.Position = UDim2.new(
+                startPos.X.Scale,
+                startPos.X.Offset + delta.X,
+                startPos.Y.Scale,
+                startPos.Y.Offset + delta.Y
+            )
+        end
+    end))
+    trackConn(UserInputService.InputEnded:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = false
+        end
+    end))
+end
+
+local CLR_ON_CRI = Color3.fromRGB(22, 163, 74)
+local CLR_ON_DASH = Color3.fromRGB(79, 70, 229)
+local CLR_ON_REC = Color3.fromRGB(13, 148, 136)
+local CLR_ON_EMO = Color3.fromRGB(147, 51, 234)
+local CLR_OFF_BG = Color3.fromRGB(36, 31, 56)
+local CLR_WHITE = Color3.fromRGB(255, 255, 255)
+local CLR_OFF_TXT = Color3.fromRGB(210, 202, 232)
+local CLR_ESP_ON = Color3.fromRGB(15, 118, 110)
+local CLR_ESP_OFF = Color3.fromRGB(48, 40, 72)
+
+local CLR_SUB_WARN = Color3.fromRGB(251, 191, 36)
+local CLR_STROKE_WARN = Color3.fromRGB(217, 119, 6)
+local CLR_SUB_CRIT = Color3.fromRGB(134, 239, 172)
+local CLR_STROKE_CRIT = Color3.fromRGB(34, 197, 94)
+local CLR_SUB_DASH = Color3.fromRGB(165, 180, 252)
+local CLR_SUB_LOCK = Color3.fromRGB(216, 180, 254)
+local CLR_SUB_IDLE = Color3.fromRGB(172, 160, 205)
+local CLR_STROKE_IDLE = Color3.fromRGB(70, 58, 102)
+
+local uiCache = {
+    cri = nil, dash = nil, rec = nil, emo = nil,
+    rangeTxt = nil, espOn = nil,
+    mainTxt = nil, subTxt = nil, subClr = nil, strokeClr = nil, footerTxt = nil,
+}
+
+local function styleToggle(btn, isOn, onText, offText, onColor)
+    if isOn then
+        btn.Text = onText
+        btn.BackgroundColor3 = onColor
+        btn.TextColor3 = CLR_WHITE
+    else
+        btn.Text = offText
+        btn.BackgroundColor3 = CLR_OFF_BG
+        btn.TextColor3 = CLR_OFF_TXT
+    end
+end
+
+local function refreshUI()
+    local weapon = myCache.weapon
+    local readyBat = (weapon == "bat")
+    local knifeAlert = nearestKnifeInfo ~= nil and nearestKnifeInfo.dist <= 11
+    local rangeM = getLockRange()
+    local rangeTxt = tostring(rangeM) .. "m"
+
+    local mainTxt, subTxt, subClr, strokeClr
+    local t = currentTargetInfo
+    if t then
+        local hp = t.hum
+        local hpInt = hp and math.ceil(hp.Health) or -1
+        local tag = t.hasKnife and " · 🔪" or ""
+        local distTenths = math.floor(t.dist * 10 + 0.5) * 0.1
+        mainTxt = (hpInt >= 0)
+            and string.format("🎯 %s · %.1fm (%dHP)%s", t.model.Name, distTenths, hpInt, tag)
+            or string.format("🎯 %s · %.1fm%s", t.model.Name, distTenths, tag)
+
+        if not readyBat then
+            subTxt = state.nativeDash
+                and string.format("⚔️ ถือ %s (%.1fm) — คลิกตีพุ่งตามเป้าเนียนๆ", weapon, distTenths)
+                or ("⚠️ ถือ " .. weapon .. " — เปลี่ยนเป็นไม้เบสบอลเพื่อคริ 100%")
+            subClr = CLR_SUB_WARN
+            strokeClr = CLR_STROKE_WARN
+        elseif t.dist <= 5.8 then
+            subTxt = "🟢 ระยะหวังผล — คลิกตีติดคริหัว 100%"
+            subClr = CLR_SUB_CRIT
+            strokeClr = CLR_STROKE_CRIT
+        elseif t.dist <= 13.5 and state.nativeDash then
+            subTxt = string.format("🚀 ระยะพุ่งวิ่งฟาดเนียน (%.1fm) — คลิกตีได้เลย", distTenths)
+            subClr = CLR_SUB_DASH
+            strokeClr = CLR_ON_DASH
+        elseif state.nativeDash then
+            subTxt = string.format("🌀 ระยะพุ่ง %s เกมล้วน (%.1fm) — คลิกตีได้เลย", t.dist > 16.5 and "180" or "M180", distTenths)
+            subClr = CLR_SUB_LOCK
+            strokeClr = CLR_ON_EMO
+        else
+            subTxt = string.format("🔎 ล็อกเป้า %.1fm (≤ %dm)", distTenths, rangeM)
+            subClr = CLR_SUB_LOCK
+            strokeClr = CLR_ON_EMO
+        end
+    else
+        mainTxt = string.format("🔎 ไม่มีเป้าหมายในระยะ ≤ %dm%s", rangeM, knifeAlert and " · 😈" or "")
+        subTxt = "Cri 100% + พุ่งเนียนเกมล้วน + รีไว + กัน Emo 100%"
+        subClr = CLR_SUB_IDLE
+        strokeClr = CLR_STROKE_IDLE
+    end
+
+    local footerTxt = string.format("คริ: %d/%d | พุ่ง: %d | รีไว: %d | กันEmo: %d",
+        state.critsLanded, state.swingsTracked, state.dashesTriggered,
+        state.fastRecovers, state.emosBlocked)
+
+    local anyDirty = (uiCache.cri ~= state.critEnabled)
+        or (uiCache.dash ~= state.nativeDash)
+        or (uiCache.rec ~= state.fastRecover)
+        or (uiCache.emo ~= state.antiEmo)
+        or (uiCache.rangeTxt ~= rangeTxt)
+        or (uiCache.espOn ~= state.showHighlight)
+        or (uiCache.mainTxt ~= mainTxt)
+        or (uiCache.subTxt ~= subTxt)
+        or (uiCache.subClr ~= subClr)
+        or (uiCache.strokeClr ~= strokeClr)
+        or (uiCache.footerTxt ~= footerTxt)
+
+    if not anyDirty then
+        return
+    end
+
+    safeIdentity()
+
+    if uiCache.cri ~= state.critEnabled then
+        uiCache.cri = state.critEnabled
+        styleToggle(criBtn, state.critEnabled, "🎯 Cri 100%: ON", "🎯 Cri 100%: OFF", CLR_ON_CRI)
+    end
+    if uiCache.dash ~= state.nativeDash then
+        uiCache.dash = state.nativeDash
+        styleToggle(dashBtn, state.nativeDash, "🚀 พุ่งเนียน: ON", "🚀 พุ่งเนียน: OFF", CLR_ON_DASH)
+    end
+    if uiCache.rec ~= state.fastRecover then
+        uiCache.rec = state.fastRecover
+        styleToggle(recoverBtn, state.fastRecover, "⚡ รีตัวไว: ON", "⚡ รีตัวไว: OFF", CLR_ON_REC)
+    end
+    if uiCache.emo ~= state.antiEmo then
+        uiCache.emo = state.antiEmo
+        styleToggle(antiEmoBtn, state.antiEmo, "😈 กัน Emo 100%: ON", "😈 กัน Emo 100%: OFF", CLR_ON_EMO)
+    end
+    if uiCache.rangeTxt ~= rangeTxt then
+        uiCache.rangeTxt = rangeTxt
+        rangeHdrBtn.Text = rangeTxt
+    end
+    if uiCache.espOn ~= state.showHighlight then
+        uiCache.espOn = state.showHighlight
+        espHdrBtn.BackgroundColor3 = state.showHighlight and CLR_ESP_ON or CLR_ESP_OFF
+    end
+    if uiCache.mainTxt ~= mainTxt then
+        uiCache.mainTxt = mainTxt
+        targetMainLbl.Text = mainTxt
+    end
+    if uiCache.subTxt ~= subTxt then
+        uiCache.subTxt = subTxt
+        targetSubLbl.Text = subTxt
+    end
+    if uiCache.subClr ~= subClr then
+        uiCache.subClr = subClr
+        targetSubLbl.TextColor3 = subClr
+    end
+    if uiCache.strokeClr ~= strokeClr then
+        uiCache.strokeClr = strokeClr
+        targetStroke.Color = strokeClr
+    end
+    if uiCache.footerTxt ~= footerTxt then
+        uiCache.footerTxt = footerTxt
+        footerLbl.Text = footerTxt
+    end
+end
+
+-- HUD Click Handlers
+trackConn(criBtn.MouseButton1Click:Connect(function() state.critEnabled = not state.critEnabled refreshUI() end))
+trackConn(dashBtn.MouseButton1Click:Connect(function() state.nativeDash = not state.nativeDash refreshUI() end))
+trackConn(recoverBtn.MouseButton1Click:Connect(function() state.fastRecover = not state.fastRecover refreshUI() end))
+trackConn(antiEmoBtn.MouseButton1Click:Connect(function() state.antiEmo = not state.antiEmo refreshUI() end))
+trackConn(rangeHdrBtn.MouseButton1Click:Connect(function() state.rangeIdx = (state.rangeIdx % #RANGE_PRESETS) + 1 refreshUI() end))
+trackConn(espHdrBtn.MouseButton1Click:Connect(function()
+    state.showHighlight = not state.showHighlight
+    if not state.showHighlight then clearHighlight() end
+    refreshUI()
+end))
+trackConn(minBtn.MouseButton1Click:Connect(function()
+    state.minimized = not state.minimized
+    body.Visible = not state.minimized
+    hmask.Visible = not state.minimized
+    mainFrame.Size = UDim2.fromOffset(330, state.minimized and 34 or 184)
+    minBtn.Text = state.minimized and "+" or "−"
+end))
+trackConn(closeBtn.MouseButton1Click:Connect(function()
+    if type(_G.__SM_CritCleanup) == "function" then
+        pcall(_G.__SM_CritCleanup)
+    end
+end))
+
+-- Manual Attack Input Priority (Never let defense dodge/jump block user LMB/R click!)
+trackConn(UserInputService.InputBegan:Connect(function(input, gp)
+    if gp or myCache.textBoxFocused then return end
+    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.KeyCode == Enum.KeyCode.R then
+        lastManualClickT = os.clock()
+        emoDefenseState.knifeThreatUntil = 0
+        if emoDefenseState.holdingDodge then
+            emoDefenseState.holdingDodge = false
+            if not UserInputService:IsKeyDown(Enum.KeyCode.Space) then
+                pcall(realFireServer, CombatRemote, "dodgeHold", { active = false, side = "C" })
+            end
+        end
+    end
+end))
+
+-- ============================================================================
+-- Namecall Intercept (Cri 100% + Fast Recover Land-Skip + Anti-Emo Stance)
+-- ============================================================================
+local function copyTable(t)
+    local out = {}
+    for k, v in pairs(t) do
+        out[k] = v
+    end
+    return out
+end
+
+local function shouldPushAimGuard(now)
+    if not state.antiEmo then return false end
+    local hasKnifeClose = nearestKnifeInfo ~= nil and nearestKnifeInfo.dist <= 22
+    local hasThreatClose = nearestThreatDist <= 12
+    local recentKnifeSwing = now <= emoDefenseState.knifeThreatUntil
+    if not (hasKnifeClose or hasThreatClose or recentKnifeSwing) then
+        return false
+    end
+    return not isMenuOrBusy() and not isRelaxSafeNow() and not myCache.healing
+end
+
+local function handleNamecallArgs(self, cmd, payload)
+    if cmd == "landAnim" and state.fastRecover then
+        return false, nil, nil
+    end
+
+    if cmd == "stance" and type(payload) == "table" and shouldPushAimGuard(os.clock()) then
+        if payload.aiming ~= true then
+            local patched = copyTable(payload)
+            patched.aiming = true
+            return true, cmd, patched
+        end
+    elseif cmd == "attack" and (state.critEnabled or state.nativeDash) and type(payload) == "table" then
+        local weapon = myCache.weapon
+        if weapon == "bat" or state.nativeDash then
+            lastManualClickT = os.clock()
+            emoDefenseState.knifeThreatUntil = 0
+            local best = findBestTarget(getLockRange(), payload.target)
+            if best then
+                local patched = copyTable(payload)
+                patched.target = best.model
+                patched.camLook = best.flatDir
+                patched.moveDir = best.flatDir
+
+                -- Pure Native Game Lunge (NO Tweens, ONLY real game attack states):
+                --   <= 5.2m: natural close swing (no goofy spin in face)
+                --   5.2..13.5m: native forward sprint smash (running + shiftHeld)
+                --   13.5..22m: native spin-boost gap-closer (M180 / 180)
+                if state.nativeDash and best.dist > 5.2 then
+                    local curSpin = typeof(payload.spinDir) == "string" and payload.spinDir or ""
+                    if best.dist > 13.5 and weapon == "bat" and curSpin == "" then
+                        patched.moveState = "strafing"
+                        patched.shiftHeld = false
+                        patched.stealth = false
+                        patched.spinDir = (best.dist > 16.5) and "180" or "M180"
+                        patched.boostSpin = true
+                        state.dashesTriggered += 1
+                    elseif curSpin ~= "" then
+                        patched.boostSpin = true
+                        patched.stealth = false
+                        state.dashesTriggered += 1
+                    else
+                        patched.moveState = "running"
+                        patched.shiftHeld = true
+                        patched.stealth = false
+                        patched.spinDir = ""
+                        patched.boostSpin = false
+                        state.dashesTriggered += 1
+                    end
+                end
+                return true, cmd, patched
+            end
+        end
+    elseif state.critEnabled and type(payload) == "table" then
+        if cmd == "batHeadCrit" then
+            if swingState.active then
+                if swingState.critConfirmed or (swingState.critSent and swingState.critAttempts > 0) then
+                    return false, nil, nil
+                end
+                swingState.critSent = true
+                swingState.critAttempts += 1
+                swingState.lastCritFireT = os.clock()
+                local cand = findCritWindowTarget(swingState.maxCritRange, payload.target or swingState.target, critCandBuf)
+                if cand then
+                    swingState.lastFireDist = cand.dist
+                    swingState.lastFireInCone = cand.inFrontCone
+                    if payload.target ~= cand.model then
+                        local patched = copyTable(payload)
+                        patched.target = cand.model
+                        return true, cmd, patched
+                    end
+                end
+            end
+        elseif cmd == "meleeContact" then
+            if myCache.weapon == "bat" then
+                local tModel = typeof(payload.target) == "Instance" and payload.target
+                local tHealLocked = false
+                if tModel then
+                    local idx = enemyByModel[tModel]
+                    if idx then
+                        local te = enemyList[idx]
+                        tHealLocked = (te.healing and not te.healFreeMove) or te.reviving
+                    else
+                        tHealLocked = (tModel:GetAttribute("SaimaiHealing") == true and tModel:GetAttribute("SaimaiHealFreeMove") ~= true)
+                            or (tModel:GetAttribute("SaimaiReviving") == true)
+                    end
+                end
+
+                if not tHealLocked then
+                    if swingState.active or (os.clock() - swingState.startT) <= (swingState.dur + 0.12) then
+                        return false, nil, nil
+                    end
+                end
+                swingState.meleeSent = true
+            end
+        end
+    end
+    return nil, nil, nil
+end
+
+local getncm = getnamecallmethod
+local setncm = type(setnamecallmethod) == "function" and setnamecallmethod or nil
+
+if type(hookmetamethod) == "function" and type(newcclosure) == "function" and type(getncm) == "function" and type(checkcaller) == "function" then
+    local okHook, prev = pcall(function()
+        hookWrapper = newcclosure(function(self, ...)
+            if not oldNamecall then
+                return nil
+            end
+            if self ~= CombatRemote or not active or checkcaller() then
+                return oldNamecall(self, ...)
+            end
+
+            local method = getncm()
+            if method == "FireServer" then
+                local cmd, payload = ...
+                local okRun, action, outCmd, outPayload = pcall(handleNamecallArgs, self, cmd, payload)
+                if setncm then
+                    setncm(method)
+                end
+                if okRun then
+                    if action == false then
+                        return nil
+                    elseif action == true then
+                        if setncm then
+                            return oldNamecall(self, outCmd, outPayload)
+                        else
+                            return realFireServer(self, outCmd, outPayload)
+                        end
+                    end
+                end
+                if not setncm then
+                    return realFireServer(self, ...)
+                end
+            end
+
+            return oldNamecall(self, ...)
+        end)
+        return hookmetamethod(game, "__namecall", hookWrapper)
+    end)
+    if okHook and prev then
+        oldNamecall = prev
+        hookInstalled = true
+    end
+end
+
+-- ============================================================================
+-- Server Listeners (Crit Window + Anti-Emo + Fast Recover + Death Revive)
+-- ============================================================================
+local function isNearTargetOrSelf(pos)
+    if typeof(pos) ~= "Vector3" then return true end
+    local t = swingState.target
+    local tPos = t and ((t:FindFirstChild("Head") and t.Head.Position) or (t:FindFirstChild("HumanoidRootPart") and t.HumanoidRootPart.Position))
+    if tPos then
+        return (pos - tPos).Magnitude <= 9
+    end
+    local ch = LocalPlayer.Character
+    local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
+    return hrp ~= nil and (pos - hrp.Position).Magnitude <= 8.5
+end
+
+local function isKnifeThreatAnim(anim)
+    if typeof(anim) ~= "string" or string.sub(anim, 1, 5) ~= "Knife" then
+        return false, false
+    end
+    if string.find(anim, "Idle", 1, true) or string.find(anim, "Walk", 1, true)
+        or string.find(anim, "Run", 1, true) or string.find(anim, "Aim", 1, true)
+        or string.find(anim, "Strafe", 1, true) or string.find(anim, "Counter", 1, true)
+        or string.sub(anim, -1) == "V" then
+        return false, false
+    end
+    local isExec = (string.find(anim, "Exec", 1, true) ~= nil) or (string.find(anim, "Stealth", 1, true) ~= nil)
+    return true, isExec
+end
+
+local function triggerFastStunRecover(now)
+    if not state.fastRecover and not state.antiEmo then return end
+    if (now - lastStunRecoverT) < 0.17 then return end
+    if myCache.stamina >= 12 and not myCache.dead and not isRelaxSafeNow() and not myCache.textBoxFocused then
+        lastStunRecoverT = now
+        local ok = pcall(realFireServer, CombatRemote, "stunRecover", {})
+        if ok then
+            state.fastRecovers += 1
+        end
+    end
+end
+
+trackConn(CombatRemote.OnClientEvent:Connect(function(cmd, payload)
+    if not active or type(cmd) ~= "string" then return end
+
+    if cmd == "animSync" and type(payload) == "table" and state.antiEmo then
+        if payload.layer == "action" and payload.stop ~= true then
+            local isKnifeAtk, isExec = isKnifeThreatAnim(payload.anim)
+            local attacker = payload.model
+            if isKnifeAtk and isValidEnemyModel(attacker) and not isMenuOrBusy() and not isRelaxSafeNow() then
+                local myHRP = myCache.hrp
+                local hum = myCache.hum
+                local eEntry = ensureEnemyEntry(attacker)
+                local eHRP = eEntry and eEntry.hrp or attacker:FindFirstChild("HumanoidRootPart")
+                local now = os.clock()
+                if myHRP and eHRP then
+                    local delta = myHRP.Position - eHRP.Position
+                    local flatDist = math.sqrt(delta.X * delta.X + delta.Z * delta.Z)
+                    if flatDist <= 11.5 and math.abs(delta.Y) <= 5.5 then
+                        emoDefenseState.knifeAttacker = attacker
+                        emoDefenseState.knifeThreatUntil = now + (isExec and 1.1 or 0.85)
+                        if (now - emoDefenseState.lastEmoCountT) >= 0.5 then
+                            emoDefenseState.lastEmoCountT = now
+                            state.emosBlocked += 1
+                        end
+
+                        -- Layer E3: Dodge-hold vs Knife attack / Emo lunge
+                        if not isAirborneNow() and not swingState.active and (now - lastManualClickT) > 0.25 then
+                            if myCache.stamina >= 16 and flatDist <= 10.5 and (now - emoDefenseState.lastDodgeT) >= 0.55 then
+                                emoDefenseState.lastDodgeT = now
+                                emoDefenseState.holdingDodge = true
+                                emoDefenseState.holdSide = (emoDefenseState.holdSide == "L") and "R" or "L"
+                                pcall(realFireServer, CombatRemote, "dodgeHold", { active = true, side = emoDefenseState.holdSide })
+                                task.delay(0.28, function()
+                                    if active and emoDefenseState.holdingDodge and (os.clock() - emoDefenseState.lastDodgeT) >= 0.25 then
+                                        emoDefenseState.holdingDodge = false
+                                        if not UserInputService:IsKeyDown(Enum.KeyCode.Space) then
+                                            pcall(realFireServer, CombatRemote, "dodgeHold", { active = false, side = "C" })
+                                        end
+                                    end
+                                end)
+                            end
+                        end
+
+                        -- Layer E4: Safe Hop when Knife attempts Emo/Exec very close (only if user isn't mid-click)
+                        if (isExec or flatDist <= 6.2) and hum and not isAirborneNow() and not swingState.active
+                           and (now - lastManualClickT) > 0.45 and (now - emoDefenseState.lastJumpT) >= 0.85 then
+                            emoDefenseState.lastJumpT = now
+                            hum.Jump = true
+                        end
+                    end
+                end
+            end
+        end
+    elseif cmd == "actionLock" and type(payload) == "table" then
+        local rmClip = typeof(payload.rmClip) == "string" and payload.rmClip or ""
+        local dur = math.max(0.05, tonumber(payload.duration or 0.6) or 0.6)
+        local homingDur = tonumber(payload.homingDur or (dur * 0.45)) or (dur * 0.45)
+        local now = os.clock()
+        swingState.actionBusyUntil = math.max(swingState.actionBusyUntil, now + dur)
+
+        local isEmoVictim = (string.find(rmClip, "Exec", 1, true) ~= nil)
+            or (string.find(rmClip, "Stealth", 1, true) ~= nil)
+            or (string.sub(rmClip, -1) == "V")
+
+        local isStun = (payload.stopHoming == true)
+            or (string.sub(rmClip, 1, 7) == "Stagger")
+            or (string.sub(rmClip, 1, 3) == "Dmg")
+            or (string.sub(rmClip, 1, 7) == "FistHit")
+            or (string.find(rmClip, "CounterHit", 1, true) ~= nil)
+            or isEmoVictim
+
+        if isStun then
+            swingState.active = false
+            if isEmoVictim and state.antiEmo then
+                state.emosBlocked += 1
+                triggerFastStunRecover(now)
+                local hum = myCache.hum
+                if hum and not isAirborneNow() and (now - lastManualClickT) > 0.45 then
+                    hum.Jump = true
+                end
+            elseif state.fastRecover then
+                triggerFastStunRecover(now)
+            end
+            return
+        end
+
+        local isAttackClip = (rmClip ~= "") and (
+                string.sub(rmClip, 1, 3) == "Bat" or string.sub(rmClip, 1, 5) == "Knife" or string.sub(rmClip, 1, 4) == "Fist"
+            )
+            and rmClip ~= "BatLow" and rmClip ~= "BatIdle" and rmClip ~= "BatWalk" and rmClip ~= "BatRun"
+            and rmClip ~= "BatAimIdle" and rmClip ~= "BatAimStand"
+            and rmClip ~= "KnifeIdle" and rmClip ~= "KnifeWalk" and rmClip ~= "KnifeRun" and rmClip ~= "KnifeAimIdle"
+            and rmClip ~= "FistAimIdle"
+            and string.find(rmClip, "Counter", 1, true) == nil
+            and string.find(rmClip, "Exec", 1, true) == nil
+            and string.find(rmClip, "Stealth", 1, true) == nil
+            and string.find(rmClip, "Hit", 1, true) == nil
+            and string.find(rmClip, "Aim", 1, true) == nil
+            and string.find(rmClip, "Strafe", 1, true) == nil
+
+        local isBatAttack = isAttackClip and (string.sub(rmClip, 1, 3) == "Bat")
+
+        -- Native Server Homing Auto-Bridge: if server returned homingTarget=nil or isNoHomingSpin on a lunge,
+        -- engage native spinBoostEngage / retargetBoost so Client_SaimaiCamera lunges using 100% real game engine!
+        if state.nativeDash and isAttackClip and payload.snapPos == nil then
+            local needNativeBridge = (payload.homingTarget == nil or payload.isNoHomingSpin == true)
+            if needNativeBridge then
+                local myHRP = myCache.hrp
+                local dashTarget = nil
+                if typeof(payload.homingTarget) == "Instance" and isValidEnemyModel(payload.homingTarget) and myHRP then
+                    dashTarget = evaluateTargetGeometry(myHRP, payload.homingTarget)
+                end
+                dashTarget = dashTarget or (currentTargetInfo and currentTargetInfo.dist <= getLockRange() and currentTargetInfo) or findBestTarget(getLockRange(), nil)
+                if dashTarget and dashTarget.dist > 4.6 and dashTarget.dist <= getLockRange() then
+                    local isSpinClip = (rmClip == "BatShortM180" or rmClip == "BatShort180" or rmClip == "BatShortM90"
+                        or rmClip == "KnifeShortM180" or rmClip == "KnifeShortM90")
+                    local tgtModel = dashTarget.model
+                    local tgtDist = dashTarget.dist
+                    local isKnifeClip = (string.sub(rmClip, 1, 5) == "Knife")
+                    task.defer(function()
+                        if not active or isMenuOrBusy() or isRelaxSafeNow() then return end
+                        if isSpinClip then
+                            pcall(realFireServer, CombatRemote, "spinBoostEngage", { target = tgtModel })
+                        else
+                            pcall(realFireServer, CombatRemote, "retargetBoost", {
+                                target = tgtModel,
+                                friendBoost = (tgtDist > 6.5),
+                                knifeRunBoost = isKnifeClip,
+                            })
+                        end
+                    end)
+                end
+            end
+        end
+
+        if isBatAttack and payload.snapPos == nil and myCache.weapon == "bat" then
+            swingState.active = true
+            swingState.clip = rmClip
+            swingState.startT = now
+            swingState.dur = dur
+            swingState.homingDur = homingDur
+            swingState.target = (typeof(payload.homingTarget) == "Instance" and payload.homingTarget)
+                or (currentTargetInfo and currentTargetInfo.model)
+                or nil
+            swingState.critSent = false
+            swingState.meleeSent = false
+            swingState.critAttempts = 0
+            swingState.lastCritFireT = 0
+            swingState.lastFireDist = math.huge
+            swingState.lastFireInCone = false
+            swingState.critConfirmed = false
+            swingState.critCounted = false
+            swingState.bodyCounted = false
+
+            local isSpin180 = (rmClip == "BatShortM180" or rmClip == "BatShort180")
+            swingState.maxCritRange = (rmClip == "BatShortM180") and 5.8 or 5.5
+            swingState.earliestCritT = isSpin180 and math.max(0.05, homingDur - 0.24) or math.max(0.06, homingDur - 0.18)
+            swingState.bodyFallbackT = math.min(dur * 0.92, homingDur + (isSpin180 and 0.22 or 0.14))
+            state.swingsTracked += 1
+        else
+            swingState.active = false
+        end
+    elseif cmd == "retargetHoming" and type(payload) == "table" then
+        if typeof(payload.target) == "Instance" and isValidEnemyModel(payload.target) then
+            swingState.target = payload.target
+        end
+    elseif cmd == "stunRecovered" then
+        swingState.actionBusyUntil = os.clock() + 0.14
+    elseif cmd == "ragdoll" and type(payload) == "table" then
+        swingState.active = false
+        emoDefenseState.holdingDodge = false
+        if payload.active ~= true then
+            local now = os.clock()
+            local getUpDur = tonumber(payload.getUpDur or 1.2) or 1.2
+            swingState.actionBusyUntil = math.max(swingState.actionBusyUntil, now + math.min(getUpDur, 0.42))
+            if state.fastRecover then
+                triggerFastStunRecover(now)
+            end
+        end
+    elseif cmd == "weaponSwapLock" and type(payload) == "table" then
+        local dur = math.clamp(tonumber(payload.duration or 1) or 1, 0.2, 2)
+        swingState.actionBusyUntil = math.max(swingState.actionBusyUntil, os.clock() + dur)
+    elseif cmd == "impactFx" and type(payload) == "table" then
+        if (os.clock() - swingState.startT) <= 1.3 and isNearTargetOrSelf(payload.pos) then
+            local lbl = typeof(payload.label) == "string" and payload.label or ""
+            local isCrit = string.find(lbl, "คริหัว", 1, true) ~= nil or string.find(string.upper(lbl), "CRIT", 1, true) ~= nil
+            if isCrit then
+                swingState.critConfirmed = true
+                swingState.critSent = true
+                if not swingState.critCounted then
+                    swingState.critCounted = true
+                    state.critsLanded += 1
+                end
+            elseif swingState.meleeSent and lbl ~= "" and not swingState.bodyCounted and not swingState.critCounted then
+                swingState.bodyCounted = true
+                state.bodyLanded += 1
+            end
+        end
+    elseif cmd == "combatSfx" and type(payload) == "table" then
+        if (os.clock() - swingState.startT) <= 1.3 and isNearTargetOrSelf(payload.pos) then
+            if payload.sfx == "batHeadCrit" then
+                swingState.critConfirmed = true
+                swingState.critSent = true
+                if not swingState.critCounted then
+                    swingState.critCounted = true
+                    state.critsLanded += 1
+                end
+            elseif payload.sfx == "batHit" and swingState.meleeSent and not swingState.bodyCounted and not swingState.critCounted then
+                swingState.bodyCounted = true
+                state.bodyLanded += 1
+            end
+        end
+    end
+end))
+
+local function tryBindDeathRemote()
+    if deathState.listenerBound then return end
+    if not DeathRemote or not DeathRemote.Parent then
+        DeathRemote = ReplicatedStorage:FindFirstChild("SaimaiDeathRemote")
+    end
+    if not DeathRemote then return end
+    realDeathFire = DeathRemote.FireServer
+    deathState.listenerBound = true
+    trackConn(DeathRemote.OnClientEvent:Connect(function(evt, data)
+        if not active or type(evt) ~= "string" then return end
+        local now = os.clock()
+        if evt == "died" then
+            local cd = (type(data) == "table" and tonumber(data.cooldown)) or 5
+            deathState.isDead = true
+            deathState.reviveReadyAt = now + math.max(0.2, cd) + 0.02
+            deathState.reviveSent = false
+            deathState.beingRevived = false
+            deathState.matchBlocked = false
+            swingState.active = false
+            emoDefenseState.holdingDodge = false
+        elseif evt == "cooldown" then
+            local rem = (type(data) == "table" and tonumber(data.remain)) or 1
+            deathState.reviveReadyAt = now + math.max(0.15, rem) + 0.02
+            deathState.reviveSent = false
+        elseif evt == "beingRevived" and type(data) == "table" then
+            if data.active == true then
+                deathState.beingRevived = true
+            elseif data.cancelled == true then
+                deathState.beingRevived = false
+            end
+        elseif evt == "match5v5Block" then
+            deathState.matchBlocked = true
+            deathState.reviveSent = false
+        elseif evt == "revived" then
+            deathState.isDead = false
+            deathState.reviveReadyAt = 0
+            deathState.reviveSent = false
+            deathState.beingRevived = false
+            deathState.matchBlocked = false
+            swingState.actionBusyUntil = 0
+            if state.fastRecover then
+                task.defer(function()
+                    if active and myCache.weapon ~= "bat" then
+                        pcall(realFireServer, CombatRemote, "equipWeapon", "bat")
+                    end
+                end)
+            end
+        end
+    end))
+end
+tryBindDeathRemote()
+
+trackConn(LocalPlayer.CharacterAdded:Connect(function(newChar)
+    if not active then return end
+    bindMyChar(newChar)
+    swingState.active = false
+    swingState.critConfirmed = false
+    swingState.actionBusyUntil = 0
+    emoDefenseState.holdingDodge = false
+    emoDefenseState.knifeThreatUntil = 0
+    deathState.isDead = false
+    deathState.reviveReadyAt = 0
+    deathState.reviveSent = false
+    deathState.beingRevived = false
+    deathState.matchBlocked = false
+    if state.fastRecover then
+        task.delay(0.36, function()
+            if active and state.fastRecover and not isMenuOrBusy() and not isRelaxSafeNow() and myCache.weapon ~= "bat" then
+                pcall(realFireServer, CombatRemote, "equipWeapon", "bat")
+            end
+        end)
+    end
+end))
+
+-- ============================================================================
+-- Zero-Miss Crit Window & Ultra-Light Stepped / Heartbeat Loops
+-- ============================================================================
+local critPayloadTbl = { target = nil }
+
+local function processCritFrame(now)
+    if not swingState.active then return end
+    local elapsed = now - swingState.startT
+    if elapsed >= swingState.dur * 0.94 then
+        swingState.active = false
+        return
+    end
+    if not state.critEnabled or swingState.critConfirmed or myCache.weapon ~= "bat" then
+        return
+    end
+    if elapsed < swingState.earliestCritT or swingState.critAttempts >= 8 then
+        return
+    end
+
+    local cand = findCritWindowTarget(swingState.maxCritRange, swingState.target, critCandBuf)
+    if not cand then
+        return
+    end
+
+    local pastGrace = elapsed >= (swingState.earliestCritT + 0.05)
+    local nearEnd = elapsed >= (swingState.bodyFallbackT - 0.06)
+    if not (cand.dist <= 4.85 or pastGrace) then
+        return
+    end
+
+    -- All-in-One Cri 100%: front cone OR 360° after short grace OR nearEnd
+    local angleOk = cand.inFrontCone or pastGrace or (nearEnd and cand.frontDot >= -0.05)
+    if not angleOk then
+        return
+    end
+
+    local dtSinceFire = now - swingState.lastCritFireT
+    local closedSweetSpot = (swingState.critAttempts > 0 and swingState.lastFireDist > 4.25 and cand.dist <= 3.95 and dtSinceFire >= 0.05)
+    local enteredFrontCone = (swingState.critAttempts > 0 and not swingState.lastFireInCone and cand.inFrontCone and dtSinceFire >= 0.05)
+    if (swingState.critAttempts == 0) or (dtSinceFire >= 0.095) or closedSweetSpot or enteredFrontCone then
+        swingState.critAttempts += 1
+        swingState.lastCritFireT = now
+        swingState.lastFireDist = cand.dist
+        swingState.lastFireInCone = cand.inFrontCone
+        swingState.critSent = true
+        critPayloadTbl.target = cand.model
+        pcall(realFireServer, CombatRemote, "batHeadCrit", critPayloadTbl)
+    end
+end
+
+local function computeSmoothLookDir(curLook, targetDir, dt, tighten)
+    local dot = math.clamp(curLook:Dot(targetDir), -1, 1)
+    if dot > 0.999 then return targetDir end
+    local safeCur = curLook
+    if dot < -0.96 then
+        local perp = Vector3.new(-targetDir.Z, 0, targetDir.X)
+        safeCur = (curLook + perp * 0.25).Unit
+    end
+    local rate = tighten and 26 or 18
+    local alpha = 1 - math.exp(-rate * dt)
+    local blended = safeCur:Lerp(targetDir, math.clamp(alpha, 0.08, 1))
+    return (blended.Magnitude > 0.001) and blended.Unit or targetDir
+end
+
+local steppedGeomBuf = {}
+
+pcall(RunService.UnbindFromRenderStep, RunService, RENDER_BIND_NAME)
+RunService:BindToRenderStep(RENDER_BIND_NAME, Enum.RenderPriority.Last.Value, function()
+    if not active or not swingState.active then return end
+    processCritFrame(os.clock())
+end)
+
+trackConn(RunService.Stepped:Connect(function()
+    if not active then return end
+    local now = os.clock()
+    local manualWindow = (now - lastManualClickT) <= 0.35
+    local needCritSteer = (swingState.active or manualWindow) and state.critEnabled and myCache.weapon == "bat"
+    local needEmoSteer = state.antiEmo and not swingState.active and not manualWindow
+        and ((now <= emoDefenseState.knifeThreatUntil) or (nearestKnifeInfo ~= nil and nearestKnifeInfo.dist <= 8.5))
+
+    -- Zero-cost idle exit when neither swinging nor defending against knife
+    if not needCritSteer and not needEmoSteer then
+        lastSteppedT = now
+        if orientMode ~= "none" then
+            orientMode = "none"
+            local fo = myCache.fo
+            if fo and fo:IsA("AlignOrientation") then
+                fo.MaxAngularVelocity = 16
+                fo.Responsiveness = 22
+            end
+        end
+        return
+    end
+
+    local dt = math.clamp(now - lastSteppedT, 0.001, 0.05)
+    lastSteppedT = now
+
+    if isMenuOrBusy() or isRelaxSafeNow() then
+        orientMode = "none"
+        return
+    end
+
+    local myHRP = myCache.hrp
+    local hum = myCache.hum
+    local fo = myCache.fo
+    if not fo and myHRP then
+        fo = myHRP:FindFirstChild("SaimaiFaceOrient")
+        myCache.fo = fo
+    end
+    if not myHRP or not hum or hum.Health <= 0 then
+        return
+    end
+
+    -- Priority 1: Active Bat Swing Aim + Cone Steer (All-in-One Cri 100%)
+    if needCritSteer then
+        local tgtModel = (swingState.active and swingState.target) or (currentTargetInfo and currentTargetInfo.model)
+        if tgtModel and isValidEnemyModel(tgtModel) then
+            local geom = evaluateTargetGeometry(myHRP, tgtModel, steppedGeomBuf)
+            if geom and geom.dist <= getLockRange() then
+                if fo and fo:IsA("AlignOrientation") then
+                    local wasEnabled = fo.Enabled
+                    fo.Enabled = true
+                    fo.RigidityEnabled = false
+                    local refCF = wasEnabled and fo.CFrame or myHRP.CFrame
+                    local curFlat = Vector3.new(refCF.LookVector.X, 0, refCF.LookVector.Z)
+                    curFlat = (curFlat.Magnitude > 0.001) and curFlat.Unit or geom.flatDir
+                    local elapsed = swingState.active and (now - swingState.startT) or 0
+                    local nearHit = swingState.active and (elapsed >= math.max(0.02, swingState.earliestCritT - 0.12))
+                    local smoothDir = computeSmoothLookDir(curFlat, geom.flatDir, dt, nearHit)
+                    fo.MaxAngularVelocity = 34
+                    fo.Responsiveness = 46
+                    fo.CFrame = CFrame.lookAt(VEC_ZERO, smoothDir)
+                    orientMode = "crit"
+                end
+                return
+            end
+        end
+    end
+
+    -- Priority 2: Anti-Emo Backstab Prevention (Face close Knife stalkers so KnifeExecRear/StealthKill never sees your back)
+    if needEmoSteer and fo and fo:IsA("AlignOrientation") then
+        local kt = nil
+        if now <= emoDefenseState.knifeThreatUntil and isValidEnemyModel(emoDefenseState.knifeAttacker) then
+            local g = evaluateTargetGeometry(myHRP, emoDefenseState.knifeAttacker, steppedGeomBuf)
+            if g and g.dist <= 10.5 then kt = g end
+        end
+        kt = kt or (nearestKnifeInfo and nearestKnifeInfo.dist <= 8.5 and nearestKnifeInfo or nil)
+
+        if kt then
+            local myLook = Vector3.new(myHRP.CFrame.LookVector.X, 0, myHRP.CFrame.LookVector.Z)
+            myLook = (myLook.Magnitude > 0.001) and myLook.Unit or kt.flatDir
+            local facingDot = myLook:Dot(kt.flatDir)
+            if facingDot < 0.45 or (now <= emoDefenseState.knifeThreatUntil and facingDot < 0.78) then
+                fo.Enabled = true
+                fo.RigidityEnabled = false
+                fo.MaxAngularVelocity = 42
+                fo.Responsiveness = 56
+                fo.CFrame = CFrame.lookAt(VEC_ZERO, kt.flatDir)
+                orientMode = "antiEmo"
+                return
+            end
+        end
+    end
+
+    if orientMode ~= "none" then
+        orientMode = "none"
+        if fo and fo:IsA("AlignOrientation") then
+            fo.MaxAngularVelocity = 16
+            fo.Responsiveness = 22
+        end
+    end
+end))
+
+local lastScanTick = 0
+local lastUiTick = 0
+trackConn(RunService.Heartbeat:Connect(function()
+    if not active then return end
+    local now = os.clock()
+    if swingState.active then
+        processCritFrame(now)
+    end
+
+    local scanInterval = (swingState.active or (currentTargetInfo ~= nil and currentTargetInfo.dist <= 9) or (nearestKnifeInfo ~= nil and nearestKnifeInfo.dist <= 12))
+        and 0.025
+        or 0.045
+    if (now - lastScanTick) >= scanInterval then
+        lastScanTick = now
+        if isRelaxSafeNow() then
+            currentTargetInfo = nil
+            nearestKnifeInfo = nil
+            nearestThreatDist = math.huge
+            updateTargetHighlight(nil)
+        else
+            local best, knife, threatDist = scanEnvironment(getLockRange(), swingState.target, scanBestBuf, scanKnifeBuf)
+            currentTargetInfo = best
+            nearestKnifeInfo = knife
+            nearestThreatDist = threatDist
+            updateTargetHighlight(best)
+        end
+    end
+
+    if not deathState.listenerBound then
+        tryBindDeathRemote()
+    end
+
+    -- Fast Recover: Auto-Revive on cooldown expiry + smart anti-carry ClearPed
+    if myCache.dead then
+        if not deathState.isDead then
+            deathState.isDead = true
+            deathState.reviveReadyAt = now + 0.15
+            deathState.reviveSent = false
+            deathState.matchBlocked = false
+        end
+        if state.fastRecover and DeathRemote and realDeathFire and not deathState.matchBlocked and myCache.matchId == nil then
+            if not deathState.reviveSent and deathState.reviveReadyAt > 0 and now >= deathState.reviveReadyAt then
+                deathState.reviveSent = true
+                local ok = pcall(realDeathFire, DeathRemote, "revive")
+                if ok then
+                    state.fastRecovers += 1
+                end
+            elseif not myCache.carried and not deathState.beingRevived and nearestThreatDist <= 12 and (now - deathState.lastClearPedT) >= 1.4 and now < (deathState.reviveReadyAt - 0.5) then
+                deathState.lastClearPedT = now
+                pcall(realDeathFire, DeathRemote, "clearPed")
+            end
+        end
+    else
+        deathState.isDead = false
+    end
+
+    -- Anti-Emo Layer E1: SaimaiAiming=true shield vs Knife stalkers (<=22m) or close threats (<=12m)
+    if state.antiEmo and myCache.char and not myCache.aiming and (now - emoDefenseState.lastStancePushT) >= 0.85 and shouldPushAimGuard(now) then
+        emoDefenseState.lastStancePushT = now
+        local hum = myCache.hum
+        local moving = hum ~= nil and hum.MoveDirection.Magnitude > 0.1
+        pcall(realFireServer, CombatRemote, "stance", {
+            aiming = true,
+            moving = moving,
+            stealth = false,
+            locoMode = moving and "run" or "idle",
+        })
+    end
+
+    -- Anti-Emo Layer E4 (Backup proximity hop when Knife stalker walks behind back at very close range <=5.2m)
+    if state.antiEmo and nearestKnifeInfo and nearestKnifeInfo.dist <= 5.2 and not swingState.active
+       and (now - lastManualClickT) > 0.45 and (now - emoDefenseState.lastJumpT) >= 0.95
+       and not isMenuOrBusy() and not isRelaxSafeNow() then
+        local hum = myCache.hum
+        local myHRP = myCache.hrp
+        if hum and myHRP and not isAirborneNow() then
+            local myLook = Vector3.new(myHRP.CFrame.LookVector.X, 0, myHRP.CFrame.LookVector.Z)
+            if myLook.Magnitude > 0.001 and myLook.Unit:Dot(nearestKnifeInfo.flatDir) < 0.15 then
+                emoDefenseState.lastJumpT = now
+                hum.Jump = true
+                if (now - emoDefenseState.lastEmoCountT) >= 0.5 then
+                    emoDefenseState.lastEmoCountT = now
+                    state.emosBlocked += 1
+                end
+            end
+        end
+    end
+
+    if (now - lastUiTick) >= 0.12 then
+        lastUiTick = now
+        refreshUI()
+    end
+end))
+
+-- ============================================================================
+-- Clean Unload / Teardown
+-- ============================================================================
+_G.__SM_CritCleanup = function()
+    active = false
+    swingState.active = false
+    pcall(RunService.UnbindFromRenderStep, RunService, RENDER_BIND_NAME)
+    clearHighlight()
+    cleanupRegistry()
+
+    if hookInstalled and oldNamecall and type(hookmetamethod) == "function" then
+        local canRestore = true
+        if type(getrawmetatable) == "function" and hookWrapper then
+            local okMt, mt = pcall(getrawmetatable, game)
+            if okMt and type(mt) == "table" and mt.__namecall ~= hookWrapper then
+                canRestore = false
+            end
+        end
+        if canRestore then
+            pcall(hookmetamethod, game, "__namecall", oldNamecall)
+        end
+        hookInstalled = false
+    end
+
+    for i = #connections, 1, -1 do
+        local c = connections[i]
+        connections[i] = nil
+        pcall(function() c:Disconnect() end)
+    end
+
+    safeIdentity()
+    if hudGui and hudGui.Parent then
+        pcall(function() hudGui:Destroy() end)
+    end
+
+    _G.__SM_CritState = nil
+    _G.__SM_CritCleanup = nil
+end
+
+_G.__SM_CritState = {
+    version = "Cri100-DashEmo",
+    state = state,
+    swingState = swingState,
+    emoDefenseState = emoDefenseState,
+    deathState = deathState,
+    hudGui = hudGui,
+    hookInstalled = hookInstalled,
+    findBestTarget = findBestTarget,
+    findCritWindowTarget = findCritWindowTarget,
+    findNearestKnifeThreat = findNearestKnifeThreat,
+    evaluateTargetGeometry = evaluateTargetGeometry,
+    getCurrentTarget = function() return currentTargetInfo end,
+    refreshUI = refreshUI,
+}
+
+refreshUI()
+print(string.format("[Saimai Cri100 + NativeDash + FastRecover + AntiEmo] Loaded! Hook=%s Bind=%s Weapon=%s",
+    tostring(hookInstalled), RENDER_BIND_NAME, tostring(LocalPlayer:GetAttribute("SaimaiWeapon") or "none")))
