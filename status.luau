@@ -1,3 +1,4 @@
+repeat task.wait() until game:IsLoaded()
 --[[
     Saimai Town — Auto Weapon (ปากฉลาม Emo 100% / ไม้พลู Cri 100%) + Native Lunge + Fast Recover + Anti-Emo 100%
     Target PlaceId: 94073499984480
@@ -93,6 +94,7 @@ local state = {
     nativeDash = true,        -- Pure native game lunge (Bat/Knife RunAttack / M180 / spinBoostEngage / retargetBoost)
     fastRecover = true,       -- Instant stunRecover + landAnim skip + ragdoll snap + auto-revive
     antiEmo = true,           -- 5-Layer Anti-Emo 100% (AimGuard + Anti-Backstab + Knife Dodge/Hop + Exec Cancel)
+    infStamina = true,        -- Native SaimaiInfStamina flag (game client keeps Stamina=100 & ignores server sync)
 
     showHighlight = true,
     rangeIdx = 3,             -- 1=8m, 2=15m, 3=22m
@@ -161,6 +163,14 @@ local deathState = {
 local lastStunRecoverT = 0
 local lastManualClickT = 0
 local currentTargetInfo = nil
+local currentEmoInfo = nil
+local altEmoModel = nil
+local lastEmoLandedT = 0
+local emoReEdgeUntil = 0
+local lastEmoReEdgeT = 0
+local emoLockStartT = 0
+local emoAltToggle = false
+local emoCycleT = 0
 local nearestThreatDist = math.huge
 local nearestKnifeInfo = nil
 local nearestBatInfo = nil
@@ -182,6 +192,7 @@ local knifeSwing = {
     target = nil,
     meleeSent = false,
     confirmed = false,
+    counterUntil = 0,
 }
 
 local autoEmoState = {
@@ -205,16 +216,17 @@ local function getMoveDodgeSide()
     return "C"
 end
 
-local function setAutoEmoHold(shouldArm, tgtModel, forceResend)
+local function setAutoEmoHold(shouldArm, tgtModel, forceResend, refreshSec)
     local wantArm = (shouldArm == true) and (tgtModel ~= nil)
     local wantTgt = wantArm and tgtModel or nil
     local now = os.clock()
+    local cd = refreshSec or 0.14
     if not forceResend and autoEmoState.armed == wantArm and autoEmoState.target == wantTgt then
-        if not wantArm or (now - autoEmoState.lastSentT) < 0.35 then
+        if not wantArm or (now - autoEmoState.lastSentT) < cd then
             return
         end
     end
-    if forceResend and autoEmoState.armed == wantArm and autoEmoState.target == wantTgt and (now - autoEmoState.lastSentT) < 0.08 then
+    if forceResend and autoEmoState.armed == wantArm and autoEmoState.target == wantTgt and (now - autoEmoState.lastSentT) < 0.04 then
         return
     end
     autoEmoState.armed = wantArm
@@ -225,16 +237,17 @@ local function setAutoEmoHold(shouldArm, tgtModel, forceResend)
     pcall(realFireServer, CombatRemote, "autoEmoHold", autoEmoPayload)
 end
 
-local function setKnifeDodgeHold(shouldHold, side, forceResend)
+local function setKnifeDodgeHold(shouldHold, side, forceResend, refreshSec)
     local wantHold = (shouldHold == true)
     local wantSide = wantHold and (side or "C") or "C"
     local now = os.clock()
+    local cd = refreshSec or 0.16
     if not forceResend and knifeDodgeState.active == wantHold and knifeDodgeState.side == wantSide then
-        if not wantHold or (now - knifeDodgeState.lastSentT) < 0.35 then
+        if not wantHold or (now - knifeDodgeState.lastSentT) < cd then
             return
         end
     end
-    if forceResend and knifeDodgeState.active == wantHold and knifeDodgeState.side == wantSide and (now - knifeDodgeState.lastSentT) < 0.08 then
+    if forceResend and knifeDodgeState.active == wantHold and knifeDodgeState.side == wantSide and (now - knifeDodgeState.lastSentT) < 0.04 then
         return
     end
     knifeDodgeState.active = wantHold
@@ -252,6 +265,7 @@ local registryConns = {}
 local scanBestBuf = {}
 local scanKnifeBuf = {}
 local scanBatBuf = {}
+local scanEmoBuf = {}
 local critCandBuf = {}
 
 local function trackConn(c)
@@ -264,6 +278,18 @@ end
 local function getLockRange()
     return RANGE_PRESETS[state.rangeIdx] or 22
 end
+
+-- Native inf-stamina: the game's own client (consumeStamina + heartbeat + staminaSync)
+-- honors the LocalPlayer attribute "SaimaiInfStamina" to keep Stamina pegged at 100.
+local function applyInfStamina()
+    pcall(function()
+        LocalPlayer:SetAttribute("SaimaiInfStamina", state.infStamina)
+        if state.infStamina then
+            LocalPlayer:SetAttribute("Stamina", 100)
+        end
+    end)
+end
+applyInfStamina()
 
 -- ============================================================================
 -- Event-Driven LocalPlayer, Character & Enemy Registry (Zero Per-Frame Scans)
@@ -528,6 +554,7 @@ local function registerEnemyModel(model, plr)
         healFreeMove = (model:GetAttribute("SaimaiHealFreeMove") == true),
         reviving = (model:GetAttribute("SaimaiReviving") == true),
         ragdoll = (model:GetAttribute("SaimaiRagdoll") == true),
+        aiming = (model:GetAttribute("SaimaiAiming") == true),
         conns = conns,
     }
 
@@ -575,6 +602,8 @@ local function registerEnemyModel(model, plr)
             entry.reviving = (model:GetAttribute("SaimaiReviving") == true)
         elseif attr == "SaimaiRagdoll" then
             entry.ragdoll = (model:GetAttribute("SaimaiRagdoll") == true)
+        elseif attr == "SaimaiAiming" then
+            entry.aiming = (model:GetAttribute("SaimaiAiming") == true)
         end
     end))
     table.insert(conns, model.AncestryChanged:Connect(function(_, parent)
@@ -777,6 +806,7 @@ local function populateGeometryFromEntry(entry, myPos, tPos, dx, dz, dist, dy, o
     out.isRagdolled = entry.ragdoll
     out.hasKnife = entry.hasKnifePart or (entry.plrState ~= nil and entry.plrState.weapon == "knife")
     out.hasBat = entry.hasBatPart or (entry.plrState ~= nil and entry.plrState.weapon == "bat")
+    out.isAiming = entry.aiming
     return out
 end
 
@@ -794,10 +824,10 @@ local function evaluateTargetGeometry(myHRP, model, outBuf)
 end
 
 -- Unified Single-Pass Environment Scanner (replaces 3 separate full scans + table.sort per frame!)
-local function scanEnvironment(maxDist, preferredModel, outBestBuf, outKnifeBuf, outBatBuf)
+local function scanEnvironment(maxDist, preferredModel, outBestBuf, outKnifeBuf, outBatBuf, outEmoBuf)
     local myHRP = myCache.hrp
     if not myHRP then
-        return nil, nil, nil, math.huge
+        return nil, nil, nil, math.huge, nil, nil
     end
     local myPos = myHRP.Position
     local mx, my, mz = myPos.X, myPos.Y, myPos.Z
@@ -814,18 +844,24 @@ local function scanEnvironment(maxDist, preferredModel, outBestBuf, outKnifeBuf,
 
     local checkKnife = (outKnifeBuf ~= nil) or state.antiEmo
     local checkBat = (outBatBuf ~= nil) and state.antiEmo
-    local scanMax = (checkKnife or checkBat) and math.max(maxDist, 22) or maxDist
+    local checkEmo = (outEmoBuf ~= nil) and (myCache.weapon == "knife")
+    local scanMax = (checkKnife or checkBat) and math.max(maxDist, 24) or maxDist
     local scanMaxSq = scanMax * scanMax
     local lockMaxSq = maxDist * maxDist
 
     local bestEntry, bestPos, bestDx, bestDz, bestDist, bestDy = nil, nil, 0, 0, 0, 0
     local bestScore = -math.huge
 
+    local emoEntry, emoPos, emoDx, emoDz, emoDist, emoDy = nil, nil, 0, 0, 0, 0
+    local emoScoreBest = -math.huge
+    local altCloseEntry = nil
+    local altCloseScore = -math.huge
+
     local knifeEntry, knifePos, knifeDx, knifeDz, knifeDy = nil, nil, 0, 0, 0
     local knifeDist = 22.0001
 
     local batEntry, batPos, batDx, batDz, batDy = nil, nil, 0, 0, 0
-    local batDist = 18.0001
+    local batDist = 24.0001
 
     local nearestThreat = math.huge
 
@@ -879,20 +915,23 @@ local function scanEnvironment(maxDist, preferredModel, outBestBuf, outKnifeBuf,
             local dirZ = (dist > 0.1) and (dz * invDist) or -1
             local aimDot = (dist > 0.1) and (camLookX * dirX + camLookZ * dirZ) or 1
 
+            local tFaceDot = 1
+            if dist > 0.42 then
+                local hcf = e.head.CFrame
+                local hx, hz = hcf.LookVector.X, hcf.LookVector.Z
+                local hm = math.sqrt(hx * hx + hz * hz)
+                if hm > 0.001 then
+                    tFaceDot = (hx / hm) * (-dirX) + (hz / hm) * (-dirZ)
+                end
+            end
+
             local score = aimDot * 135 - dist * 7
             if not isHealLocked then score += 380 end
             if not isRagdolled then score += 260 end
             if dist <= 5.8 then score += 190 end
             if e.model == preferredModel then score += 210 end
-            if dist <= 0.42 then
+            if dist <= 0.42 or tFaceDot >= FRONT_CONE_DOT then
                 score += 90
-            else
-                local hcf = e.head.CFrame
-                local hx, hz = hcf.LookVector.X, hcf.LookVector.Z
-                local hm = math.sqrt(hx * hx + hz * hz)
-                if hm > 0.001 and ((hx / hm) * (-dirX) + (hz / hm) * (-dirZ)) >= FRONT_CONE_DOT then
-                    score += 90
-                end
             end
 
             if score > bestScore then
@@ -904,13 +943,66 @@ local function scanEnvironment(maxDist, preferredModel, outBestBuf, outKnifeBuf,
                 bestDist = dist
                 bestDy = dy
             end
+
+            if checkEmo and not isRagdolled then
+                local hum = e.hum
+                local hp = hum and hum.Health or 100
+                local maxHp = hum and hum.MaxHealth or 100
+                local hpRatio = (maxHp > 0) and (hp / maxHp) or 1
+
+                local es = aimDot * 45 - dist * 24
+                if dist <= 3.8 then
+                    es += 1200
+                elseif dist <= 6.5 then
+                    es += 720
+                elseif dist <= 10.5 then
+                    es += 320
+                end
+                if tFaceDot <= 0.15 then
+                    es += 380
+                end
+                if hp <= 75 or hpRatio <= 0.75 then
+                    es += 320
+                end
+                if hp <= 45 or hpRatio <= 0.45 then
+                    es += 140
+                end
+                if not isHealLocked then
+                    es += 260
+                end
+                if not e.aiming then
+                    es += 90
+                end
+                if e.model == preferredModel then
+                    es += 60
+                end
+
+                if es > emoScoreBest then
+                    if emoEntry ~= nil and emoDist <= 5.0 then
+                        altCloseEntry = emoEntry
+                        altCloseScore = emoScoreBest
+                    end
+                    emoScoreBest = es
+                    emoEntry = e
+                    emoPos = tPos
+                    emoDx = dx
+                    emoDz = dz
+                    emoDist = dist
+                    emoDy = dy
+                elseif dist <= 5.0 and es > altCloseScore then
+                    altCloseScore = es
+                    altCloseEntry = e
+                end
+            end
         end
     end
 
     local bestGeom = bestEntry and populateGeometryFromEntry(bestEntry, myPos, bestPos, bestDx, bestDz, bestDist, bestDy, outBestBuf) or nil
     local knifeGeom = (outKnifeBuf and knifeEntry) and populateGeometryFromEntry(knifeEntry, myPos, knifePos, knifeDx, knifeDz, knifeDist, knifeDy, outKnifeBuf) or nil
     local batGeom = (outBatBuf and batEntry) and populateGeometryFromEntry(batEntry, myPos, batPos, batDx, batDz, batDist, batDy, outBatBuf) or nil
-    return bestGeom, knifeGeom, batGeom, nearestThreat
+    local emoGeom = (outEmoBuf and emoEntry) and populateGeometryFromEntry(emoEntry, myPos, emoPos, emoDx, emoDz, emoDist, emoDy, outEmoBuf) or nil
+    local altModel = (altCloseEntry and altCloseEntry ~= emoEntry) and altCloseEntry.model or nil
+    return bestGeom, knifeGeom, batGeom, nearestThreat, emoGeom, altModel
 end
 
 local function findBestTarget(maxDist, preferredModel)
@@ -953,7 +1045,7 @@ local function findNearestKnifeThreat(maxDist)
     return closestEntry and populateGeometryFromEntry(closestEntry, myPos, cPos, cDx, cDz, closestDist, cDy) or nil
 end
 
-local function findCritWindowTarget(maxCritRange, preferredModel, outBuf)
+local function findCritWindowTarget(maxCritRange, preferredModel, outBuf, allowHealing)
     local myHRP = myCache.hrp
     if not myHRP then return nil end
     local myPos = myHRP.Position
@@ -965,7 +1057,7 @@ local function findCritWindowTarget(maxCritRange, preferredModel, outBuf)
 
     for i = 1, #enemyList do
         local e = enemyList[i]
-        if not isEntryAlive(e) or e.ragdoll or (e.healing and not e.healFreeMove) or e.reviving then continue end
+        if not isEntryAlive(e) or e.ragdoll or ((not allowHealing) and ((e.healing and not e.healFreeMove) or e.reviving)) then continue end
         local tPos = e.hrp.Position
         local dy = math.abs(tPos.Y - my)
         if dy > 4.2 then continue end
@@ -1078,7 +1170,7 @@ local mainFrame = Instance.new("Frame")
 mainFrame.Name = "MainFrame"
 mainFrame.AnchorPoint = Vector2.new(1, 0)
 mainFrame.Position = UDim2.new(1, -20, 0, 74)
-mainFrame.Size = UDim2.fromOffset(330, 184)
+mainFrame.Size = UDim2.fromOffset(330, 217)
 mainFrame.BackgroundColor3 = Color3.fromRGB(14, 11, 24)
 mainFrame.BorderSizePixel = 0
 mainFrame.Parent = hudGui
@@ -1144,7 +1236,7 @@ local closeBtn = makeHdrBtn("×", 8, 22, Color3.fromRGB(150, 42, 62), 12)
 
 local body = Instance.new("Frame")
 body.LayoutOrder = 2
-body.Size = UDim2.new(1, 0, 0, 150)
+body.Size = UDim2.new(1, 0, 0, 183)
 body.BackgroundTransparency = 1
 body.Parent = mainFrame
 
@@ -1205,7 +1297,7 @@ targetSubLbl.Parent = targetBox
 -- 2x2 Clean Button Grid (Cri 100% + Native Lunge + Fast Recover + Anti-Emo 100%)
 local gridFrame = Instance.new("Frame")
 gridFrame.LayoutOrder = 2
-gridFrame.Size = UDim2.new(1, 0, 0, 61)
+gridFrame.Size = UDim2.new(1, 0, 0, 94)
 gridFrame.BackgroundTransparency = 1
 gridFrame.Parent = body
 
@@ -1233,6 +1325,7 @@ local criBtn = makeGridBtn(1, "🎯 Cri 100%: ON")
 local dashBtn = makeGridBtn(2, "🚀 พุ่งเนียน: ON")
 local recoverBtn = makeGridBtn(3, "⚡ รีตัวไว: ON")
 local antiEmoBtn = makeGridBtn(4, "🛡️ หัวแข็ง+Emo: ON")
+local stamBtn = makeGridBtn(5, "🔋 Stamina ∞: ON")
 
 local footerLbl = Instance.new("TextLabel")
 footerLbl.LayoutOrder = 3
@@ -1281,6 +1374,7 @@ local CLR_ON_FIST = Color3.fromRGB(180, 83, 9)
 local CLR_ON_DASH = Color3.fromRGB(79, 70, 229)
 local CLR_ON_REC = Color3.fromRGB(13, 148, 136)
 local CLR_ON_EMO = Color3.fromRGB(147, 51, 234)
+local CLR_ON_STAM = Color3.fromRGB(234, 179, 8)
 local CLR_OFF_BG = Color3.fromRGB(36, 31, 56)
 local CLR_WHITE = Color3.fromRGB(255, 255, 255)
 local CLR_OFF_TXT = Color3.fromRGB(210, 202, 232)
@@ -1300,7 +1394,7 @@ local CLR_STROKE_IDLE = Color3.fromRGB(70, 58, 102)
 
 local uiCache = {
     titleTxt = nil, criTxt = nil, criBg = nil, criFg = nil,
-    dash = nil, rec = nil, emo = nil,
+    dash = nil, rec = nil, emo = nil, stam = nil,
     rangeTxt = nil, espOn = nil,
     mainTxt = nil, subTxt = nil, subClr = nil, strokeClr = nil, footerTxt = nil,
 }
@@ -1349,7 +1443,7 @@ local function refreshUI()
     end
 
     local mainTxt, subTxt, subClr, strokeClr
-    local t = currentTargetInfo
+    local t = (isKnife and currentEmoInfo) or currentTargetInfo
     if t then
         local hp = t.hum
         local hpInt = hp and math.ceil(hp.Health) or -1
@@ -1360,9 +1454,9 @@ local function refreshUI()
             or string.format("🎯 %s · %.1fm%s", t.model.Name, distTenths, tag)
 
         if isKnife then
-            if t.dist <= 5.8 then
+            if t.dist <= 4.6 then
                 subTxt = (autoEmoState.armed and knifeDodgeState.active)
-                    and "🦈 ล็อก Triple Emo 100% — เข้าใกล้/คลิกตี KO!"
+                    and "🦈 ล็อก Hyper-Emo 100% — เข้าใกล้/คลิกตี KO!"
                     or (autoEmoState.armed and "🦈 ล็อก autoEmoHold — กำลังเข้าเงื่อนไข Emo!" or "🦈 ระยะประชิด — คลิกตีแทง / Emo 100%")
                 subClr = CLR_SUB_KNIFE
                 strokeClr = CLR_STROKE_KNIFE
@@ -1385,18 +1479,22 @@ local function refreshUI()
                 or "⚠️ ถือหมัด — หยิบ 🦈ปากฉลาม(Emo) หรือ 🎱ไม้พลู(Cri)"
             subClr = CLR_SUB_WARN
             strokeClr = CLR_STROKE_WARN
-        elseif t.dist <= 5.8 then
+        elseif t.dist > 9.5 and state.nativeDash then
+            subTxt = string.format("🌀 ไม้พลูพุ่ง %s เจาะหัว (%.1fm) — คลิกตีได้เลย", t.dist > 16.5 and "180" or "M180", distTenths)
+            subClr = CLR_SUB_LOCK
+            strokeClr = CLR_ON_EMO
+        elseif t.isAiming and t.dist > 4.6 and state.nativeDash then
+            subTxt = string.format("🌀 พุ่ง M180 ทะลุกันหัว (%.1fm) — คลิกตีได้เลย", distTenths)
+            subClr = CLR_SUB_LOCK
+            strokeClr = CLR_ON_EMO
+        elseif t.dist <= 4.5 or (t.dist <= 5.8 and not state.nativeDash) then
             subTxt = "🟢 ไม้พลูระยะหวังผล — คลิกตีติดคริหัว 100%"
             subClr = CLR_SUB_CRIT
             strokeClr = CLR_STROKE_CRIT
-        elseif t.dist <= 13.5 and state.nativeDash then
+        elseif t.dist <= 9.5 and state.nativeDash then
             subTxt = string.format("🚀 ไม้พลูพุ่งวิ่งฟาดเนียน (%.1fm) — คลิกตีได้เลย", distTenths)
             subClr = CLR_SUB_DASH
             strokeClr = CLR_ON_DASH
-        elseif state.nativeDash then
-            subTxt = string.format("🌀 ไม้พลูพุ่ง %s เกมล้วน (%.1fm) — คลิกตีได้เลย", t.dist > 16.5 and "180" or "M180", distTenths)
-            subClr = CLR_SUB_LOCK
-            strokeClr = CLR_ON_EMO
         else
             subTxt = string.format("🔎 ล็อกเป้า %.1fm (≤ %dm)", distTenths, rangeM)
             subClr = CLR_SUB_LOCK
@@ -1428,6 +1526,7 @@ local function refreshUI()
         or (uiCache.dash ~= state.nativeDash)
         or (uiCache.rec ~= state.fastRecover)
         or (uiCache.emo ~= state.antiEmo)
+        or (uiCache.stam ~= state.infStamina)
         or (uiCache.rangeTxt ~= rangeTxt)
         or (uiCache.espOn ~= state.showHighlight)
         or (uiCache.mainTxt ~= mainTxt)
@@ -1469,6 +1568,10 @@ local function refreshUI()
     if uiCache.emo ~= state.antiEmo then
         uiCache.emo = state.antiEmo
         styleToggle(antiEmoBtn, state.antiEmo, "🛡️ หัวแข็ง+Emo: ON", "🛡️ หัวแข็ง+Emo: OFF", CLR_ON_EMO)
+    end
+    if uiCache.stam ~= state.infStamina then
+        uiCache.stam = state.infStamina
+        styleToggle(stamBtn, state.infStamina, "🔋 Stamina ∞: ON", "🔋 Stamina ∞: OFF", CLR_ON_STAM)
     end
     if uiCache.rangeTxt ~= rangeTxt then
         uiCache.rangeTxt = rangeTxt
@@ -1513,6 +1616,11 @@ end))
 trackConn(dashBtn.MouseButton1Click:Connect(function() state.nativeDash = not state.nativeDash refreshUI() end))
 trackConn(recoverBtn.MouseButton1Click:Connect(function() state.fastRecover = not state.fastRecover refreshUI() end))
 trackConn(antiEmoBtn.MouseButton1Click:Connect(function() state.antiEmo = not state.antiEmo refreshUI() end))
+trackConn(stamBtn.MouseButton1Click:Connect(function()
+    state.infStamina = not state.infStamina
+    applyInfStamina()
+    refreshUI()
+end))
 trackConn(rangeHdrBtn.MouseButton1Click:Connect(function() state.rangeIdx = (state.rangeIdx % #RANGE_PRESETS) + 1 refreshUI() end))
 trackConn(espHdrBtn.MouseButton1Click:Connect(function()
     state.showHighlight = not state.showHighlight
@@ -1523,7 +1631,7 @@ trackConn(minBtn.MouseButton1Click:Connect(function()
     state.minimized = not state.minimized
     body.Visible = not state.minimized
     hmask.Visible = not state.minimized
-    mainFrame.Size = UDim2.fromOffset(330, state.minimized and 34 or 184)
+    mainFrame.Size = UDim2.fromOffset(330, state.minimized and 34 or 217)
     minBtn.Text = state.minimized and "+" or "−"
 end))
 trackConn(closeBtn.MouseButton1Click:Connect(function()
@@ -1560,9 +1668,9 @@ end
 
 local function shouldPushAimGuard(now)
     if not state.antiEmo then return false end
-    local hasKnifeClose = nearestKnifeInfo ~= nil and nearestKnifeInfo.dist <= 22
-    local hasBatClose = nearestBatInfo ~= nil and nearestBatInfo.dist <= 16
-    local hasThreatClose = nearestThreatDist <= 14
+    local hasKnifeClose = nearestKnifeInfo ~= nil and nearestKnifeInfo.dist <= 24
+    local hasBatClose = nearestBatInfo ~= nil and nearestBatInfo.dist <= 24
+    local hasThreatClose = nearestThreatDist <= 18
     local recentThreat = (now <= emoDefenseState.knifeThreatUntil) or (now <= emoDefenseState.batThreatUntil)
     if not (hasKnifeClose or hasBatClose or hasThreatClose or recentThreat) then
         return false
@@ -1574,8 +1682,9 @@ local function shouldForceServerAim(now)
     if isMenuOrBusy() or isRelaxSafeNow() or myCache.healing then
         return false
     end
-    if state.critEnabled and myCache.weapon == "knife" and currentTargetInfo ~= nil
-       and not currentTargetInfo.isRagdolled and currentTargetInfo.dist <= 16 then
+    local knifeTgt = currentEmoInfo or currentTargetInfo
+    if state.critEnabled and myCache.weapon == "knife" and knifeTgt ~= nil
+       and not knifeTgt.isRagdolled and knifeTgt.dist <= getLockRange() then
         return true
     end
     return shouldPushAimGuard(now)
@@ -1618,32 +1727,39 @@ local function handleNamecallArgs(self, cmd, payload)
             emoDefenseState.knifeThreatUntil = 0
             local best = findBestTarget(getLockRange(), payload.target)
             if best then
+                local atkTgt = (weapon == "knife" and state.critEnabled and currentEmoInfo
+                    and isValidEnemyModel(currentEmoInfo.model)
+                    and (currentEmoInfo.dist <= 6.5 or currentEmoInfo.dist <= best.dist))
+                    and currentEmoInfo or best
                 local patched = copyTable(payload)
-                patched.target = best.model
-                patched.camLook = best.flatDir
-                patched.moveDir = best.flatDir
+                patched.target = atkTgt.model
+                patched.camLook = atkTgt.flatDir
+                patched.moveDir = atkTgt.flatDir
 
-                if state.critEnabled and weapon == "knife" and not best.isRagdolled and not isAirborneNow() then
-                    local tgt = best.model
+                if state.critEnabled and weapon == "knife" and not atkTgt.isRagdolled and not isAirborneNow() then
+                    local tgt = atkTgt.model
                     task.defer(function()
                         if active and state.critEnabled and myCache.weapon == "knife" and not isMenuOrBusy() and not isRelaxSafeNow() and not isAirborneNow() then
                             stancePushPayload.aiming = true
                             stancePushPayload.moving = myCache.hum ~= nil and myCache.hum.MoveDirection.Magnitude > 0.1
                             stancePushPayload.locoMode = stancePushPayload.moving and "run" or "idle"
                             pcall(realFireServer, CombatRemote, "stance", stancePushPayload)
-                            setKnifeDodgeHold(true, getMoveDodgeSide(), true)
-                            setAutoEmoHold(true, tgt, true)
+                            setKnifeDodgeHold(true, getMoveDodgeSide(), true, 0.08)
+                            setAutoEmoHold(true, tgt, true, 0.08)
                         end
                     end)
                 end
 
                 local curSpin = typeof(payload.spinDir) == "string" and payload.spinDir or ""
                 if weapon == "knife" then
-                    -- Knife Emo-Max Attack Selector:
+                    -- Knife Hyper-Emo Attack Selector:
                     --   > 13.5m: KnifeShortM180 spin-dash into Emo zone
-                    --   3.6..13.5m: KnifeRunAttack native sprint-dash into Emo zone
-                    --   <= 3.6m: Fast KnifeShort0 (0.35s stab instead of 2.0s WalkAttack -> instant follow-up Emo!)
-                    if state.nativeDash and best.dist > 13.5 and curSpin == "" then
+                    --   4.6..13.5m: KnifeRunAttack sprint-lunge into Emo zone
+                    --   <= 4.6m: Fast KnifeShort0 (0.356s hit vs 1.5s RunAttack -> instant chip/Emo combo!)
+                    --   Preserve stealth behind back <= 4.2m so KnifeStealthKill can trigger natively.
+                    local allowStealth = (payload.stealth == true) and atkTgt.dist <= 4.2 and atkTgt.frontDot <= 0.15
+                    local wantStealth = allowStealth and true or false
+                    if state.nativeDash and atkTgt.dist > 13.5 and curSpin == "" then
                         patched.moveState = "strafing"
                         patched.shiftHeld = false
                         patched.stealth = false
@@ -1652,9 +1768,9 @@ local function handleNamecallArgs(self, cmd, payload)
                         state.dashesTriggered += 1
                     elseif curSpin ~= "" and state.nativeDash then
                         patched.boostSpin = true
-                        patched.stealth = false
+                        patched.stealth = wantStealth
                         state.dashesTriggered += 1
-                    elseif state.nativeDash and best.dist > 3.6 then
+                    elseif state.nativeDash and atkTgt.dist > 4.6 then
                         patched.moveState = "running"
                         patched.shiftHeld = true
                         patched.stealth = false
@@ -1664,12 +1780,12 @@ local function handleNamecallArgs(self, cmd, payload)
                     elseif state.critEnabled and curSpin == "" then
                         patched.moveState = "still"
                         patched.shiftHeld = false
-                        patched.stealth = false
+                        patched.stealth = wantStealth
                         patched.spinDir = ""
                         patched.boostSpin = false
                     end
-                elseif state.nativeDash and best.dist > 5.2 then
-                    if best.dist > 13.5 and weapon == "bat" and curSpin == "" then
+                elseif state.nativeDash and (best.dist > 4.5 or curSpin ~= "") then
+                    if weapon == "bat" and curSpin == "" and (best.dist > 9.5 or (best.isAiming and best.dist > 4.6)) then
                         patched.moveState = "strafing"
                         patched.shiftHeld = false
                         patched.stealth = false
@@ -1702,12 +1818,13 @@ local function handleNamecallArgs(self, cmd, payload)
     elseif state.critEnabled and myCache.weapon == "bat" and type(payload) == "table" then
         if cmd == "batHeadCrit" then
             if swingState.active then
-                if swingState.critConfirmed or (swingState.critSent and swingState.critAttempts > 0) then
+                local nowC = os.clock()
+                if swingState.critConfirmed or swingState.critAttempts >= 12 or (swingState.critSent and (nowC - swingState.lastCritFireT) < 0.04) then
                     return false, nil, nil
                 end
                 swingState.critSent = true
                 swingState.critAttempts += 1
-                swingState.lastCritFireT = os.clock()
+                swingState.lastCritFireT = nowC
                 local cand = findCritWindowTarget(swingState.maxCritRange, payload.target or swingState.target, critCandBuf)
                 if cand then
                     swingState.lastFireDist = cand.dist
@@ -1908,47 +2025,72 @@ trackConn(CombatRemote.OnClientEvent:Connect(function(cmd, payload)
                 if myHRP and eHRP then
                     local delta = myHRP.Position - eHRP.Position
                     local flatDist = math.sqrt(delta.X * delta.X + delta.Z * delta.Z)
-                    local maxThreatRange = (threatKind == "knife") and 11.5 or 10.5
+                    local maxThreatRange = (threatKind == "knife") and 12.0 or 11.5
                     if flatDist <= maxThreatRange and math.abs(delta.Y) <= 5.5 then
                         if threatKind == "knife" then
                             emoDefenseState.knifeAttacker = attacker
-                            emoDefenseState.knifeThreatUntil = now + (isExec and 1.1 or 0.85)
+                            emoDefenseState.knifeThreatUntil = now + (isExec and 1.15 or 0.90)
                         else
                             emoDefenseState.batAttacker = attacker
-                            emoDefenseState.batThreatUntil = now + 0.72
+                            emoDefenseState.batThreatUntil = now + 0.80
                         end
-                        if (now - emoDefenseState.lastEmoCountT) >= 0.5 then
+                        if (now - emoDefenseState.lastEmoCountT) >= 0.45 then
                             emoDefenseState.lastEmoCountT = now
                             state.emosBlocked += 1
                         end
 
                         -- Layer E3 / Hard-Head Dodge: Native dodge-hold vs incoming Knife or Bat swing
-                        if not isAirborneNow() and not swingState.active and (now - lastManualClickT) > 0.25 then
-                            local dodgeRange = (threatKind == "knife") and 10.5 or 7.8
-                            if myCache.stamina >= 16 and flatDist <= dodgeRange and (now - emoDefenseState.lastDodgeT) >= 0.55 then
+                        if not isAirborneNow() and not swingState.active and (now - lastManualClickT) > 0.18 then
+                            local dodgeRange = (threatKind == "knife") and 10.5 or 8.8
+                            if myCache.stamina >= 16 and flatDist <= dodgeRange and (now - emoDefenseState.lastDodgeT) >= 0.52 then
                                 emoDefenseState.lastDodgeT = now
                                 emoDefenseState.holdingDodge = true
                                 emoDefenseState.holdSide = (emoDefenseState.holdSide == "L") and "R" or "L"
                                 pcall(realFireServer, CombatRemote, "dodgeHold", { active = true, side = emoDefenseState.holdSide })
-                                task.delay(0.28, function()
-                                    if active and emoDefenseState.holdingDodge and (os.clock() - emoDefenseState.lastDodgeT) >= 0.25 then
+                                task.delay(0.32, function()
+                                    if active and emoDefenseState.holdingDodge and (os.clock() - emoDefenseState.lastDodgeT) >= 0.28 then
                                         emoDefenseState.holdingDodge = false
-                                        if not UserInputService:IsKeyDown(Enum.KeyCode.Space) then
+                                        if not (state.critEnabled and myCache.weapon == "knife" and knifeDodgeState.active)
+                                           and not UserInputService:IsKeyDown(Enum.KeyCode.Space) then
                                             pcall(realFireServer, CombatRemote, "dodgeHold", { active = false, side = "C" })
                                         end
                                     end
                                 end)
+                            elseif threatKind == "bat" and myCache.stamina < 16 and flatDist <= 5.6 and hum and (now - emoDefenseState.lastJumpT) >= 0.95 then
+                                local myLook = Vector3.new(myHRP.CFrame.LookVector.X, 0, myHRP.CFrame.LookVector.Z)
+                                local toAtk = Vector3.new(eHRP.Position.X - myHRP.Position.X, 0, eHRP.Position.Z - myHRP.Position.Z)
+                                if myLook.Magnitude > 0.01 and toAtk.Magnitude > 0.01 and myLook.Unit:Dot(toAtk.Unit) > 0.10 then
+                                    emoDefenseState.lastJumpT = now
+                                    hum.Jump = true
+                                end
                             end
                         end
 
-                        -- Layer E4: Safe Hop only against ultra-close Knife Emo lunge (turning handles Bat smoothly)
-                        if threatKind == "knife" and (isExec or flatDist <= 6.2) and hum and not isAirborneNow() and not swingState.active
-                           and (now - lastManualClickT) > 0.45 and (now - emoDefenseState.lastJumpT) >= 0.85 then
+                        -- Layer E4: Safe Hop against ultra-close Knife Emo lunge (never self-cancel own Shark Emo!)
+                        local selfEmoLocked = (state.critEnabled and myCache.weapon == "knife" and autoEmoState.armed and currentEmoInfo ~= nil and currentEmoInfo.dist <= 6.5)
+                        if threatKind == "knife" and (isExec or (flatDist <= 6.2 and not selfEmoLocked))
+                           and hum and not isAirborneNow() and not swingState.active and not knifeSwing.active
+                           and (now - lastManualClickT) > 0.42 and (now - emoDefenseState.lastJumpT) >= 0.85 then
                             emoDefenseState.lastJumpT = now
                             hum.Jump = true
                         end
                     end
                 end
+            end
+        end
+    elseif cmd == "counterReady" then
+        if state.critEnabled and myCache.weapon == "knife" and not isMenuOrBusy() and not isRelaxSafeNow() and not isAirborneNow() then
+            knifeSwing.counterUntil = os.clock() + 0.65
+            autoEmoState.lastSentT = 0
+            knifeDodgeState.lastSentT = 0
+            local emoTgt = currentEmoInfo or currentTargetInfo
+            if emoTgt and isValidEnemyModel(emoTgt.model) then
+                task.defer(function()
+                    if active and state.critEnabled and myCache.weapon == "knife" and not isMenuOrBusy() and not isRelaxSafeNow() and not isAirborneNow() then
+                        setKnifeDodgeHold(true, getMoveDodgeSide(), true, 0.06)
+                        setAutoEmoHold(true, emoTgt.model, true, 0.06)
+                    end
+                end)
             end
         end
     elseif cmd == "actionLock" and type(payload) == "table" then
@@ -1968,7 +2110,10 @@ trackConn(CombatRemote.OnClientEvent:Connect(function(cmd, payload)
             swingState.swingNonce = nil
             knifeSwing.active = false
             knifeSwing.swingNonce = nil
+            knifeSwing.counterUntil = 0
             knifeSwing.target = payload.homingTarget or knifeSwing.target
+            lastEmoLandedT = now
+            emoLockStartT = now + dur
             autoEmoState.lastSentT = 0
             knifeDodgeState.lastSentT = 0
             state.emosLanded += 1
@@ -2083,12 +2228,12 @@ trackConn(CombatRemote.OnClientEvent:Connect(function(cmd, payload)
             swingState.bodyCounted = false
 
             local isSpin180 = (rmClip == "BatShortM180" or rmClip == "BatShort180")
-            local bodyPad = (rmClip == "BatWalkAttack" and 0.26)
-                or (rmClip == "BatShortM180" and 0.24)
-                or (rmClip == "BatShort180" and 0.22)
-                or 0.16
+            local bodyPad = (rmClip == "BatWalkAttack" and 0.27)
+                or (rmClip == "BatShortM180" and 0.25)
+                or (rmClip == "BatShort180" and 0.23)
+                or 0.17
             swingState.maxCritRange = (rmClip == "BatShortM180") and 5.8 or 5.5
-            swingState.earliestCritT = isSpin180 and math.max(0.05, homingDur - 0.24) or math.max(0.06, homingDur - 0.18)
+            swingState.earliestCritT = isSpin180 and math.max(0.045, homingDur - 0.25) or math.max(0.05, homingDur - 0.22)
             swingState.bodyFallbackT = math.min(dur * 0.92, homingDur + bodyPad)
             state.swingsTracked += 1
         elseif isKnifeAttack and payload.snapPos == nil and myCache.weapon == "knife" then
@@ -2104,6 +2249,7 @@ trackConn(CombatRemote.OnClientEvent:Connect(function(cmd, payload)
                 or math.max(0.06, homingDur - 0.14)
             knifeSwing.latestT = math.min(dur * 0.92, homingDur + 0.30)
             knifeSwing.target = (typeof(payload.homingTarget) == "Instance" and payload.homingTarget)
+                or (currentEmoInfo and currentEmoInfo.model)
                 or (currentTargetInfo and currentTargetInfo.model)
                 or nil
             knifeSwing.meleeSent = false
@@ -2179,6 +2325,10 @@ trackConn(CombatRemote.OnClientEvent:Connect(function(cmd, payload)
         if knifeSwing.active and (now - knifeSwing.startT) <= 1.3 and isNearTargetOrSelf(payload.pos) then
             knifeSwing.confirmed = true
             knifeSwing.meleeSent = true
+            -- Victim HP just dropped / stun triggered: immediately push fresh Emo lock on follow-up frame
+            autoEmoState.lastSentT = 0
+            knifeDodgeState.lastSentT = 0
+            emoLockStartT = 0
         end
     elseif cmd == "combatSfx" then
         handleCombatSfxPayload(payload)
@@ -2252,6 +2402,10 @@ trackConn(LocalPlayer.CharacterAdded:Connect(function(newChar)
     swingState.swingNonce = nil
     knifeSwing.active = false
     knifeSwing.swingNonce = nil
+    knifeSwing.counterUntil = 0
+    currentEmoInfo = nil
+    altEmoModel = nil
+    emoReEdgeUntil = 0
     swingState.critConfirmed = false
     swingState.actionBusyUntil = 0
     recoveryState.stunEnd = 0
@@ -2297,15 +2451,15 @@ local function processCritFrame(now)
         return
     end
 
-    if swingState.critAttempts < 8 then
-        local pastGrace = elapsed >= (swingState.earliestCritT + 0.05)
+    if swingState.critAttempts < 12 then
+        local pastGrace = elapsed >= (swingState.earliestCritT + 0.03)
         local nearEnd = elapsed >= (swingState.bodyFallbackT - 0.06)
         local angleOk = cand.inFrontCone or pastGrace or (nearEnd and cand.frontDot >= -0.05)
-        if (cand.dist <= 4.85 or pastGrace) and angleOk then
+        if (cand.dist <= 5.2 or pastGrace) and angleOk then
             local dtSinceFire = now - swingState.lastCritFireT
-            local closedSweetSpot = (swingState.critAttempts > 0 and swingState.lastFireDist > 4.25 and cand.dist <= 3.95 and dtSinceFire >= 0.05)
-            local enteredFrontCone = (swingState.critAttempts > 0 and not swingState.lastFireInCone and cand.inFrontCone and dtSinceFire >= 0.05)
-            if (swingState.critAttempts == 0) or (dtSinceFire >= 0.095) or closedSweetSpot or enteredFrontCone then
+            local closedSweetSpot = (swingState.critAttempts > 0 and (swingState.lastFireDist - cand.dist >= 0.30 or (swingState.lastFireDist > 4.25 and cand.dist <= 3.95)) and dtSinceFire >= 0.035)
+            local enteredFrontCone = (swingState.critAttempts > 0 and not swingState.lastFireInCone and cand.inFrontCone and dtSinceFire >= 0.035)
+            if (swingState.critAttempts == 0) or (dtSinceFire >= 0.045) or closedSweetSpot or enteredFrontCone then
                 swingState.critAttempts += 1
                 swingState.lastCritFireT = now
                 swingState.lastFireDist = cand.dist
@@ -2341,7 +2495,7 @@ local function processKnifeMeleeFrame(now)
     if elapsed < knifeSwing.earliestT then
         return
     end
-    local cand = findCritWindowTarget(5.05, knifeSwing.target, critCandBuf)
+    local cand = findCritWindowTarget(5.05, knifeSwing.target, critCandBuf, true)
     if not cand then
         return
     end
@@ -2350,6 +2504,8 @@ local function processKnifeMeleeFrame(now)
         meleePayloadTbl.target = cand.model
         meleePayloadTbl.swingNonce = knifeSwing.swingNonce
         pcall(realFireServer, CombatRemote, "meleeContact", meleePayloadTbl)
+        autoEmoState.lastSentT = 0
+        knifeDodgeState.lastSentT = 0
     end
 end
 
@@ -2372,14 +2528,59 @@ local steppedGeomBuf = {}
 local steppedKnifeBuf = {}
 local steppedBatBuf = {}
 
-local function computeHardHeadEvadeDir(curFlat, toAttackerDir)
+local function computeEvadeAngleVec(toAttackerDir, backBias, sideSign)
     local px, pz = -toAttackerDir.Z, toAttackerDir.X
-    local side = (curFlat.X * px + curFlat.Z * pz) >= 0 and 1 or -1
-    -- 120 deg away from Bat attacker (dot = -0.50 << 0.173648 threshold -> blocks batHeadCrit cleanly!)
-    local ex = -toAttackerDir.X * 0.5 + (px * side) * 0.8660254
-    local ez = -toAttackerDir.Z * 0.5 + (pz * side) * 0.8660254
+    local sideScale = math.sqrt(math.max(0, 1 - backBias * backBias)) * sideSign
+    local ex = -toAttackerDir.X * backBias + px * sideScale
+    local ez = -toAttackerDir.Z * backBias + pz * sideScale
     local m = math.sqrt(ex * ex + ez * ez)
     return (m > 0.001) and Vector3.new(ex / m, 0, ez / m) or Vector3.new(-toAttackerDir.X, 0, -toAttackerDir.Z)
+end
+
+local function chooseHardHeadEvadeDir(myLook, toBatDir, kt, activeKnife)
+    local px, pz = -toBatDir.Z, toBatDir.X
+    local prefSide = (myLook.X * px + myLook.Z * pz) >= 0 and 1 or -1
+    -- Default 135 deg away (dot = -0.707 << 0.173648 threshold); tighten to 102 deg (-0.21) if needed for multi-threat
+    local candA = computeEvadeAngleVec(toBatDir, 0.70710678, prefSide)
+    if not kt then
+        return candA
+    end
+    local candB = computeEvadeAngleVec(toBatDir, 0.70710678, -prefSide)
+    local dA = candA:Dot(kt.flatDir)
+    local dB = candB:Dot(kt.flatDir)
+    local best135 = (dA >= dB) and candA or candB
+    local minKnifeDot = activeKnife and 0.50 or 0.25
+    if best135:Dot(kt.flatDir) >= minKnifeDot then
+        return best135
+    end
+    local compA = computeEvadeAngleVec(toBatDir, 0.21, prefSide)
+    local compB = computeEvadeAngleVec(toBatDir, 0.21, -prefSide)
+    local best102 = (compA:Dot(kt.flatDir) >= compB:Dot(kt.flatDir)) and compA or compB
+    if best102:Dot(kt.flatDir) >= (activeKnife and 0.65 or 0.35) then
+        return best102
+    end
+    return nil
+end
+
+local function applyDefenseOrient(fo, myHRP, myLook, targetDir, dt, immediate, modeName)
+    local wasEnabled = fo.Enabled
+    fo.Enabled = true
+    fo.RigidityEnabled = false
+    local aimDir = targetDir
+    if not immediate then
+        local refCF = wasEnabled and fo.CFrame or myHRP.CFrame
+        local curFlat = Vector3.new(refCF.LookVector.X, 0, refCF.LookVector.Z)
+        curFlat = (curFlat.Magnitude > 0.001) and curFlat.Unit or myLook
+        aimDir = computeSmoothLookDir(curFlat, targetDir, dt, true)
+        fo.MaxAngularVelocity = 38
+        fo.Responsiveness = 50
+    else
+        -- Active incoming swing: zero double-lerp lag, snap physically under ClientGuard caps (<= 48 / 65)
+        fo.MaxAngularVelocity = 46
+        fo.Responsiveness = 63
+    end
+    fo.CFrame = CFrame.lookAt(VEC_ZERO, aimDir)
+    orientMode = modeName
 end
 
 pcall(RunService.UnbindFromRenderStep, RunService, RENDER_BIND_NAME)
@@ -2396,12 +2597,24 @@ trackConn(RunService.Stepped:Connect(function()
     if not active then return end
     local now = os.clock()
     local isSwinging = swingState.active or knifeSwing.active
-    local manualWindow = (now - lastManualClickT) <= (myCache.weapon == "knife" and 0.65 or 0.35)
+    local manualWindow = (now - lastManualClickT) <= (myCache.weapon == "knife" and 0.72 or 0.40)
     local isCombatWeapon = (myCache.weapon == "bat" or myCache.weapon == "knife")
-    local needCritSteer = (isSwinging or manualWindow) and state.critEnabled and isCombatWeapon
-    local hasKnifeGuard = (now <= emoDefenseState.knifeThreatUntil) or (nearestKnifeInfo ~= nil and nearestKnifeInfo.dist <= 8.5)
-    local hasBatGuard = (now <= emoDefenseState.batThreatUntil) or (nearestBatInfo ~= nil and nearestBatInfo.dist <= 6.2)
-    local needDefenseSteer = state.antiEmo and not isSwinging and not manualWindow and (hasKnifeGuard or hasBatGuard)
+    local counterWindow = (myCache.weapon == "knife" and now <= knifeSwing.counterUntil)
+    local activeKnifeSwing = now <= emoDefenseState.knifeThreatUntil
+    local activeBatSwing = now <= emoDefenseState.batThreatUntil
+    local emoAssistTgt = (myCache.weapon == "knife" and state.critEnabled) and (currentEmoInfo or currentTargetInfo) or nil
+    local emoAssistReady = false
+    if emoAssistTgt and autoEmoState.armed and emoAssistTgt.dist <= 4.6 and not activeBatSwing then
+        local humRef = myCache.hum
+        local md = humRef and humRef.MoveDirection or VEC_ZERO
+        if md.Magnitude < 0.08 or emoAssistTgt.dist <= 3.6 or md.Unit:Dot(emoAssistTgt.flatDir) > -0.25 then
+            emoAssistReady = true
+        end
+    end
+    local needCritSteer = (isSwinging or manualWindow or counterWindow or emoAssistReady) and state.critEnabled and isCombatWeapon
+    local hasKnifeGuard = activeKnifeSwing or (nearestKnifeInfo ~= nil and nearestKnifeInfo.dist <= 9.0)
+    local hasBatGuard = activeBatSwing or (nearestBatInfo ~= nil and nearestBatInfo.dist <= 9.5)
+    local needDefenseSteer = state.antiEmo and not isSwinging and not manualWindow and not emoAssistReady and (hasKnifeGuard or hasBatGuard)
 
     -- Zero-cost idle exit when neither swinging nor defending
     if not needCritSteer and not needDefenseSteer then
@@ -2436,10 +2649,11 @@ trackConn(RunService.Stepped:Connect(function()
         return
     end
 
-    -- Priority 1: Active Bat/Knife Swing Aim & Emo Alignment
+    -- Priority 1: Brutal Crit & Hyper-Emo Target Lock
     if needCritSteer then
         local tgtModel = (swingState.active and swingState.target)
             or (knifeSwing.active and knifeSwing.target)
+            or (emoAssistTgt and emoAssistTgt.model)
             or (currentTargetInfo and currentTargetInfo.model)
         if tgtModel and isValidEnemyModel(tgtModel) then
             local geom = evaluateTargetGeometry(myHRP, tgtModel, steppedGeomBuf)
@@ -2451,12 +2665,9 @@ trackConn(RunService.Stepped:Connect(function()
                     local refCF = wasEnabled and fo.CFrame or myHRP.CFrame
                     local curFlat = Vector3.new(refCF.LookVector.X, 0, refCF.LookVector.Z)
                     curFlat = (curFlat.Magnitude > 0.001) and curFlat.Unit or geom.flatDir
-                    local elapsed = swingState.active and (now - swingState.startT) or 0
-                    local nearHit = (myCache.weapon == "knife")
-                        or (swingState.active and (elapsed >= math.max(0.02, swingState.earliestCritT - 0.12)))
-                    local smoothDir = computeSmoothLookDir(curFlat, geom.flatDir, dt, nearHit)
-                    fo.MaxAngularVelocity = 34
-                    fo.Responsiveness = 46
+                    local smoothDir = computeSmoothLookDir(curFlat, geom.flatDir, dt, true)
+                    fo.MaxAngularVelocity = 45
+                    fo.Responsiveness = 60
                     fo.CFrame = CFrame.lookAt(VEC_ZERO, smoothDir)
                     orientMode = "crit"
                 end
@@ -2465,41 +2676,31 @@ trackConn(RunService.Stepped:Connect(function()
         end
     end
 
-    -- Priority 2: Unified Anti-Emo + Hard-Head Anti-Bat-Crit Orientation
+    -- Priority 2: Max Hard-Head (Anti-Bat-Crit) + Anti-Emo Orientation
     if needDefenseSteer and fo and fo:IsA("AlignOrientation") then
         local kt = nil
-        if now <= emoDefenseState.knifeThreatUntil and isValidEnemyModel(emoDefenseState.knifeAttacker) then
+        if activeKnifeSwing and isValidEnemyModel(emoDefenseState.knifeAttacker) then
             local g = evaluateTargetGeometry(myHRP, emoDefenseState.knifeAttacker, steppedKnifeBuf)
-            if g and g.dist <= 10.5 then kt = g end
+            if g and g.dist <= 11.5 then kt = g end
         end
-        kt = kt or (nearestKnifeInfo and nearestKnifeInfo.dist <= 8.5 and nearestKnifeInfo or nil)
+        kt = kt or (nearestKnifeInfo and nearestKnifeInfo.dist <= 9.0 and nearestKnifeInfo or nil)
 
         local bt = nil
-        if now <= emoDefenseState.batThreatUntil and isValidEnemyModel(emoDefenseState.batAttacker) then
+        if activeBatSwing and isValidEnemyModel(emoDefenseState.batAttacker) then
             local g = evaluateTargetGeometry(myHRP, emoDefenseState.batAttacker, steppedBatBuf)
-            if g and g.dist <= 10.5 then bt = g end
+            if g and g.dist <= 11.5 then bt = g end
         end
-        bt = bt or (nearestBatInfo and nearestBatInfo.dist <= 6.2 and nearestBatInfo.inFrontCone and nearestBatInfo or nil)
+        bt = bt or (nearestBatInfo and nearestBatInfo.dist <= 9.5 and nearestBatInfo or nil)
 
         local myLook = Vector3.new(myHRP.CFrame.LookVector.X, 0, myHRP.CFrame.LookVector.Z)
         myLook = (myLook.Magnitude > 0.001) and myLook.Unit or VEC_FWD
 
         if bt then
-            local evadeDir = computeHardHeadEvadeDir(myLook, bt.flatDir)
-            local safeFromKnife = (kt == nil) or (evadeDir:Dot(kt.flatDir) >= 0.28)
-            if safeFromKnife then
-                if myLook:Dot(bt.flatDir) > -0.15 then
-                    local wasEnabled = fo.Enabled
-                    fo.Enabled = true
-                    fo.RigidityEnabled = false
-                    local refCF = wasEnabled and fo.CFrame or myHRP.CFrame
-                    local curFlat = Vector3.new(refCF.LookVector.X, 0, refCF.LookVector.Z)
-                    curFlat = (curFlat.Magnitude > 0.001) and curFlat.Unit or myLook
-                    local smoothDir = computeSmoothLookDir(curFlat, evadeDir, dt, true)
-                    fo.MaxAngularVelocity = 42
-                    fo.Responsiveness = 56
-                    fo.CFrame = CFrame.lookAt(VEC_ZERO, smoothDir)
-                    orientMode = "hardHead"
+            local batDot = myLook:Dot(bt.flatDir)
+            if activeBatSwing or batDot > -0.45 then
+                local evadeDir = chooseHardHeadEvadeDir(myLook, bt.flatDir, kt, activeKnifeSwing)
+                if evadeDir then
+                    applyDefenseOrient(fo, myHRP, myLook, evadeDir, dt, activeBatSwing, "hardHead")
                     return
                 end
             end
@@ -2507,18 +2708,8 @@ trackConn(RunService.Stepped:Connect(function()
 
         if kt then
             local facingDot = myLook:Dot(kt.flatDir)
-            if facingDot < 0.45 or (now <= emoDefenseState.knifeThreatUntil and facingDot < 0.78) then
-                local wasEnabled = fo.Enabled
-                fo.Enabled = true
-                fo.RigidityEnabled = false
-                local refCF = wasEnabled and fo.CFrame or myHRP.CFrame
-                local curFlat = Vector3.new(refCF.LookVector.X, 0, refCF.LookVector.Z)
-                curFlat = (curFlat.Magnitude > 0.001) and curFlat.Unit or myLook
-                local smoothDir = computeSmoothLookDir(curFlat, kt.flatDir, dt, true)
-                fo.MaxAngularVelocity = 42
-                fo.Responsiveness = 56
-                fo.CFrame = CFrame.lookAt(VEC_ZERO, smoothDir)
-                orientMode = "antiEmo"
+            if facingDot < 0.55 or (activeKnifeSwing and facingDot < 0.85) then
+                applyDefenseOrient(fo, myHRP, myLook, kt.flatDir, dt, activeKnifeSwing, "antiEmo")
                 return
             end
         end
@@ -2557,6 +2748,8 @@ trackConn(RunService.Heartbeat:Connect(function()
         lastScanTick = now
         if isRelaxSafeNow() then
             currentTargetInfo = nil
+            currentEmoInfo = nil
+            altEmoModel = nil
             nearestKnifeInfo = nil
             nearestBatInfo = nil
             nearestThreatDist = math.huge
@@ -2564,20 +2757,56 @@ trackConn(RunService.Heartbeat:Connect(function()
             setAutoEmoHold(false, nil, false)
             setKnifeDodgeHold(false, "C", false)
         else
-            local best, knife, bat, threatDist = scanEnvironment(getLockRange(), swingState.target or knifeSwing.target, scanBestBuf, scanKnifeBuf, scanBatBuf)
+            local best, knife, bat, threatDist, emoBestScan, altEmo = scanEnvironment(getLockRange(), swingState.target or knifeSwing.target, scanBestBuf, scanKnifeBuf, scanBatBuf, scanEmoBuf)
             currentTargetInfo = best
+            currentEmoInfo = emoBestScan
+            altEmoModel = altEmo
             nearestKnifeInfo = knife
             nearestBatInfo = bat
             nearestThreatDist = threatDist
-            updateTargetHighlight(best)
+            updateTargetHighlight((myCache.weapon == "knife" and emoBestScan) or best)
 
-            -- Auto Detect Weapon: ปากฉลาม ("knife") -> Triple-Lock (Aiming + DodgeHold + AutoEmoHold)
-            if state.critEnabled and myCache.weapon == "knife" and best and not best.isRagdolled
+            -- Auto Detect Weapon: ปากฉลาม ("knife") -> Hyper-Emo Triple-Lock (Aiming + Early DodgeHold + Priority/Cycle AutoEmoHold)
+            local emoBest = currentEmoInfo or best
+            if state.critEnabled and myCache.weapon == "knife" and emoBest and not emoBest.isRagdolled
                and not isMenuOrBusy() and not isAirborneNow() then
-                setAutoEmoHold(true, best.model, false)
-                local dodgeMax = knifeDodgeState.active and 7.2 or 6.4
-                local wantDodge = (best.dist <= dodgeMax) or (knifeSwing.active and best.dist <= 14)
-                setKnifeDodgeHold(wantDodge, getMoveDodgeSide(), false)
+                local chosenEmoModel = emoBest.model
+                if autoEmoState.target ~= chosenEmoModel and chosenEmoModel ~= nil then
+                    emoLockStartT = now
+                end
+                -- If multiple close targets exist and current target hasn't popped Emo within 0.28s, cycle to alt candidate
+                if emoBest.dist <= 4.6 and altEmoModel and altEmoModel ~= emoBest.model
+                   and not knifeSwing.active and (now - emoLockStartT) >= 0.28 and (now - lastEmoLandedT) >= 0.35 then
+                    if (now - emoCycleT) >= 0.22 then
+                        emoCycleT = now
+                        emoAltToggle = not emoAltToggle
+                    end
+                    if emoAltToggle then
+                        chosenEmoModel = altEmoModel
+                    end
+                else
+                    emoAltToggle = false
+                end
+                -- Periodic micro re-edge when stuck inside <=4.0m grab range without Emo firing (handles edge-based & CD recovery)
+                if emoBest.dist <= 4.0 and not knifeSwing.active and (now - emoLockStartT) >= 0.40
+                   and (now - lastEmoLandedT) >= 0.45 and (now - lastEmoReEdgeT) >= 0.45 then
+                    lastEmoReEdgeT = now
+                    emoReEdgeUntil = now + 0.045
+                end
+                if now < emoReEdgeUntil then
+                    setAutoEmoHold(false, nil, true)
+                else
+                    local emoCd = (emoBest.dist <= 5.5) and 0.10 or 0.22
+                    setAutoEmoHold(true, chosenEmoModel, false, emoCd)
+                end
+                local dodgeMax = knifeDodgeState.active and 11.5 or 10.2
+                local wantDodge = (emoBest.dist <= dodgeMax) or (knifeSwing.active and emoBest.dist <= 15)
+                local dodgeSide = getMoveDodgeSide()
+                if emoBest.dist <= 4.2 and dodgeSide == "C" then
+                    dodgeSide = (math.floor(now * 4) % 2 == 0) and "L" or "R"
+                end
+                local dodgeCd = (emoBest.dist <= 5.5) and 0.12 or 0.25
+                setKnifeDodgeHold(wantDodge, dodgeSide, false, dodgeCd)
             else
                 setAutoEmoHold(false, nil, false)
                 setKnifeDodgeHold(false, "C", false)
@@ -2622,7 +2851,7 @@ trackConn(RunService.Heartbeat:Connect(function()
 
     -- Unified Server Aim Guard (Anti-Emo 100% + Knife Triple-Lock Emo 100%)
     local wantForceAim = shouldForceServerAim(now)
-    local aimPushCd = (state.critEnabled and myCache.weapon == "knife") and 0.30 or 0.85
+    local aimPushCd = (state.critEnabled and myCache.weapon == "knife") and 0.10 or 0.28
     if wantForceAim then
         if not myCache.aiming and (now - emoDefenseState.lastStancePushT) >= aimPushCd then
             emoDefenseState.lastStancePushT = now
@@ -2645,7 +2874,10 @@ trackConn(RunService.Heartbeat:Connect(function()
     end
 
     -- Anti-Emo Layer E4 (Backup proximity hop when Knife stalker walks behind back at very close range <=5.2m)
-    if state.antiEmo and nearestKnifeInfo and nearestKnifeInfo.dist <= 5.2 and not swingState.active
+    -- Skip during active swings or while actively closing for our own Shark Knife Emo so we never cancel autoEmoHold.
+    local selfEmoActive = (state.critEnabled and myCache.weapon == "knife" and autoEmoState.armed and currentEmoInfo ~= nil and currentEmoInfo.dist <= 6.5)
+    if state.antiEmo and not selfEmoActive and nearestKnifeInfo and nearestKnifeInfo.dist <= 5.2
+       and not swingState.active and not knifeSwing.active
        and (now - lastManualClickT) > 0.45 and (now - emoDefenseState.lastJumpT) >= 0.95
        and not isMenuOrBusy() and not isRelaxSafeNow() then
         local hum = myCache.hum
@@ -2674,6 +2906,7 @@ end))
 -- ============================================================================
 _G.__SM_CritCleanup = function()
     active = false
+    pcall(function() LocalPlayer:SetAttribute("SaimaiInfStamina", false) end)
     swingState.active = false
     knifeSwing.active = false
     if autoEmoState.armed then
