@@ -6367,14 +6367,12 @@ local DuckXUI = (function()
 
 	__MODULES["src/components/window/OverviewView"] = function()
 		-- Dedicated static Overview Dashboard (zero hover effects on status/executor cards)
-		-- Layout: Full-width Hero Game Card -> 4 Static KPI Mini Cards -> Full-width Horizontal Executor & System Card.
+		-- Layout: Full-width Hero Game Card -> 4 Static KPI Mini Cards.
 		-- Telemetry: Event-driven where possible + auto-sleeping RenderStepped FPS counter (0 cost when hidden/inactive).
 
 		local Players = game:GetService("Players")
 		local RunService = game:GetService("RunService")
 		local Stats = game:GetService("Stats")
-		local UserInputService = game:GetService("UserInputService")
-		local GuiService = game:GetService("GuiService")
 
 		local Creator = __REQ("src/modules/Creator")
 
@@ -6412,18 +6410,6 @@ local DuckXUI = (function()
 				Creator.Corner(15),
 				Creator.Stroke("CardBorder", "CardBorderTransparency", 1),
 				grad,
-			})
-		end
-
-		local function createDivider(parent, order)
-			return Creator.New("Frame", {
-				Size = UDim2.new(1, 0, 0, 1),
-				LayoutOrder = order,
-				Parent = parent,
-				ThemeTag = {
-					BackgroundColor3 = "Divider",
-					BackgroundTransparency = "DividerTransparency",
-				},
 			})
 		end
 
@@ -6529,151 +6515,6 @@ local DuckXUI = (function()
 			}
 		end
 
-		local function createExecTile(parent, iconName, label, initialValue, opts)
-			opts = opts or {}
-			local isMono = opts.Mono == true
-			local isFeatured = opts.Featured == true
-			local iconTag = isFeatured and "Accent" or "TextDim"
-
-			local tileStroke = isFeatured
-				and Creator.Stroke("Accent", 0.72, 1)
-				or Creator.Stroke("ControlBorder", "ControlBorderTransparency", 1)
-
-			local tile = Creator.New("Frame", {
-				Size = UDim2.new(1 / 3, -6, 0, 50),
-				Active = false,
-				ClipsDescendants = true,
-				Parent = parent,
-				ThemeTag = { BackgroundColor3 = "ControlBg" },
-			}, {
-				Creator.Corner(11),
-				tileStroke,
-			})
-
-			-- Featured subtle left accent rail (static, GPU-cheap)
-			if isFeatured then
-				Creator.New("Frame", {
-					AnchorPoint = Vector2.new(0, 0.5),
-					Position = UDim2.fromScale(0, 0.5),
-					Size = UDim2.new(0, 2.5, 0.56, 0),
-					Parent = tile,
-					ThemeTag = { BackgroundColor3 = "Accent" },
-				}, { Creator.Corner(999) })
-			end
-
-			local inner = Creator.New("Frame", {
-				Size = UDim2.fromScale(1, 1),
-				BackgroundTransparency = 1,
-				Parent = tile,
-			}, {
-				Creator.Padding(0, 10, 0, isFeatured and 12 or 10),
-			})
-
-			-- Icon badge on left
-			local iconBg = Creator.New("Frame", {
-				AnchorPoint = Vector2.new(0, 0.5),
-				Position = UDim2.fromScale(0, 0.5),
-				Size = UDim2.fromOffset(26, 26),
-				Parent = inner,
-				ThemeTag = {
-					BackgroundColor3 = isFeatured and "Accent" or "CardBg",
-					BackgroundTransparency = isFeatured and 0.86 or 0,
-				},
-			}, {
-				Creator.Corner(8),
-				Creator.Stroke(isFeatured and "Accent" or "CardBorder", isFeatured and 0.70 or "CardBorderTransparency", 1),
-				Creator.Icon(iconName, 13, iconTag, {
-					AnchorPoint = Vector2.new(0.5, 0.5),
-					Position = UDim2.fromScale(0.5, 0.5),
-				}),
-			})
-			local _ = iconBg
-
-			local valStr = tostring(initialValue or "—")
-			local valLbl = Creator.New("TextLabel", {
-				Size = UDim2.new(1, 0, 0, 16),
-				FontFace = isMono and Creator.Mono() or Creator.Font("SemiBold"),
-				TextSize = isMono and 11.5 or 12.5,
-				Text = valStr,
-				TextXAlignment = Enum.TextXAlignment.Left,
-				TextTruncate = Enum.TextTruncate.AtEnd,
-				LayoutOrder = 2,
-				ThemeTag = { TextColor3 = "Text" },
-			})
-
-			Creator.New("Frame", {
-				AnchorPoint = Vector2.new(0, 0.5),
-				Position = UDim2.new(0, 35, 0.5, 0),
-				Size = UDim2.new(1, -35, 0, 32),
-				BackgroundTransparency = 1,
-				Parent = inner,
-			}, {
-				Creator.New("UIListLayout", {
-					FillDirection = Enum.FillDirection.Vertical,
-					VerticalAlignment = Enum.VerticalAlignment.Center,
-					Padding = UDim.new(0, 1),
-				}),
-				Creator.New("TextLabel", {
-					Size = UDim2.new(1, 0, 0, 12),
-					FontFace = Creator.Font("Bold"),
-					TextSize = 9.5,
-					Text = label,
-					TextXAlignment = Enum.TextXAlignment.Left,
-					TextTruncate = Enum.TextTruncate.AtEnd,
-					LayoutOrder = 1,
-					ThemeTag = { TextColor3 = "TextFaint" },
-				}),
-				valLbl,
-			})
-
-			return {
-				Frame = tile,
-				Set = function(v)
-					local s = tostring(v or "—")
-					if s ~= valStr then
-						valStr = s
-						valLbl.Text = s
-					end
-				end,
-			}
-		end
-
-		local function detectExecutor()
-			if type(identifyexecutor) == "function" then
-				local ok, name, ver = pcall(identifyexecutor)
-				if ok and type(name) == "string" and name ~= "" then
-					if type(ver) == "string" and ver ~= "" and not name:find(ver, 1, true) then
-						return name .. " " .. ver
-					end
-					return name
-				end
-			end
-			if type(getexecutorname) == "function" then
-				local ok, name = pcall(getexecutorname)
-				if ok and type(name) == "string" and name ~= "" then
-					return name
-				end
-			end
-			return "Roblox Studio"
-		end
-
-		local function detectPlatform()
-			local isConsole = false
-			pcall(function()
-				isConsole = GuiService:IsTenFootInterface()
-			end)
-			if isConsole then
-				return "Console"
-			end
-			if UserInputService.TouchEnabled and not UserInputService.KeyboardEnabled then
-				return "Mobile (Touch)"
-			end
-			if UserInputService.TouchEnabled and UserInputService.KeyboardEnabled then
-				return "Tablet / Hybrid"
-			end
-			return "PC (Desktop)"
-		end
-
 		local function formatDuration(seconds)
 			local s = math.max(0, math.floor(seconds))
 			local h = math.floor(s / 3600)
@@ -6705,7 +6546,6 @@ local DuckXUI = (function()
 		function OverviewView.Build(window, ov, opts)
 			opts = opts or {}
 			local localPlayer = opts.LocalPlayer or Players.LocalPlayer
-			local formatKeyCode = opts.FormatKeyCode or function(kc) return tostring(kc or "Right Ctrl") end
 			local resolveExperienceInfo = opts.ResolveExperienceInfo
 			local topbarBrandCtrl = opts.TopbarBrandCtrl
 
@@ -6965,250 +6805,9 @@ local DuckXUI = (function()
 			Creator.AddSignal(StatsGrid:GetPropertyChangedSignal("AbsoluteSize"), layoutStatsGrid)
 
 			-- ----------------------------------------------------------------
-			-- 3. Full-Width Horizontal Executor & System Card (ZERO hover, NO tip)
-			--    Responsive: 3x2 grid on desktop, 2x3 grid on narrow / mobile
-			-- ----------------------------------------------------------------
-			local ExecCard = createCardSurface("OverviewExecutorCard", ov.TopSlot, {
-				LayoutOrder = 3,
-			})
-
-			-- Static subtle top-edge accent hairline (balanced center glow, no animation)
-			local topAccentLine = Creator.New("Frame", {
-				Name = "TopAccentHairline",
-				Size = UDim2.new(1, 0, 0, 2),
-				BackgroundTransparency = 0.25,
-				ZIndex = 4,
-				Parent = ExecCard,
-				ThemeTag = { BackgroundColor3 = "Accent" },
-			}, {
-				Creator.New("UIGradient", {
-					Rotation = 0,
-					Transparency = NumberSequence.new({
-						NumberSequenceKeypoint.new(0, 1),
-						NumberSequenceKeypoint.new(0.25, 0.45),
-						NumberSequenceKeypoint.new(0.5, 0.15),
-						NumberSequenceKeypoint.new(0.75, 0.45),
-						NumberSequenceKeypoint.new(1, 1),
-					}),
-				}),
-			})
-
-			-- Subtle static ambient tint behind header corner
-			Creator.New("Frame", {
-				Name = "HeaderAmbient",
-				AnchorPoint = Vector2.new(1, 0),
-				Position = UDim2.fromScale(1, 0),
-				Size = UDim2.new(0.45, 0, 0, 44),
-				BackgroundTransparency = 0.90,
-				ZIndex = 1,
-				Parent = ExecCard,
-				ThemeTag = { BackgroundColor3 = "Accent" },
-			}, {
-				Creator.New("UIGradient", {
-					Rotation = 180,
-					Transparency = NumberSequence.new({
-						NumberSequenceKeypoint.new(0, 0),
-						NumberSequenceKeypoint.new(1, 1),
-					}),
-				}),
-			})
-
-			local ExecStack = Creator.New("Frame", {
-				Size = UDim2.new(1, 0, 0, 0),
-				AutomaticSize = Enum.AutomaticSize.Y,
-				BackgroundTransparency = 1,
-				ZIndex = 2,
-				Parent = ExecCard,
-			}, {
-				Creator.New("UIListLayout", {
-					FillDirection = Enum.FillDirection.Vertical,
-					Padding = UDim.new(0, 0),
-				}),
-			})
-
-			local liveDot = Creator.New("Frame", {
-				Size = UDim2.fromOffset(6, 6),
-				BackgroundColor3 = COLOR_OK,
-				LayoutOrder = 1,
-			}, { Creator.Corner(999) })
-
-			Creator.New("Frame", {
-				Name = "Header",
-				Size = UDim2.new(1, 0, 0, 44),
-				BackgroundTransparency = 1,
-				LayoutOrder = 1,
-				Parent = ExecStack,
-			}, {
-				Creator.Padding(10, 14, 10, 14),
-				Creator.New("Frame", {
-					Size = UDim2.new(1, -148, 1, 0),
-					BackgroundTransparency = 1,
-				}, {
-					Creator.New("UIListLayout", {
-						FillDirection = Enum.FillDirection.Horizontal,
-						VerticalAlignment = Enum.VerticalAlignment.Center,
-						Padding = UDim.new(0, 9),
-					}),
-					Creator.New("Frame", {
-						Size = UDim2.fromOffset(26, 26),
-						LayoutOrder = 1,
-						ThemeTag = {
-							BackgroundColor3 = "Accent",
-							BackgroundTransparency = 0.85,
-						},
-					}, {
-						Creator.Corner(8),
-						Creator.Stroke("Accent", 0.65, 1),
-						Creator.Icon("cpu", 14, "Accent", {
-							AnchorPoint = Vector2.new(0.5, 0.5),
-							Position = UDim2.fromScale(0.5, 0.5),
-						}),
-					}),
-					Creator.New("TextLabel", {
-						AutomaticSize = Enum.AutomaticSize.X,
-						Size = UDim2.fromScale(0, 1),
-						FontFace = Creator.Font("SemiBold"),
-						TextSize = 14,
-						Text = "Executor & System",
-						TextXAlignment = Enum.TextXAlignment.Left,
-						LayoutOrder = 2,
-						ThemeTag = { TextColor3 = "Text" },
-					}),
-				}),
-				-- Right cluster: Live pill + Accent version badge
-				Creator.New("Frame", {
-					AnchorPoint = Vector2.new(1, 0.5),
-					Position = UDim2.fromScale(1, 0.5),
-					AutomaticSize = Enum.AutomaticSize.X,
-					Size = UDim2.fromOffset(0, 22),
-					BackgroundTransparency = 1,
-				}, {
-					Creator.New("UIListLayout", {
-						FillDirection = Enum.FillDirection.Horizontal,
-						VerticalAlignment = Enum.VerticalAlignment.Center,
-						HorizontalAlignment = Enum.HorizontalAlignment.Right,
-						Padding = UDim.new(0, 6),
-					}),
-					Creator.New("Frame", {
-						AutomaticSize = Enum.AutomaticSize.X,
-						Size = UDim2.fromOffset(0, 22),
-						LayoutOrder = 1,
-						ThemeTag = { BackgroundColor3 = "ControlBg" },
-					}, {
-						Creator.Corner(999),
-						Creator.Stroke("ControlBorder", "ControlBorderTransparency", 1),
-						Creator.Padding(0, 8, 0, 7),
-						Creator.New("UIListLayout", {
-							FillDirection = Enum.FillDirection.Horizontal,
-							VerticalAlignment = Enum.VerticalAlignment.Center,
-							Padding = UDim.new(0, 5),
-						}),
-						liveDot,
-						Creator.New("TextLabel", {
-							AutomaticSize = Enum.AutomaticSize.X,
-							Size = UDim2.fromScale(0, 1),
-							FontFace = Creator.Font("Bold"),
-							TextSize = 9.5,
-							Text = "LIVE",
-							LayoutOrder = 2,
-							ThemeTag = { TextColor3 = "TextDim" },
-						}),
-					}),
-					Creator.New("Frame", {
-						AutomaticSize = Enum.AutomaticSize.X,
-						Size = UDim2.fromOffset(0, 22),
-						LayoutOrder = 2,
-						ThemeTag = {
-							BackgroundColor3 = "Accent",
-							BackgroundTransparency = 0.86,
-						},
-					}, {
-						Creator.Corner(999),
-						Creator.Stroke("Accent", 0.65, 1),
-						Creator.Padding(0, 8, 0, 8),
-						Creator.New("TextLabel", {
-							AutomaticSize = Enum.AutomaticSize.X,
-							Size = UDim2.fromScale(0, 1),
-							FontFace = Creator.Font("Bold"),
-							TextSize = 9.5,
-							Text = tostring(window.Badge or "v.1.0"),
-							ThemeTag = { TextColor3 = "Accent" },
-						}),
-					}),
-				}),
-			})
-			local _ = topAccentLine
-
-			createDivider(ExecStack, 2)
-
-			local ExecBody = Creator.New("Frame", {
-				Size = UDim2.new(1, 0, 0, 0),
-				AutomaticSize = Enum.AutomaticSize.Y,
-				BackgroundTransparency = 1,
-				LayoutOrder = 3,
-				Parent = ExecStack,
-			}, {
-				Creator.Padding(12, 14, 14, 14),
-			})
-
-			local ExecGrid = Creator.New("Frame", {
-				Name = "ExecutorGrid",
-				Size = UDim2.new(1, 0, 0, 108),
-				BackgroundTransparency = 1,
-				Parent = ExecBody,
-			})
-
-			local execName = detectExecutor()
-			local platformName = detectPlatform()
-			local platformIcon = platformName:find("Mobile", 1, true) and "smartphone" or (platformName:find("Console", 1, true) and "gamepad-2" or "monitor")
-			local rawJob = tostring(game.JobId or "")
-			local shortJob = (#rawJob >= 8) and (rawJob:sub(1, 8) .. "…") or (rawJob ~= "" and rawJob or "Local")
-
-			local tileExecutor = createExecTile(ExecGrid, "terminal", "EXECUTOR", execName, { Featured = true })
-			local tilePlatform = createExecTile(ExecGrid, platformIcon, "PLATFORM", platformName)
-			local tilePlayers = createExecTile(ExecGrid, "users", "PLAYERS", string.format("%d / %d", #Players:GetPlayers(), Players.MaxPlayers or 0), { Mono = true })
-			local tilePlace = createExecTile(ExecGrid, "map-pin", "PLACE ID", tostring(placeId), { Mono = true })
-			local tileJob = createExecTile(ExecGrid, "hash", "JOB ID", shortJob, { Mono = true })
-			local tileKeybind = createExecTile(ExecGrid, "keyboard", "TOGGLE KEY", formatKeyCode(window.ToggleKey), { Mono = true })
-
-			local execTiles = { tileExecutor.Frame, tilePlatform.Frame, tilePlayers.Frame, tilePlace.Frame, tileJob.Frame, tileKeybind.Frame }
-			local execIsCompact = nil
-
-			local function layoutExecGrid()
-				local w = ExecGrid.AbsoluteSize.X
-				local compact = (w > 0 and w < 480)
-				if execIsCompact == compact then
-					return
-				end
-				execIsCompact = compact
-
-				local gap = 8
-				local cols = compact and 2 or 3
-				local rows = math.ceil(#execTiles / cols)
-				local tileH = 50
-				ExecGrid.Size = UDim2.new(1, 0, 0, rows * tileH + (rows - 1) * gap)
-
-				local perGap = (gap * (cols - 1)) / cols
-				for i, t in ipairs(execTiles) do
-					local c = (i - 1) % cols
-					local r = math.floor((i - 1) / cols)
-					t.Size = UDim2.new(1 / cols, -perGap, 0, tileH)
-					t.Position = UDim2.new(c / cols, c * (gap / cols), 0, r * (tileH + gap))
-				end
-			end
-			layoutExecGrid()
-			Creator.AddSignal(ExecGrid:GetPropertyChangedSignal("AbsoluteSize"), layoutExecGrid)
-
-			-- ----------------------------------------------------------------
-			-- 4. Event-Driven Realtime Updates (ZERO polling!)
+			-- 3. Event-Driven Realtime Updates (ZERO polling!)
 			-- ----------------------------------------------------------------
 			local function syncPlayerCount(leavingPlayer)
-				local pCount = #Players:GetPlayers()
-				if leavingPlayer and leavingPlayer.Parent == Players then
-					pCount = math.max(0, pCount - 1)
-				end
-				local maxP = Players.MaxPlayers or 0
-				tilePlayers.Set(string.format("%d / %d", pCount, maxP))
 				if GameMetaLbl.Parent then
 					GameMetaLbl.Text = buildMetaText(leavingPlayer)
 				end
@@ -7362,13 +6961,8 @@ local DuckXUI = (function()
 
 			return {
 				SetAnonymous = function() end,
-				SyncKeybind = function()
-					tileKeybind.Set(formatKeyCode(window.ToggleKey))
-				end,
+				SyncKeybind = function() end,
 				StatsGrid = StatsGrid,
-				ExecutorCard = ExecCard,
-				ExecutorName = execName,
-				PlatformName = platformName,
 			}
 		end
 
@@ -13853,10 +13447,18 @@ local function syncUIWithVehicle(veh)
 	end
 	captureStock(veh)
 	for key, item in pairs(itemByKey) do
-		local v = readItemValue(veh, item)
+		local tunedVal = activeTuning[key]
 		local slider = sliderRefs[key]
-		if slider and slider.Set then
-			slider:Set(v, true)
+		if tunedVal ~= nil then
+			applyItemValue(veh, item, tunedVal, false)
+			if slider and slider.Set then
+				slider:Set(tunedVal, true)
+			end
+		else
+			local v = readItemValue(veh, item)
+			if slider and slider.Set then
+				slider:Set(v, true)
+			end
 		end
 	end
 end
@@ -13958,8 +13560,9 @@ local function buildSliderSection(tabObj, title, icon, column, items)
 			Default = item.min,
 			IgnoreConfig = true,
 			Callback = function(val)
+				activeTuning[item.key] = val
 				if currentVehicle then
-					applyItemValue(currentVehicle, item, val, true)
+					applyItemValue(currentVehicle, item, val, false)
 				end
 			end,
 		})
