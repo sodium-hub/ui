@@ -13207,6 +13207,7 @@ local stockCache = {} -- [vehicle] = { attrs = {}, springs = {} }
 local activeTuning = {} -- [key] = value
 local keepLocked = false
 local antiEject = false
+local antiBreak = false
 local running = true
 local sliderRefs = {} -- [key] = SliderObject
 
@@ -13467,7 +13468,7 @@ UtilSec:Toggle({
 	Title = "กันตกรถ (ปิดกระโดดขณะขับ)",
 	Desc = "ป้องกันกด Spacebar แล้วกระโดดหลุดจากเบาะ",
 	Value = false,
-	IgnoreConfig = true,
+	Flag = "AntiEject",
 	Callback = function(state)
 		antiEject = state
 		local hum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
@@ -13481,9 +13482,60 @@ UtilSec:Toggle({
 	Title = "ล็อกค่าจูนอัตโนมัติ",
 	Desc = "ย้ำค่าจูนทุก 0.25 วิ กันเกมรีเซ็ตค่า",
 	Value = false,
-	IgnoreConfig = true,
+	Flag = "KeepTuneLocked",
 	Callback = function(state)
 		keepLocked = state
+	end,
+})
+
+local function applyAntiBreak(veh)
+	if not veh or not veh.Parent then return end
+	local sc = veh:FindFirstChild("Scripts")
+	local br = sc and sc:FindFirstChild("Broken")
+	if br and br:IsA("BoolValue") and br.Value == true then
+		br.Value = false
+	end
+	if veh:GetAttribute("HealthSpeedFactor") ~= 1 then
+		veh:SetAttribute("HealthSpeedFactor", 1)
+	end
+	local maxHp = tonumber(veh:GetAttribute("MaxHealth")) or 500
+	if veh:GetAttribute("Health") ~= maxHp then
+		veh:SetAttribute("Health", maxHp)
+	end
+	local body = veh:FindFirstChild("Body")
+	local hitPart = body and body:FindFirstChild("HitPart")
+	local hpVal = hitPart and hitPart:FindFirstChild("Health")
+	if hpVal and hpVal:IsA("ValueBase") and hpVal.Value ~= maxHp then
+		hpVal.Value = maxHp
+	end
+	for _, side in ipairs({ "Damage_Front", "Damage_Rear", "Damage_Left", "Damage_Right" }) do
+		local dmg = veh:GetAttribute(side)
+		if type(dmg) == "number" and dmg ~= 0 then
+			veh:SetAttribute(side, 0)
+		end
+	end
+	for _, d in ipairs(veh:GetDescendants()) do
+		if d:GetAttribute("SaimaiFlatTire") == true then
+			d:SetAttribute("SaimaiFlatTire", false)
+		end
+	end
+	local origSpd = veh:GetAttribute("OriginalMaxSpeed")
+	local curSpd = veh:GetAttribute("MaxSpeed")
+	if not activeTuning["MaxSpeed"] and type(origSpd) == "number" and type(curSpd) == "number" and curSpd < origSpd then
+		veh:SetAttribute("MaxSpeed", origSpd)
+	end
+end
+
+UtilSec:Toggle({
+	Title = "Anti-รถพัง (กันพัง/ยางแตก)",
+	Desc = "ล็อกเลือดเครื่อง (Body.HitPart.Health), ล้าง Broken/ยางแตก และคืน HealthSpeedFactor",
+	Value = false,
+	Flag = "AntiBreak",
+	Callback = function(state)
+		antiBreak = state
+		if state and currentVehicle then
+			applyAntiBreak(currentVehicle)
+		end
 	end,
 })
 
@@ -13558,7 +13610,7 @@ local function buildSliderSection(tabObj, title, icon, column, items)
 			Step = item.step,
 			Unit = item.unit or "",
 			Default = item.min,
-			IgnoreConfig = true,
+			Flag = "Tune_" .. item.key,
 			Callback = function(val)
 				activeTuning[item.key] = val
 				if currentVehicle then
@@ -13660,6 +13712,71 @@ for idx, preset in ipairs(PRESETS) do
 	})
 end
 
+-- ============================================================
+-- 6. Settings & Config Tab
+-- ============================================================
+local SettingsGroup = Window:TabSection({ Title = "System", Icon = "settings" })
+local SettingsTab = Window:Tab({
+	Title = "Settings",
+	PageTitle = "Settings",
+	Subtitle = "ตั้งค่าหน้าต่าง UI และการบันทึก Config",
+	Icon = "settings",
+	Section = SettingsGroup,
+})
+
+Window:BuildConfigSection(SettingsTab, {
+	Title = "Config",
+	Icon = "save",
+	Column = 1,
+})
+
+local OptSec = SettingsTab:Section({ Title = "UI Options", Icon = "sliders", Column = 2 })
+OptSec:Toggle({
+	Title = "Notifications",
+	Value = true,
+	Flag = "NotificationsEnabled",
+	Callback = function(on)
+		if Window.Notifier then
+			Window.Notifier.Enabled = on
+		end
+	end,
+})
+OptSec:Toggle({
+	Title = "Hide Users",
+	Value = false,
+	Flag = "HideUsers",
+	Callback = function(on)
+		if Window.SetHideUsers then
+			Window:SetHideUsers(on)
+		end
+	end,
+})
+OptSec:Slider({
+	Title = "UI Scale",
+	Min = 80,
+	Max = 120,
+	Default = 100,
+	Unit = "%",
+	Flag = "UIScale",
+	Callback = function(val)
+		if DuckXUI.SetUIScale then
+			DuckXUI:SetUIScale(val / 100)
+		end
+	end,
+})
+
+local KeysSec = SettingsTab:Section({ Title = "Keybinds", Icon = "keyboard", Column = 2 })
+KeysSec:Keybind({
+	Title = "Open / Hide Menu",
+	Value = "Right Shift",
+	Flag = "MenuToggleKey",
+	Callback = function(kc)
+		if Window.SetToggleKey then
+			Window:SetToggleKey(kc)
+		end
+	end,
+})
+
 -- Cleanup Hook
 if getgenv then
 	getgenv()._SaimaiTunerCleanup = function()
@@ -13699,6 +13816,10 @@ task.spawn(function()
 			if InfoModel.Set then InfoModel:Set(modelName) end
 			if InfoSpeed.Set then InfoSpeed:Set(tostring(spdKmh) .. " km/h") end
 			if InfoFuel.Set then InfoFuel:Set(string.format("%.0f%%", fuel)) end
+
+			if antiBreak then
+				applyAntiBreak(currentVehicle)
+			end
 
 			if keepLocked then
 				for key, val in pairs(activeTuning) do
