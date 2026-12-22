@@ -13187,226 +13187,30 @@ end)()
 -- Application / Hub Script (Ready to run & customize below)
 -- ============================================================
 
--- Saimai Roleplay: Detailed Vehicle Tuning System (Duck X / Sodium UI Library)
+-- Saimai Roleplay: Auto Farm Hub (Duck X / Sodium UI Library)
 -- Library: C:\Users\Administrator\Downloads\My Project\Sodium Hub\Sodium_UI_Library
 
 -- Using bundled DuckXUI initialized above
-
 local Players = game:GetService("Players")
-local Workspace = game:GetService("Workspace")
 local LocalPlayer = Players.LocalPlayer
 
 -- Clean up previous instance if re-executed
-if getgenv and getgenv()._SaimaiTunerCleanup then
-	pcall(getgenv()._SaimaiTunerCleanup)
-end
-
--- State
-local currentVehicle = nil
-local stockCache = {} -- [vehicle] = { attrs = {}, springs = {} }
-local activeTuning = {} -- [key] = value
-local keepLocked = false
-local antiEject = false
-local antiBreak = false
-local running = true
-local sliderRefs = {} -- [key] = SliderObject
-
-local ENGINE_ITEMS = {
-	{ key = "MaxSpeed", label = "MaxSpeed (Studs/s)", desc = "เพดานความเร็วฟิสิกส์ของรถ", min = 40, max = 450, step = 1, kind = "attr" },
-	{ key = "TopSpeedKmh", label = "TopSpeedKmh", desc = "ความเร็วสูงสุดที่แสดง/จำกัด (กม./ชม.)", min = 60, max = 650, step = 1, unit = "km/h", kind = "attr" },
-	{ key = "ReverseSpeed", label = "ReverseSpeed", desc = "ความเร็วเกียร์ถอยหลัง", min = 10, max = 160, step = 1, kind = "attr" },
-	{ key = "DrivingTorque", label = "DrivingTorque", desc = "แรงบิดและอัตราเร่งออกตัว", min = 500, max = 25000, step = 100, kind = "attr" },
-	{ key = "BrakingTorque", label = "BrakingTorque", desc = "แรงเบรกของล้อทั้ง 4 ข้าง", min = 1000, max = 35000, step = 250, kind = "attr" },
-}
-
-local HANDLING_ITEMS = {
-	{ key = "WheelFriction", label = "WheelFriction", desc = "แรงยึดเกาะถนน (ต่ำ=ลื่น/ดริฟต์, สูง=เกาะหนึบ)", min = 0.2, max = 5.0, step = 0.05, kind = "attr" },
-	{ key = "MaxSteer", label = "MaxSteer", desc = "มุมเลี้ยวสูงสุดของล้อหน้า", min = 0.2, max = 1.5, step = 0.02, kind = "attr" },
-	{ key = "SteerRackTravel", label = "SteerRackTravel", desc = "ระยะชักแร็คพวงมาลัย", min = 0.2, max = 1.5, step = 0.02, kind = "attr" },
-	{ key = "HyperTurnDiv", label = "HyperTurnDiv", desc = "ตัวหารความไวเลี้ยวที่ความเร็วสูง (ต่ำ=เลี้ยวไว)", min = 2, max = 25, step = 0.5, kind = "attr" },
-	{ key = "HyperYawBlendSteer", label = "HyperYawBlendSteer", desc = "แรงช่วยประคองมุมหัน/สไลด์ของตัวรถ", min = 0, max = 100, step = 1, kind = "attr" },
-	{ key = "HyperHillAssist", label = "HyperHillAssist", desc = "แรงช่วยไต่ทางลาดชัน/ขึ้นสะพาน", min = 0, max = 10, step = 0.1, kind = "attr" },
-	{ key = "HyperAirGravFalling", label = "HyperAirGravFalling", desc = "แรงกดตัวรถขณะลอยกลางอากาศ", min = 0.1, max = 3.0, step = 0.05, kind = "attr" },
-}
-
-local SUSPENSION_ITEMS = {
-	{ key = "StrutSpringStiffnessFront", label = "Front Spring Stiffness", desc = "ความแข็งสปริงล้อหน้า", min = 500, max = 12000, step = 50, kind = "spring_attr", springs = { "StrutSpringFL", "StrutSpringFR" }, prop = "Stiffness" },
-	{ key = "StrutSpringDampingFront", label = "Front Spring Damping", desc = "ความหนืดโช้คล้อหน้า (ลดเด้ง)", min = 50, max = 1500, step = 10, kind = "spring_attr", springs = { "StrutSpringFL", "StrutSpringFR" }, prop = "Damping" },
-	{ key = "StrutSpringStiffnessRear", label = "Rear Spring Stiffness", desc = "ความแข็งสปริงล้อหลัง", min = 500, max = 12000, step = 50, kind = "spring_attr", springs = { "StrutSpringRL", "StrutSpringRR" }, prop = "Stiffness" },
-	{ key = "StrutSpringDampingRear", label = "Rear Spring Damping", desc = "ความหนืดโช้คล้อหลัง (ลดเด้ง)", min = 50, max = 1500, step = 10, kind = "spring_attr", springs = { "StrutSpringRL", "StrutSpringRR" }, prop = "Damping" },
-	{ key = "TorsionSpringStiffness", label = "Anti-Roll Stiffness", desc = "ความแข็งเหล็กกันโคลง (ลดเอียงเวลาเข้าโค้ง)", min = 500, max = 12000, step = 50, kind = "spring_attr", springs = { "TorsionBarSpringFL", "TorsionBarSpringFR", "TorsionBarSpringRL", "TorsionBarSpringRR" }, prop = "Stiffness" },
-	{ key = "TorsionSpringDamping", label = "Anti-Roll Damping", desc = "ความหนืดเหล็กกันโคลง", min = 5, max = 250, step = 5, kind = "spring_attr", springs = { "TorsionBarSpringFL", "TorsionBarSpringFR", "TorsionBarSpringRL", "TorsionBarSpringRR" }, prop = "Damping" },
-	{ key = "FrontFreeLength", label = "Front Ride Height", desc = "ความสูงช่วงล่างหน้า (โหลดเตี้ย/ยกสูง)", min = 0.5, max = 5.5, step = 0.05, kind = "spring_only", springs = { "StrutSpringFL", "StrutSpringFR" }, prop = "FreeLength" },
-	{ key = "RearFreeLength", label = "Rear Ride Height", desc = "ความสูงช่วงล่างหลัง (โหลดเตี้ย/ยกสูง)", min = 0.5, max = 5.5, step = 0.05, kind = "spring_only", springs = { "StrutSpringRL", "StrutSpringRR" }, prop = "FreeLength" },
-}
-
-local PRESETS = {
-	{
-		name = "Street Sport (ซิ่งถนน)",
-		desc = "เร่งไว เกาะถนนดี เข้าโค้งนิ่ง ขับง่าย",
-		values = {
-			MaxSpeed = 165, TopSpeedKmh = 310, ReverseSpeed = 40,
-			DrivingTorque = 5500, BrakingTorque = 14000,
-			WheelFriction = 2.0, MaxSteer = 0.80, SteerRackTravel = 0.80,
-			HyperTurnDiv = 8, HyperYawBlendSteer = 42, HyperHillAssist = 2.5,
-			StrutSpringStiffnessFront = 2800, StrutSpringDampingFront = 320,
-			StrutSpringStiffnessRear = 2700, StrutSpringDampingRear = 310,
-			TorsionSpringStiffness = 3200, TorsionSpringDamping = 30,
-		}
-	},
-	{
-		name = "Hyper Race (ทางตรงสุด)",
-		desc = "ท็อปสปีดสูง แรงบิดจัด เกาะหนึบไม่เหิน",
-		values = {
-			MaxSpeed = 260, TopSpeedKmh = 460, ReverseSpeed = 55,
-			DrivingTorque = 11000, BrakingTorque = 24000,
-			WheelFriction = 2.8, MaxSteer = 0.72, SteerRackTravel = 0.72,
-			HyperTurnDiv = 11, HyperYawBlendSteer = 55, HyperHillAssist = 3.5, HyperAirGravFalling = 1.1,
-			StrutSpringStiffnessFront = 3800, StrutSpringDampingFront = 450,
-			StrutSpringStiffnessRear = 3600, StrutSpringDampingRear = 430,
-			TorsionSpringStiffness = 4800, TorsionSpringDamping = 45,
-		}
-	},
-	{
-		name = "Drift Spec (ดริฟต์)",
-		desc = "ล้อลื่นคุมท้ายง่าย มุมเลี้ยวกว้าง สะบัดสวย",
-		values = {
-			MaxSpeed = 145, TopSpeedKmh = 260, ReverseSpeed = 35,
-			DrivingTorque = 6500, BrakingTorque = 11000,
-			WheelFriction = 0.65, MaxSteer = 1.05, SteerRackTravel = 1.05,
-			HyperTurnDiv = 5.5, HyperYawBlendSteer = 18, HyperHillAssist = 2.0,
-			StrutSpringStiffnessFront = 2500, StrutSpringDampingFront = 260,
-			StrutSpringStiffnessRear = 2100, StrutSpringDampingRear = 220,
-			TorsionSpringStiffness = 2600, TorsionSpringDamping = 20,
-		}
-	},
-	{
-		name = "Off-Road / Climb (ลุยเขา)",
-		desc = "ช่วงล่างนุ่มยกสูง แรงบิดไต่เนินสูง",
-		values = {
-			MaxSpeed = 140, TopSpeedKmh = 240, ReverseSpeed = 40,
-			DrivingTorque = 8500, BrakingTorque = 16000,
-			WheelFriction = 2.4, MaxSteer = 0.85, SteerRackTravel = 0.85,
-			HyperTurnDiv = 8, HyperYawBlendSteer = 35, HyperHillAssist = 6.0,
-			StrutSpringStiffnessFront = 2000, StrutSpringDampingFront = 220,
-			StrutSpringStiffnessRear = 2000, StrutSpringDampingRear = 220,
-			FrontFreeLength = 3.2, RearFreeLength = 3.2,
-		}
-	},
-}
-
-local itemByKey = {}
-for _, list in ipairs({ ENGINE_ITEMS, HANDLING_ITEMS, SUSPENSION_ITEMS }) do
-	for _, item in ipairs(list) do
-		itemByKey[item.key] = item
+if getgenv then
+	if getgenv()._SaimaiHubCleanup then
+		pcall(getgenv()._SaimaiHubCleanup)
 	end
-end
-
-local function findPlayerVehicle()
-	local char = LocalPlayer.Character
-	if char then
-		local hum = char:FindFirstChildOfClass("Humanoid")
-		if hum and hum.SeatPart and hum.SeatPart:IsA("BasePart") then
-			local m = hum.SeatPart:FindFirstAncestorOfClass("Model")
-			if m and m:FindFirstChild("Constraints") then
-				return m
-			elseif m and m.Parent and m.Parent:IsA("Model") and m.Parent:FindFirstChild("Constraints") then
-				return m.Parent
-			end
-		end
-	end
-	local byName = Workspace:FindFirstChild(LocalPlayer.Name .. "sVehicle")
-	if byName and byName:IsA("Model") then
-		return byName
-	end
-	return nil
-end
-
-local function getSpring(veh, springName)
-	local cons = veh and veh:FindFirstChild("Constraints")
-	if not cons then return nil end
-	local obj = cons:FindFirstChild(springName)
-	if obj and obj:IsA("SpringConstraint") then
-		return obj
-	end
-	return nil
-end
-
-local function captureStock(veh)
-	if not veh or stockCache[veh] then return end
-	local attrs = {}
-	local springs = {}
-	for key, item in pairs(itemByKey) do
-		if item.kind == "attr" or item.kind == "spring_attr" then
-			local v = veh:GetAttribute(key)
-			if type(v) == "number" then
-				attrs[key] = v
-			end
-		end
-		if item.springs then
-			for _, sName in ipairs(item.springs) do
-				local sp = getSpring(veh, sName)
-				if sp then
-					springs[sName] = springs[sName] or {}
-					if springs[sName][item.prop] == nil then
-						springs[sName][item.prop] = sp[item.prop]
-					end
-				end
-			end
-		end
-	end
-	stockCache[veh] = { attrs = attrs, springs = springs }
-end
-
-local function readItemValue(veh, item)
-	if not veh then return item.min end
-	if item.kind == "attr" or item.kind == "spring_attr" then
-		local v = veh:GetAttribute(item.key)
-		if type(v) == "number" then return v end
-	end
-	if item.springs then
-		for _, sName in ipairs(item.springs) do
-			local sp = getSpring(veh, sName)
-			if sp then
-				return sp[item.prop]
-			end
-		end
-	end
-	return item.min
-end
-
-local function applyItemValue(veh, item, val, recordActive)
-	if not veh then return end
-	captureStock(veh)
-	if item.kind == "attr" or item.kind == "spring_attr" then
-		veh:SetAttribute(item.key, val)
-		if item.key == "MaxSpeed" then
-			veh:SetAttribute("OriginalMaxSpeed", val)
-			veh:SetAttribute("FuelOrigMaxSpeed", val)
-		elseif item.key == "ReverseSpeed" then
-			veh:SetAttribute("FuelOrigReverseSpeed", val)
-		end
-	end
-	if item.springs then
-		for _, sName in ipairs(item.springs) do
-			local sp = getSpring(veh, sName)
-			if sp then
-				sp[item.prop] = val
-			end
-		end
-	end
-	if recordActive ~= false then
-		activeTuning[item.key] = val
+	if getgenv()._SaimaiTunerCleanup then
+		pcall(getgenv()._SaimaiTunerCleanup)
 	end
 end
 
 -- Create Duck X Window
 local Window = DuckXUI:CreateWindow({
 	Title = "DUCK X",
-	IslandTitle = "Saimai Pro Tuner",
+	IslandTitle = "Saimai Auto Farm",
 	Badge = "v2.0",
 	Author = "Duck X",
-	Folder = "SaimaiProTuner",
+	Folder = "SaimaiAutoFarm",
 	Theme = "Dark",
 	Accent = "Purple",
 	Motion = "Full",
@@ -13417,370 +13221,11 @@ local Window = DuckXUI:CreateWindow({
 	AdaptivePortrait = true,
 })
 
-local MainGroup = Window:TabSection({ Title = "Vehicle", Icon = "car" })
-local TuningGroup = Window:TabSection({ Title = "Tuning", Icon = "sliders" })
-
--- ============================================================
--- 1. Home / Status & Quick Controls
--- ============================================================
-local HomeTab = Window:Tab({
-	Title = "ภาพรวมรถ",
-	PageTitle = "ภาพรวม & เครื่องมือ",
-	Subtitle = "ตรวจสอบสถานะรถและเครื่องมือช่วยขับขี่",
-	Icon = "home",
-	Section = MainGroup,
-})
-
-local StatusSec = HomeTab:Section({ Title = "สถานะรถปัจจุบัน", Icon = "activity", Column = 1 })
-local InfoModel = StatusSec:Info({ Title = "รุ่นรถ", Value = "กำลังค้นหา..." })
-local InfoSpeed = StatusSec:Info({ Title = "ความเร็ว", Value = "0 km/h", Mono = true })
-local InfoFuel = StatusSec:Info({ Title = "น้ำมัน", Value = "0%", Mono = true })
-
-local UtilSec = HomeTab:Section({ Title = "การควบคุม", Icon = "shield", Column = 2 })
-
-local function syncUIWithVehicle(veh)
-	currentVehicle = veh
-	if not veh then
-		if InfoModel.Set then InfoModel:Set("ไม่พบรถ") end
-		if InfoSpeed.Set then InfoSpeed:Set("0 km/h") end
-		if InfoFuel.Set then InfoFuel:Set("0%") end
-		return
-	end
-	captureStock(veh)
-	for key, item in pairs(itemByKey) do
-		local tunedVal = activeTuning[key]
-		local slider = sliderRefs[key]
-		if tunedVal ~= nil then
-			applyItemValue(veh, item, tunedVal, false)
-			if slider and slider.Set then
-				slider:Set(tunedVal, true)
-			end
-		else
-			local v = readItemValue(veh, item)
-			if slider and slider.Set then
-				slider:Set(v, true)
-			end
-		end
-	end
-end
-
-UtilSec:Toggle({
-	Title = "กันตกรถ (ปิดกระโดดขณะขับ)",
-	Desc = "ป้องกันกด Spacebar แล้วกระโดดหลุดจากเบาะ",
-	Value = false,
-	Flag = "AntiEject",
-	Callback = function(state)
-		antiEject = state
-		local hum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
-		if hum and not state then
-			hum:SetStateEnabled(Enum.HumanoidStateType.Jumping, true)
-		end
-	end,
-})
-
-UtilSec:Toggle({
-	Title = "ล็อกค่าจูนอัตโนมัติ",
-	Desc = "ย้ำค่าจูนทุก 0.25 วิ กันเกมรีเซ็ตค่า",
-	Value = false,
-	Flag = "KeepTuneLocked",
-	Callback = function(state)
-		keepLocked = state
-	end,
-})
-
-local function applyAntiBreak(veh)
-	if not veh or not veh.Parent then return end
-	local sc = veh:FindFirstChild("Scripts")
-	local br = sc and sc:FindFirstChild("Broken")
-	if br and br:IsA("BoolValue") and br.Value == true then
-		br.Value = false
-	end
-	if veh:GetAttribute("HealthSpeedFactor") ~= 1 then
-		veh:SetAttribute("HealthSpeedFactor", 1)
-	end
-	local maxHp = tonumber(veh:GetAttribute("MaxHealth")) or 500
-	if veh:GetAttribute("Health") ~= maxHp then
-		veh:SetAttribute("Health", maxHp)
-	end
-	local body = veh:FindFirstChild("Body")
-	local hitPart = body and body:FindFirstChild("HitPart")
-	local hpVal = hitPart and hitPart:FindFirstChild("Health")
-	if hpVal and hpVal:IsA("ValueBase") and hpVal.Value ~= maxHp then
-		hpVal.Value = maxHp
-	end
-	for _, side in ipairs({ "Damage_Front", "Damage_Rear", "Damage_Left", "Damage_Right" }) do
-		local dmg = veh:GetAttribute(side)
-		if type(dmg) == "number" and dmg ~= 0 then
-			veh:SetAttribute(side, 0)
-		end
-	end
-	for _, d in ipairs(veh:GetDescendants()) do
-		if d:GetAttribute("SaimaiFlatTire") == true then
-			d:SetAttribute("SaimaiFlatTire", false)
-		end
-	end
-	local origSpd = veh:GetAttribute("OriginalMaxSpeed")
-	local curSpd = veh:GetAttribute("MaxSpeed")
-	if not activeTuning["MaxSpeed"] and type(origSpd) == "number" and type(curSpd) == "number" and curSpd < origSpd then
-		veh:SetAttribute("MaxSpeed", origSpd)
-	end
-end
-
-UtilSec:Toggle({
-	Title = "Anti-รถพัง (กันพัง/ยางแตก)",
-	Desc = "ล็อกเลือดเครื่อง (Body.HitPart.Health), ล้าง Broken/ยางแตก และคืน HealthSpeedFactor",
-	Value = false,
-	Flag = "AntiBreak",
-	Callback = function(state)
-		antiBreak = state
-		if state and currentVehicle then
-			applyAntiBreak(currentVehicle)
-		end
-	end,
-})
-
-UtilSec:Button({
-	Title = "รีเฟรชตรวจจับรถ",
-	Icon = "refresh",
-	Variant = "Primary",
-	Callback = function()
-		local veh = findPlayerVehicle()
-		syncUIWithVehicle(veh)
-		Window:Toast(veh and ("เชื่อมต่อรถ: " .. tostring(veh:GetAttribute("VehicleModel") or veh.Name)) or "ไม่พบรถของคุณ")
-	end,
-})
-
-UtilSec:Button({
-	Title = "พลิกรถตั้งตรง (Flip)",
-	Icon = "rotate-cw",
-	Callback = function()
-		if not currentVehicle then
-			Window:Toast("ไม่พบรถของคุณ")
-			return
-		end
-		local pivot = currentVehicle:GetPivot()
-		local _, yaw, _ = pivot:ToEulerAnglesYXZ()
-		currentVehicle:PivotTo(CFrame.new(pivot.Position + Vector3.new(0, 5, 0)) * CFrame.Angles(0, yaw, 0))
-	end,
-})
-
-UtilSec:Button({
-	Title = "รีเซ็ตค่าเดิมโรงงาน (Stock)",
-	Icon = "trash",
-	Variant = "Danger",
-	Callback = function()
-		if not currentVehicle or not stockCache[currentVehicle] then
-			Window:Toast("ยังไม่มีข้อมูลค่าเดิม")
-			return
-		end
-		local stock = stockCache[currentVehicle]
-		activeTuning = {}
-		for key, val in pairs(stock.attrs) do
-			local item = itemByKey[key]
-			if item then
-				applyItemValue(currentVehicle, item, val, false)
-			end
-		end
-		for sName, props in pairs(stock.springs) do
-			local sp = getSpring(currentVehicle, sName)
-			if sp then
-				for prop, val in pairs(props) do
-					sp[prop] = val
-				end
-			end
-		end
-		syncUIWithVehicle(currentVehicle)
-		Window:Notify({ Title = "Stock Reset", Content = "คืนค่าเดิมโรงงานเรียบร้อย", Icon = "check-circle", Duration = 2.5 })
-	end,
-})
-
-local TipSec = HomeTab:Section({ Title = "คีย์ลัด", Icon = "info", Column = 1 })
-TipSec:Note({ Icon = "keyboard", Text = "กด <b>RightShift</b> เพื่อซ่อนหรือแสดงหน้าต่าง" })
-TipSec:Note({ Icon = "search", Text = "กด <b>Ctrl + K</b> เพื่อค้นหาเมนูอย่างรวดเร็ว" })
-
--- Helper to build Slider Tabs
-local function buildSliderSection(tabObj, title, icon, column, items)
-	local sec = tabObj:Section({ Title = title, Icon = icon, Column = column })
-	for _, item in ipairs(items) do
-		sliderRefs[item.key] = sec:Slider({
-			Title = item.label,
-			Desc = item.desc,
-			Min = item.min,
-			Max = item.max,
-			Step = item.step,
-			Unit = item.unit or "",
-			Default = item.min,
-			Flag = "Tune_" .. item.key,
-			Callback = function(val)
-				activeTuning[item.key] = val
-				if currentVehicle then
-					applyItemValue(currentVehicle, item, val, false)
-				end
-			end,
-		})
-	end
-end
-
--- ============================================================
--- 2. Engine Tab
--- ============================================================
-local EngineTab = Window:Tab({
-	Title = "เครื่องยนต์",
-	PageTitle = "เครื่องยนต์ & ความเร็ว",
-	Subtitle = "ปรับความเร็วสูงสุด แรงบิด และแรงเบรก",
-	Icon = "zap",
-	Section = TuningGroup,
-})
-buildSliderSection(EngineTab, "ความเร็ว & แรงบิด", "gauge", 1, { ENGINE_ITEMS[1], ENGINE_ITEMS[2], ENGINE_ITEMS[3] })
-buildSliderSection(EngineTab, "กำลังขับ & เบรก", "flame", 2, { ENGINE_ITEMS[4], ENGINE_ITEMS[5] })
-
--- ============================================================
--- 3. Handling Tab
--- ============================================================
-local HandlingTab = Window:Tab({
-	Title = "ควบคุม & ยาง",
-	PageTitle = "การควบคุม & ยาง",
-	Subtitle = "ปรับแรงยึดเกาะ พวงมาลัย และสมดุลรถ",
-	Icon = "compass",
-	Section = TuningGroup,
-})
-buildSliderSection(HandlingTab, "ยาง & พวงมาลัย", "navigation", 1, { HANDLING_ITEMS[1], HANDLING_ITEMS[2], HANDLING_ITEMS[3], HANDLING_ITEMS[4] })
-buildSliderSection(HandlingTab, "ระบบช่วยทรงตัว", "wind", 2, { HANDLING_ITEMS[5], HANDLING_ITEMS[6], HANDLING_ITEMS[7] })
-
--- ============================================================
--- 4. Suspension Tab
--- ============================================================
-local SuspTab = Window:Tab({
-	Title = "ช่วงล่าง",
-	PageTitle = "ช่วงล่าง & สปริง",
-	Subtitle = "ปรับความแข็งสปริง โช้ค กันโคลง และความสูงรถ",
-	Icon = "wrench",
-	Section = TuningGroup,
-})
-buildSliderSection(SuspTab, "สปริง & โช้ค (หน้า/หลัง)", "arrow-up-down", 1, { SUSPENSION_ITEMS[1], SUSPENSION_ITEMS[2], SUSPENSION_ITEMS[3], SUSPENSION_ITEMS[4] })
-buildSliderSection(SuspTab, "กันโคลง & ความสูงรถ", "layers", 2, { SUSPENSION_ITEMS[5], SUSPENSION_ITEMS[6], SUSPENSION_ITEMS[7], SUSPENSION_ITEMS[8] })
-
--- ============================================================
--- 5. Presets Tab
--- ============================================================
-local PresetTab = Window:Tab({
-	Title = "โปรไฟล์สำเร็จรูป",
-	PageTitle = "โปรไฟล์จูนรถสำเร็จรูป",
-	Subtitle = "เลือกชุดจูนสำเร็จรูปคลิกเดียวพร้อมใช้งาน",
-	Icon = "sparkles",
-	Section = TuningGroup,
-})
-
-local PresetSec1 = PresetTab:Section({ Title = "สายถนน & ความเร็ว", Icon = "zap", Column = 1 })
-local PresetSec2 = PresetTab:Section({ Title = "สายดริฟต์ & ลุย", Icon = "flame", Column = 2 })
-
-for idx, preset in ipairs(PRESETS) do
-	local targetSec = (idx <= 2) and PresetSec1 or PresetSec2
-	targetSec:Paragraph({
-		Icon = "sliders",
-		Title = preset.name,
-		Desc = preset.desc,
-		Buttons = {
-			{
-				Title = "ใช้งานโปรไฟล์นี้",
-				Icon = "play",
-				Variant = "Primary",
-				Callback = function()
-					if not currentVehicle then
-						Window:Toast("ไม่พบรถของคุณ")
-						return
-					end
-					for key, val in pairs(preset.values) do
-						local item = itemByKey[key]
-						if item then
-							applyItemValue(currentVehicle, item, val, true)
-							local sl = sliderRefs[key]
-							if sl and sl.Set then
-								sl:Set(val, true)
-							end
-						end
-					end
-					Window:Notify({
-						Title = "Preset Applied",
-						Content = "ใช้งานโปรไฟล์ " .. preset.name .. " แล้ว",
-						Icon = "check-circle",
-						Duration = 2.5,
-					})
-				end,
-			},
-		},
-	})
-end
-
--- ============================================================
--- 6. Settings & Config Tab
--- ============================================================
-local SettingsGroup = Window:TabSection({ Title = "System", Icon = "settings" })
-local SettingsTab = Window:Tab({
-	Title = "Settings",
-	PageTitle = "Settings",
-	Subtitle = "ตั้งค่าหน้าต่าง UI และการบันทึก Config",
-	Icon = "settings",
-	Section = SettingsGroup,
-})
-
-Window:BuildConfigSection(SettingsTab, {
-	Title = "Config",
-	Icon = "save",
-	Column = 1,
-})
-
-local OptSec = SettingsTab:Section({ Title = "UI Options", Icon = "sliders", Column = 2 })
-OptSec:Toggle({
-	Title = "Notifications",
-	Value = true,
-	Flag = "NotificationsEnabled",
-	Callback = function(on)
-		if Window.Notifier then
-			Window.Notifier.Enabled = on
-		end
-	end,
-})
-OptSec:Toggle({
-	Title = "Hide Users",
-	Value = false,
-	Flag = "HideUsers",
-	Callback = function(on)
-		if Window.SetHideUsers then
-			Window:SetHideUsers(on)
-		end
-	end,
-})
-OptSec:Slider({
-	Title = "UI Scale",
-	Min = 80,
-	Max = 120,
-	Default = 100,
-	Unit = "%",
-	Flag = "UIScale",
-	Callback = function(val)
-		if DuckXUI.SetUIScale then
-			DuckXUI:SetUIScale(val / 100)
-		end
-	end,
-})
-
-local KeysSec = SettingsTab:Section({ Title = "Keybinds", Icon = "keyboard", Column = 2 })
-KeysSec:Keybind({
-	Title = "Open / Hide Menu",
-	Value = "Right Shift",
-	Flag = "MenuToggleKey",
-	Callback = function(kc)
-		if Window.SetToggleKey then
-			Window:SetToggleKey(kc)
-		end
-	end,
-})
-
--- Cleanup Hook
 if getgenv then
-	getgenv()._SaimaiTunerCleanup = function()
-		running = false
+	getgenv()._SaimaiHubCleanup = function()
+		if getgenv()._SaimaiFarmOreCleanup then
+			pcall(getgenv()._SaimaiFarmOreCleanup)
+		end
 		local hum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
 		if hum then
 			hum:SetStateEnabled(Enum.HumanoidStateType.Jumping, true)
@@ -13791,47 +13236,2181 @@ if getgenv then
 	end
 end
 
--- Live Loop
-task.spawn(function()
-	while running do
-		local detected = findPlayerVehicle()
-		if detected ~= currentVehicle then
-			syncUIWithVehicle(detected)
+-- ============================================================
+-- MERGED MODULE: Auto Farm Ore
+-- ============================================================
+do
+--[[
+	Saimai Roleplay — Auto Farm Ore (DuckX UI Extension)
+	Features:
+	1. Auto Update Coordinate System (CollectionService signals + Workspace + FarmCarStash attrs + Streaming)
+	2. Ragdoll Bypass TP (Enter Ragdoll -> Instant PivotTo -> Cancel Ragdoll immediately, no Tween)
+	3. Full Auto Farm Ore State Machine (Mine -> OreNPC Process -> Economy Sell)
+]]
+
+if getgenv and getgenv()._SaimaiFarmOreCleanup then
+	pcall(getgenv()._SaimaiFarmOreCleanup)
+end
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Workspace = game:GetService("Workspace")
+local CollectionService = game:GetService("CollectionService")
+
+local LocalPlayer = Players.LocalPlayer
+local Shared = ReplicatedStorage:WaitForChild("Shared", 10)
+
+local function safeRequire(mod)
+	if not mod then return nil end
+	local ok, res = pcall(require, mod)
+	return ok and res or nil
+end
+
+local FarmConfig = safeRequire(Shared and Shared:FindFirstChild("FarmConfig"))
+local OreProcessConfig = safeRequire(Shared and Shared:FindFirstChild("OreProcessConfig"))
+local FarmSellConfig = safeRequire(Shared and Shared:FindFirstChild("FarmSellConfig"))
+local RPItems = safeRequire(Shared and Shared:FindFirstChild("RPItems"))
+
+local FarmRemote = ReplicatedStorage:WaitForChild("SaimaiFarmRemote", 10)
+local FarmEvent = ReplicatedStorage:WaitForChild("SaimaiFarmEvent", 10)
+local OreProcessRemote = ReplicatedStorage:WaitForChild("SaimaiOreProcess", 10)
+local OreProcessEvent = ReplicatedStorage:WaitForChild("SaimaiOreProcessEvent", 10)
+local FarmSellRemote = ReplicatedStorage:WaitForChild("SaimaiFarmSell", 10)
+local FarmCarStashRemote = ReplicatedStorage:FindFirstChild("FarmCarStash")
+local RPSet2Folder = ReplicatedStorage:WaitForChild("RPSet2", 10)
+local RPSet2Request = RPSet2Folder and RPSet2Folder:WaitForChild("Request", 10)
+local RPSet2Push = RPSet2Folder and RPSet2Folder:WaitForChild("Push", 10)
+local RPSet2Config = safeRequire(Shared and Shared:FindFirstChild("RPSet2Config"))
+
+-- ============================================================
+-- 1. STATE & CONFIGURATION
+-- ============================================================
+local running = true
+local connections = {}
+
+local AutoState = {
+	enabled = false,
+	autoEat = false,
+	isEating = false,
+	farmMode = "Ore", -- "Fishing" | "Ore"
+	sellAllFull = false, -- false = any ore >= 50 (recommended), true = all 4 ores >= 50
+	isGliding = false,
+	travelInfo = "",
+	phase = "IDLE",
+	zone = nil,
+	cycles = 0,
+	lastError = "",
+	lastCashGain = 0,
+	farmEventState = nil, -- "full" | "stopped"
+	farmEventReason = nil,
+	processDone = false,
+	processGot = nil,
+	processReason = nil,
+}
+
+-- ============================================================
+-- 2. AUTO UPDATE COORDINATE SYSTEM
+-- ============================================================
+local Coords = {
+	mineZonePart = nil,
+	minePos = Vector3.new(2341, 522, 229),
+	mineSource = "fallback",
+	mineUpdatedAt = 0,
+
+	oreNpcModel = nil,
+	oreNpcPos = Vector3.new(2048.53, 640.21, -188.87),
+	oreNpcSource = "fallback",
+	oreNpcUpdatedAt = 0,
+
+	sellerModel = nil,
+	sellerPos = Vector3.new(4687, 637.72, -320.77),
+	sellerSource = "fallback",
+	sellerUpdatedAt = 0,
+
+	fishZonePart = nil,
+	fishPos = Vector3.new(7267, 634, -112),
+	fishSource = "fallback",
+}
+
+local function getModelInteractPos(inst)
+	if not inst or not inst.Parent then return nil end
+	if inst:IsA("BasePart") then
+		return inst.Position
+	end
+	if inst:IsA("Model") then
+		local promptAt = inst:FindFirstChild("PromptAt", true)
+		if promptAt and promptAt:IsA("BasePart") then
+			return promptAt.Position
+		end
+		local hrp = inst:FindFirstChild("HumanoidRootPart", true)
+		if hrp and hrp:IsA("BasePart") then
+			return hrp.Position
+		end
+		if inst.PrimaryPart then
+			return inst.PrimaryPart.Position
+		end
+		local ok, pivot = pcall(function() return inst:GetPivot() end)
+		if ok and pivot and pivot.Position.Magnitude > 5 then
+			return pivot.Position
+		end
+		local okBox, boxCf = pcall(function() return inst:GetBoundingBox() end)
+		if okBox and boxCf and boxCf.Position.Magnitude > 5 then
+			return boxCf.Position
+		end
+		local anyPart = inst:FindFirstChildWhichIsA("BasePart", true)
+		if anyPart and anyPart.Position.Magnitude > 5 then
+			return anyPart.Position
+		end
+	end
+	return nil
+end
+
+local function updateMineZoneFromPart(part)
+	if not (part and part:IsA("BasePart") and part:IsDescendantOf(Workspace)) then
+		return false
+	end
+	if part:GetAttribute("FarmId") ~= "Stone" then
+		return false
+	end
+	local home = part:GetAttribute("Home")
+	local targetPos = (typeof(home) == "Vector3") and home or part.Position
+	Coords.mineZonePart = part
+	Coords.minePos = targetPos
+	Coords.mineSource = "live_tag"
+	Coords.mineUpdatedAt = os.clock()
+	return true
+end
+
+local function refreshMineCoords()
+	-- 1) Live CollectionService tag SaimaiFarmZone (FarmId == "Stone")
+	for _, inst in ipairs(CollectionService:GetTagged("SaimaiFarmZone")) do
+		if updateMineZoneFromPart(inst) then
+			return
+		end
+	end
+
+	-- 2) Direct Workspace.MineFarm.FarmZone
+	local mineFarm = Workspace:FindFirstChild("MineFarm")
+	local fz = mineFarm and mineFarm:FindFirstChild("FarmZone")
+	if fz and updateMineZoneFromPart(fz) then
+		return
+	end
+	Coords.mineZonePart = nil
+
+	-- 3) Live attribute MineFrame on FarmCarStash
+	if FarmCarStashRemote then
+		local mf = FarmCarStashRemote:GetAttribute("MineFrame")
+		if typeof(mf) == "CFrame" then
+			Coords.minePos = mf.Position
+			Coords.mineSource = "attr_MineFrame"
+			Coords.mineUpdatedAt = os.clock()
+			return
+		end
+	end
+
+	-- 4) Hardcoded verified fallback
+	Coords.minePos = Vector3.new(2341, 522, 229)
+	Coords.mineSource = "fallback"
+	Coords.mineUpdatedAt = os.clock()
+end
+
+local function refreshOreNpcCoords()
+	for _, inst in ipairs(CollectionService:GetTagged("SaimaiOreNPC")) do
+		if inst:IsDescendantOf(Workspace) then
+			local pos = getModelInteractPos(inst)
+			if pos then
+				Coords.oreNpcModel = inst
+				Coords.oreNpcPos = pos
+				Coords.oreNpcSource = "live_tag"
+				Coords.oreNpcUpdatedAt = os.clock()
+				return
+			end
+		end
+	end
+
+	local mineFarm = Workspace:FindFirstChild("MineFarm")
+	local npc = mineFarm and mineFarm:FindFirstChild("OreNPC")
+	local pos = getModelInteractPos(npc)
+	if pos then
+		Coords.oreNpcModel = npc
+		Coords.oreNpcPos = pos
+		Coords.oreNpcSource = "workspace"
+		Coords.oreNpcUpdatedAt = os.clock()
+		return
+	end
+
+	Coords.oreNpcModel = nil
+	Coords.oreNpcPos = Vector3.new(2048.53, 640.21, -188.87)
+	Coords.oreNpcSource = "fallback"
+	Coords.oreNpcUpdatedAt = os.clock()
+end
+
+local function refreshSellerCoords()
+	local function resolveSellerFrom(inst)
+		if not (inst and inst:IsDescendantOf(Workspace)) then return nil, nil end
+		local econ = inst:FindFirstChild("EconomyNPC", true)
+		if econ then
+			local p = getModelInteractPos(econ)
+			if p and p.Magnitude > 5 then
+				return econ, p
+			end
+		end
+		local p = getModelInteractPos(inst)
+		if p and p.Magnitude > 5 then
+			return inst, p
+		end
+		return nil, nil
+	end
+
+	local sellerTag = (FarmSellConfig and FarmSellConfig.NpcTag) or "SaimaiFarmSeller"
+	for _, inst in ipairs(CollectionService:GetTagged(sellerTag)) do
+		local mdl, pos = resolveSellerFrom(inst)
+		if mdl and pos then
+			Coords.sellerModel = mdl
+			Coords.sellerPos = pos
+			Coords.sellerSource = "live_tag"
+			Coords.sellerUpdatedAt = os.clock()
+			return
+		end
+	end
+
+	local market = Workspace:FindFirstChild("SaimaiGardenMarket")
+	local mdl, pos = resolveSellerFrom(market)
+	if mdl and pos then
+		Coords.sellerModel = mdl
+		Coords.sellerPos = pos
+		Coords.sellerSource = "workspace"
+		Coords.sellerUpdatedAt = os.clock()
+		return
+	end
+
+	Coords.sellerModel = nil
+	Coords.sellerPos = Vector3.new(4687, 637.72, -320.77)
+	Coords.sellerSource = "fallback"
+	Coords.sellerUpdatedAt = os.clock()
+end
+
+local function RefreshAllCoords()
+	refreshMineCoords()
+	refreshOreNpcCoords()
+	refreshSellerCoords()
+	local fz = Workspace:FindFirstChild("SaimaiFishingZone")
+	if fz and fz:IsA("BasePart") then
+		Coords.fishZonePart = fz
+		Coords.fishPos = fz.Position
+		Coords.fishSource = "live"
+	end
+end
+
+local function InitCoordListeners()
+	table.insert(connections, CollectionService:GetInstanceAddedSignal("SaimaiFarmZone"):Connect(function(inst)
+		if inst:IsA("BasePart") and inst:GetAttribute("FarmId") == "Stone" then
+			refreshMineCoords()
+		end
+	end))
+	table.insert(connections, CollectionService:GetInstanceRemovedSignal("SaimaiFarmZone"):Connect(function(inst)
+		if inst == Coords.mineZonePart then
+			refreshMineCoords()
+		end
+	end))
+
+	table.insert(connections, CollectionService:GetInstanceAddedSignal("SaimaiOreNPC"):Connect(function()
+		refreshOreNpcCoords()
+	end))
+	table.insert(connections, CollectionService:GetInstanceRemovedSignal("SaimaiOreNPC"):Connect(function(inst)
+		if inst == Coords.oreNpcModel then
+			refreshOreNpcCoords()
+		end
+	end))
+
+	local sellerTag = (FarmSellConfig and FarmSellConfig.NpcTag) or "SaimaiFarmSeller"
+	table.insert(connections, CollectionService:GetInstanceAddedSignal(sellerTag):Connect(function()
+		refreshSellerCoords()
+	end))
+	table.insert(connections, CollectionService:GetInstanceRemovedSignal(sellerTag):Connect(function(inst)
+		if inst == Coords.sellerModel then
+			refreshSellerCoords()
+		end
+	end))
+
+	if FarmCarStashRemote then
+		table.insert(connections, FarmCarStashRemote:GetAttributeChangedSignal("MineFrame"):Connect(function()
+			if Coords.mineSource ~= "live_tag" then
+				refreshMineCoords()
+			end
+		end))
+	end
+
+	RefreshAllCoords()
+end
+
+-- ============================================================
+-- 3. RAGDOLL BYPASS TELEPORT (NO TWEEN)
+-- ============================================================
+local function setCharacterRagdoll(ch, hum, enable)
+	if not (ch and ch.Parent and hum and hum.Parent) then
+		return
+	end
+
+	if enable then
+		ch:SetAttribute("SaimaiRagdoll", true)
+		hum.PlatformStand = true
+		hum.AutoRotate = false
+		pcall(function()
+			hum:ChangeState(Enum.HumanoidStateType.Ragdoll)
+		end)
+		for _, desc in ipairs(ch:GetDescendants()) do
+			if desc:IsA("Motor6D") and desc.Name ~= "RootJoint" and desc.Name ~= "Neck" then
+				desc.Enabled = false
+			elseif desc:IsA("BallSocketConstraint") then
+				desc.Enabled = true
+			end
+		end
+	else
+		for _, desc in ipairs(ch:GetDescendants()) do
+			if desc:IsA("Motor6D") then
+				desc.Enabled = true
+			end
+		end
+		hum.PlatformStand = false
+		hum.AutoRotate = true
+		ch:SetAttribute("SaimaiRagdoll", false)
+		pcall(function()
+			hum:ChangeState(Enum.HumanoidStateType.GettingUp)
+		end)
+		task.defer(function()
+			if hum and hum.Parent and hum.Health > 0 then
+				pcall(function()
+					hum:ChangeState(Enum.HumanoidStateType.Running)
+				end)
+			end
+		end)
+	end
+end
+
+local function zeroVelocity(ch, hrp)
+	if hrp and hrp.Parent then
+		hrp.AssemblyLinearVelocity = Vector3.zero
+		hrp.AssemblyAngularVelocity = Vector3.zero
+	end
+	if ch and ch.Parent then
+		for _, part in ipairs(ch:GetDescendants()) do
+			if part:IsA("BasePart") then
+				part.AssemblyLinearVelocity = Vector3.zero
+				part.AssemblyAngularVelocity = Vector3.zero
+			end
+		end
+	end
+end
+
+local function findSafeGroundPos(ch, targetPos)
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	local ignore = { ch }
+	for _, obj in ipairs(Workspace:GetChildren()) do
+		if obj.Name == "FarmRing" or string.sub(obj.Name, 1, 10) == "LocalFarm_" then
+			table.insert(ignore, obj)
+		end
+	end
+	params.FilterDescendantsInstances = ignore
+
+	local origin = Vector3.new(targetPos.X, targetPos.Y + 60, targetPos.Z)
+	local result = Workspace:Raycast(origin, Vector3.new(0, -140, 0), params)
+	if result and result.Position then
+		return Vector3.new(targetPos.X, result.Position.Y + 3.2, targetPos.Z)
+	end
+	return Vector3.new(targetPos.X, targetPos.Y + 3.2, targetPos.Z)
+end
+
+local function setCharacterNoclip(ch, enable, savedCollide)
+	if not (ch and ch.Parent) then return savedCollide end
+	if enable then
+		local saved = {}
+		for _, part in ipairs(ch:GetDescendants()) do
+			if part:IsA("BasePart") then
+				saved[part] = part.CanCollide
+				part.CanCollide = false
+			end
+		end
+		return saved
+	else
+		if type(savedCollide) == "table" then
+			for part, wasCollide in pairs(savedCollide) do
+				if part and part.Parent then
+					part.CanCollide = wasCollide
+				end
+			end
+		end
+		return nil
+	end
+end
+
+local lastRagdollDiveAt = 0
+
+local function getNpcStandPos(npcModel, npcPos)
+	if npcModel and npcModel.Parent then
+		local ok, pv = pcall(function() return npcModel:GetPivot() end)
+		if ok and typeof(pv) == "CFrame" then
+			return pv.Position + pv.LookVector * 4
+		end
+	end
+	return npcPos
+end
+
+local function raycastGroundForTP(ch, targetPos)
+	local rp = RaycastParams.new()
+	rp.FilterType = Enum.RaycastFilterType.Exclude
+	local ignore = { ch }
+	if Coords.oreNpcModel and Coords.oreNpcModel.Parent then table.insert(ignore, Coords.oreNpcModel) end
+	if Coords.sellerModel and Coords.sellerModel.Parent then table.insert(ignore, Coords.sellerModel) end
+	rp.FilterDescendantsInstances = ignore
+	return Workspace:Raycast(Vector3.new(targetPos.X, targetPos.Y + 6, targetPos.Z), Vector3.new(0, -60, 0), rp)
+end
+
+local function BypassTP(targetPos, opts)
+	opts = opts or {}
+	local RunService = game:GetService("RunService")
+	local CombatRemote = ReplicatedStorage:FindFirstChild("CombatRemote")
+	local ch = LocalPlayer.Character
+	local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+	local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
+	if not (ch and hum and hrp and hum.Health > 0) then
+		return false, "character_not_ready"
+	end
+	if not CombatRemote then
+		return false, "no_combat_remote"
+	end
+
+	if hum.SeatPart ~= nil then
+		hum.Sit = false
+		task.wait(0.12)
+	end
+
+	if (hrp.Position - targetPos).Magnitude <= 6.5 or (opts.stopCheck and opts.stopCheck(hrp.Position)) then
+		RefreshAllCoords()
+		return true
+	end
+
+	-- Stream destination asynchronously so ground loads during cooldown/ragdoll
+	task.spawn(function()
+		pcall(function()
+			LocalPlayer:RequestStreamAroundAsync(targetPos, 4)
+		end)
+	end)
+
+	-- Respect ~3.1s ragdollDive server cooldown so we jump cleanly only once
+	local cdLeft = (lastRagdollDiveAt + 3.1) - os.clock()
+	if cdLeft > 0 then
+		AutoState.isGliding = true
+		local cdEnd = os.clock() + cdLeft
+		while running and os.clock() < cdEnd do
+			if opts.requireEnabled and not AutoState.enabled then
+				AutoState.isGliding = false
+				AutoState.travelInfo = ""
+				return false, "disabled"
+			end
+			if not (ch.Parent and hrp.Parent and hum.Health > 0) or LocalPlayer:GetAttribute("SaimaiDead") == true then
+				AutoState.isGliding = false
+				AutoState.travelInfo = ""
+				return false, "dead"
+			end
+			AutoState.travelInfo = string.format("⏳ รอคูลดาวน์ Ragdoll (%.1fวิ)", math.max(0, cdEnd - os.clock()))
+			task.wait(0.05)
+		end
+	end
+
+	AutoState.isGliding = true
+	AutoState.travelInfo = "⚡ กำลังเปิด Ragdoll TP..."
+
+	local ragOk = false
+	for attempt = 1, 3 do
+		if not (running and ch.Parent and hrp.Parent and hum.Health > 0) or LocalPlayer:GetAttribute("SaimaiDead") == true then
+			break
+		end
+		if opts.requireEnabled and not AutoState.enabled then
+			break
+		end
+		if ch:GetAttribute("SaimaiRagdoll") == true then
+			ragOk = true
+			break
+		end
+		pcall(function()
+			hum:ChangeState(Enum.HumanoidStateType.Jumping)
+			hrp.AssemblyLinearVelocity = Vector3.new(0, 48, 0)
+		end)
+		task.wait(0.16)
+		pcall(function()
+			CombatRemote:FireServer("ragdollDive", {})
+		end)
+		for _ = 1, 15 do
+			if ch:GetAttribute("SaimaiRagdoll") == true then
+				ragOk = true
+				lastRagdollDiveAt = os.clock()
+				break
+			end
+			task.wait(0.04)
+		end
+		if ragOk then break end
+		task.wait(0.45)
+	end
+
+	if not ragOk then
+		AutoState.isGliding = false
+		AutoState.travelInfo = ""
+		return false, "ragdoll_dive_failed"
+	end
+
+	local savedCollide = setCharacterNoclip(ch, true)
+	local stepConn
+	local ok, err = pcall(function()
+		local initHit = raycastGroundForTP(ch, targetPos)
+		local tpPoint = initHit and Vector3.new(targetPos.X, initHit.Position.Y + 2.5, targetPos.Z) or (targetPos + Vector3.new(0, 2.5, 0))
+
+		stepConn = RunService.Stepped:Connect(function()
+			if type(savedCollide) == "table" then
+				for p in pairs(savedCollide) do
+					if p and p.Parent then p.CanCollide = false end
+				end
+			end
+			if hrp and hrp.Parent then
+				hrp.AssemblyLinearVelocity = Vector3.zero
+				hrp.AssemblyAngularVelocity = Vector3.zero
+				if (hrp.Position - tpPoint).Magnitude > 3 then
+					ch:PivotTo(CFrame.new(tpPoint))
+				end
+			end
+		end)
+
+		ch:PivotTo(CFrame.new(tpPoint))
+		hrp.AssemblyLinearVelocity = Vector3.zero
+		hrp.AssemblyAngularVelocity = Vector3.zero
+
+		AutoState.travelInfo = "⚡ วาร์ปแล้ว (รอลุกขึ้น)..."
+		local waitEnd = os.clock() + 4.0
+		while running and ch.Parent and hrp.Parent and hum.Health > 0 and os.clock() < waitEnd do
+			if ch:GetAttribute("SaimaiRagdoll") ~= true then
+				break
+			end
+			task.wait(0.03)
 		end
 
-		local hum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
-		if hum then
-			if antiEject and hum.SeatPart ~= nil then
-				hum:SetStateEnabled(Enum.HumanoidStateType.Jumping, false)
+		if stepConn then stepConn:Disconnect(); stepConn = nil end
+		setCharacterNoclip(ch, false, savedCollide)
+
+		-- Snap cleanly onto streamed ground surface
+		if ch.Parent and hrp.Parent then
+			local gHit = raycastGroundForTP(ch, targetPos)
+			if gHit then
+				ch:PivotTo(CFrame.new(Vector3.new(targetPos.X, gHit.Position.Y + 3.0, targetPos.Z)))
 			else
-				hum:SetStateEnabled(Enum.HumanoidStateType.Jumping, true)
+				ch:PivotTo(CFrame.new(tpPoint))
+			end
+			zeroVelocity(ch, hrp)
+		end
+	end)
+
+	if stepConn then pcall(function() stepConn:Disconnect() end) end
+	setCharacterNoclip(ch, false, savedCollide)
+	zeroVelocity(ch, hrp)
+	AutoState.isGliding = false
+	AutoState.travelInfo = ""
+
+	if not ok then
+		return false, tostring(err)
+	end
+
+	RefreshAllCoords()
+	return true
+end
+
+-- ============================================================
+-- 4. BAG, READY & STATE MACHINE HELPERS
+-- ============================================================
+local ORE_IDS = { "Iron", "Gold", "Ruby", "Diamond" }
+local BLOCKING_ATTRS = {
+	"SaimaiCraftOpen",
+	"SaimaiOreUIOpen",
+	"SaimaiInventoryOpen",
+	"SaimaiVendingOpen",
+	"SaimaiDressingOpen",
+	"SaimaiGardenInput",
+	"RainbowMenuOpen",
+	"SaimaiAdminOpen",
+	"SaimaiMobileEditOpen",
+	"SaimaiKeybindCapturing",
+	"SaimaiBusy",
+}
+
+local function AutoFarm_Count(id)
+	if RPItems and type(RPItems.getItemCountFromPlayer) == "function" then
+		local ok, cnt = pcall(RPItems.getItemCountFromPlayer, LocalPlayer, id)
+		if ok and type(cnt) == "number" then
+			return cnt
+		end
+	end
+	return tonumber(LocalPlayer:GetAttribute("SaimaiBagItem_" .. id)) or 0
+end
+
+local function AutoFarm_GetLimit(id)
+	if RPItems and RPItems.CarryLimits and RPItems.CarryLimits[id] then
+		return tonumber(RPItems.CarryLimits[id]) or 50
+	end
+	return (RPItems and tonumber(RPItems.OreLimit)) or 50
+end
+
+local function AutoFarm_IsOreFull()
+	if AutoState.sellAllFull then
+		for _, id in ipairs(ORE_IDS) do
+			if AutoFarm_Count(id) < AutoFarm_GetLimit(id) then
+				return false
+			end
+		end
+		return true
+	else
+		for _, id in ipairs(ORE_IDS) do
+			if AutoFarm_Count(id) >= AutoFarm_GetLimit(id) then
+				return true
+			end
+		end
+		return false
+	end
+end
+
+local function AutoFarm_GetCash()
+	local attrCash = LocalPlayer:GetAttribute("Cash")
+	if type(attrCash) == "number" then return attrCash end
+	local pd = LocalPlayer:FindFirstChild("PlayerData")
+	local cv = pd and pd:FindFirstChild("Cash")
+	if cv and cv:IsA("ValueBase") then return tonumber(cv.Value) or 0 end
+	return 0
+end
+
+AutoFarm_IsAlive = function()
+	local ch = LocalPlayer.Character
+	local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+	local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
+	if not (ch and hum and hrp and hum.Health > 0) then
+		return false
+	end
+	if LocalPlayer:GetAttribute("SaimaiDead") == true then
+		return false
+	end
+	return true
+end
+
+local function AutoFarm_IsReady(allowVehicle)
+	if not AutoFarm_IsAlive() then return false end
+	if LocalPlayer:GetAttribute("SaimaiCuffed") == true then return false end
+	if LocalPlayer:GetAttribute("SaimaiInLobby") == true then return false end
+	local ch = LocalPlayer.Character
+	local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+	if not allowVehicle and hum and hum.SeatPart ~= nil then return false end
+	for _, attr in ipairs(BLOCKING_ATTRS) do
+		if LocalPlayer:GetAttribute(attr) == true then
+			return false
+		end
+	end
+	return true
+end
+
+local function AutoFarm_WaitReady(timeoutSec, allowVehicle)
+	local deadline = os.clock() + (timeoutSec or 15)
+	while AutoState.enabled and running and os.clock() < deadline do
+		if not AutoFarm_IsAlive() then return false end
+		if AutoFarm_IsReady(allowVehicle) then return true end
+		task.wait(0.25)
+	end
+	return AutoFarm_IsReady(allowVehicle)
+end
+
+AutoFarm_InStoneZone = function(zone, pos, inset)
+	if not (zone and zone:IsDescendantOf(Workspace)) then return false end
+	local pad = tonumber(inset) or 0
+	if pad == 0 and FarmConfig and type(FarmConfig.inZone) == "function" then
+		local stoneDef = FarmConfig.get and FarmConfig.get("Stone")
+		local ok, inside = pcall(FarmConfig.inZone, zone, stoneDef, pos, 0)
+		if ok then return inside == true end
+	end
+	-- Fallback Box / Ring check (supports inward inset so BypassTP stops inside boundary)
+	local rel = zone.CFrame:PointToObjectSpace(pos)
+	if zone:GetAttribute("Box") == true then
+		local halfX = math.max(1, zone.Size.X * 0.5 - pad)
+		local halfZ = math.max(1, zone.Size.Z * 0.5 - pad)
+		return math.abs(rel.X) <= halfX
+			and math.abs(rel.Z) <= halfZ
+			and math.abs(rel.Y) <= (pad > 0 and 15 or 25)
+	end
+	local r = math.max(1, 80 - pad)
+	local dx, dz = pos.X - zone.Position.X, pos.Z - zone.Position.Z
+	return (dx * dx + dz * dz) <= (r * r) and math.abs(pos.Y - zone.Position.Y) <= (pad > 0 and 15 or 25)
+end
+
+-- ============================================================
+-- 5. PHASE IMPLEMENTATIONS
+-- ============================================================
+local function AutoFarm_FindStoneZone(timeoutSec)
+	local deadline = os.clock() + (timeoutSec or 12)
+	while AutoState.enabled and running and os.clock() < deadline do
+		RefreshAllCoords()
+		if Coords.mineZonePart and Coords.mineZonePart:IsDescendantOf(Workspace) then
+			return Coords.mineZonePart
+		end
+		pcall(function()
+			LocalPlayer:RequestStreamAroundAsync(Coords.minePos, 10)
+		end)
+		task.wait(0.4)
+	end
+	return Coords.mineZonePart
+end
+
+local function AutoFarm_FarmUntilFull(zone)
+	local rockLimit = AutoFarm_GetLimit("Rock")
+	if AutoFarm_Count("Rock") >= rockLimit then
+		return true
+	end
+
+	local function isInsideMineEnough(pos)
+		return AutoFarm_InStoneZone(zone, pos, 8) and AutoFarm_InStoneZone(zone, pos, 0)
+	end
+
+	local function ensureInZoneAndStart()
+		if not (AutoState.enabled and running and AutoFarm_IsAlive()) then return false end
+		local ch = LocalPlayer.Character
+		local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+		local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
+		if not (ch and hum and hrp) then return false end
+		if hum.SeatPart ~= nil then
+			hum.Sit = false
+			task.wait(0.15)
+		end
+		if not AutoFarm_InStoneZone(zone, hrp.Position, 0) then
+			AutoState.lastError = "หลุดออกนอกเขตเหมือง กำลังกลับเข้าเขต..."
+			BypassTP(Coords.minePos, { requireEnabled = true, stopCheck = isInsideMineEnough })
+			if not AutoFarm_IsAlive() then return false end
+			hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+			if not (hrp and AutoFarm_InStoneZone(zone, hrp.Position, 0)) then
+				return false
+			end
+		end
+		for attempt = 1, 3 do
+			if not (AutoState.enabled and running and AutoFarm_IsAlive()) then return false end
+			local ok, res = pcall(function()
+				return FarmRemote:InvokeServer("start", zone)
+			end)
+			if ok and type(res) == "table" and res.ok then
+				AutoState.lastError = ""
+				return true
+			end
+			task.wait(1.0)
+		end
+		return false
+	end
+
+	AutoState.farmEventState = nil
+	AutoState.farmEventReason = nil
+	if not ensureInZoneAndStart() then
+		AutoState.lastError = "เริ่มขุดหินไม่สำเร็จ (กำลังลองใหม่)"
+		return false
+	end
+
+	local lastRockCount = AutoFarm_Count("Rock")
+	local lastRockAt = os.clock()
+	local deadline = os.clock() + 240
+
+	while AutoState.enabled and running and os.clock() < deadline do
+		if not AutoFarm_IsAlive() then
+			AutoState.travelInfo = ""
+			return false
+		end
+
+		if AutoFarm_IsOreFull() then
+			pcall(function() FarmRemote:InvokeServer("stop") end)
+			AutoState.travelInfo = ""
+			return true
+		end
+
+		local curRock = AutoFarm_Count("Rock")
+		AutoState.travelInfo = string.format("ขุดหิน %d/%d", curRock, rockLimit)
+		if curRock > lastRockCount then
+			lastRockCount = curRock
+			lastRockAt = os.clock()
+		end
+
+		if curRock >= rockLimit or AutoState.farmEventState == "full" then
+			pcall(function() FarmRemote:InvokeServer("stop") end)
+			AutoState.travelInfo = ""
+			return true
+		end
+
+		if AutoState.autoEat and (tonumber(LocalPlayer:GetAttribute("SaimaiHunger")) or 100) < 30 then
+			pcall(function() FarmRemote:InvokeServer("stop") end)
+			AutoState.travelInfo = ""
+			return false
+		end
+
+		local ch = LocalPlayer.Character
+		local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+		local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
+		if hum and hum.SeatPart ~= nil then
+			hum.Sit = false
+		end
+
+		-- Continuous zone boundary check (don't wait for FarmEvent)
+		if not (hrp and AutoFarm_InStoneZone(zone, hrp.Position, 0)) then
+			pcall(function() FarmRemote:InvokeServer("stop") end)
+			AutoState.farmEventState = nil
+			if not ensureInZoneAndStart() then
+				AutoState.travelInfo = ""
+				return false
+			end
+			lastRockAt = os.clock()
+		elseif AutoState.farmEventState == "stopped" then
+			local reason = AutoState.farmEventReason
+			AutoState.farmEventState = nil
+			AutoState.lastError = "ฟามหยุดชั่วคราว (" .. tostring(reason or "unknown") .. ") กำลังเริ่มใหม่..."
+			if reason == "left" then
+				BypassTP(Coords.minePos, { requireEnabled = true, stopCheck = isInsideMineEnough })
+			else
+				task.wait(0.4)
+			end
+			if not ensureInZoneAndStart() then
+				AutoState.travelInfo = ""
+				return false
+			end
+			lastRockAt = os.clock()
+		elseif (os.clock() - lastRockAt) > 7 then
+			-- Watchdog: Rock didn't increase for 7s -> re-check readiness & restart farm
+			AutoState.lastError = "ขุดหินค้าง >7วิ กำลังรีเฟรช..."
+			pcall(function() FarmRemote:InvokeServer("stop") end)
+			if not AutoFarm_WaitReady(8) or not ensureInZoneAndStart() then
+				AutoState.travelInfo = ""
+				return false
+			end
+			lastRockAt = os.clock()
+		end
+
+		task.wait(0.25)
+	end
+
+	pcall(function() FarmRemote:InvokeServer("stop") end)
+	AutoState.travelInfo = ""
+	return AutoFarm_Count("Rock") >= rockLimit
+end
+
+local function AutoFarm_ProcessOnce()
+	local rockCount = AutoFarm_Count("Rock")
+	if rockCount < 3 then
+		return true
+	end
+
+	local okOpen, openState = pcall(function()
+		return OreProcessRemote:InvokeServer("open")
+	end)
+	if not okOpen or type(openState) ~= "table" then
+		AutoState.lastError = "เปิด OreProcess ไม่สำเร็จ"
+		return false
+	end
+
+	if openState.busy then
+		AutoState.processDone = false
+		local waitBusy = os.clock() + 180
+		while AutoState.enabled and running and not AutoState.processDone and os.clock() < waitBusy do
+			if not AutoFarm_IsAlive() then return false end
+			task.wait(0.25)
+		end
+		rockCount = AutoFarm_Count("Rock")
+		if rockCount < 3 then return true end
+	end
+
+	AutoState.processDone = false
+	AutoState.processGot = nil
+	AutoState.processReason = nil
+
+	local startRes
+	for attempt = 1, 3 do
+		if not (AutoState.enabled and running and AutoFarm_IsAlive()) then return false end
+		local ok, res = pcall(function()
+			return OreProcessRemote:InvokeServer("start", rockCount)
+		end)
+		if ok and type(res) == "table" and res.ok then
+			startRes = res
+			break
+		end
+		task.wait(0.45)
+	end
+
+	if not startRes then
+		AutoState.lastError = "เริ่มคัดแร่ไม่สำเร็จ"
+		return false
+	end
+
+	local totalRolls = tonumber(startRes.total) or math.floor(rockCount / 3)
+	local timeout = totalRolls * 3 + 25
+	local deadline = os.clock() + timeout
+
+	while AutoState.enabled and running and not AutoState.processDone and os.clock() < deadline do
+		if not AutoFarm_IsAlive() then
+			AutoState.travelInfo = ""
+			return false
+		end
+		AutoState.travelInfo = string.format("คัดแร่ (%d หิน)", AutoFarm_Count("Rock"))
+		local hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+		if hrp and (hrp.Position - Coords.oreNpcPos).Magnitude > 12 then
+			AutoState.lastError = "ออกห่าง OreNPC กำลังกลับเข้าไป..."
+			local standPos = getNpcStandPos(Coords.oreNpcModel, Coords.oreNpcPos)
+			BypassTP(standPos, { requireEnabled = true })
+			if not (AutoState.enabled and AutoFarm_IsAlive()) then
+				AutoState.travelInfo = ""
+				return false
+			end
+			local remRock = AutoFarm_Count("Rock")
+			if remRock < 3 then
+				AutoState.travelInfo = ""
+				AutoState.lastError = ""
+				return true
+			end
+			pcall(function() OreProcessRemote:InvokeServer("start", remRock) end)
+		end
+		task.wait(0.2)
+	end
+	AutoState.travelInfo = ""
+
+	if AutoFarm_Count("Rock") < 3 then
+		AutoState.lastError = ""
+		return true
+	end
+	if AutoState.processReason == "left" then
+		AutoState.lastError = "ออกห่างช่างคัดแร่เกิน 16 studs"
+		return false
+	end
+	if AutoState.processDone then
+		AutoState.lastError = ""
+	end
+	return AutoState.processDone
+end
+
+local function AutoFarm_SellOres()
+	if not AutoFarm_WaitReady(10) then
+		return false
+	end
+
+	local cashBefore = AutoFarm_GetCash()
+	local openOk, openRes
+	for attempt = 1, 3 do
+		local ok, res = pcall(function()
+			return FarmSellRemote:InvokeServer("open")
+		end)
+		if ok and type(res) == "table" and res.ok then
+			openOk, openRes = true, res
+			break
+		end
+		task.wait(0.45)
+	end
+
+	if not openOk then
+		AutoState.lastError = "เปิด Economy ไม่สำเร็จ"
+		return false
+	end
+
+	local okAll, sellAllRes = pcall(function()
+		return FarmSellRemote:InvokeServer("sellAll", "ore")
+	end)
+
+	-- Fallback: sell any remaining ore items individually
+	if okAll and type(sellAllRes) == "table" and sellAllRes.state and type(sellAllRes.state.items) == "table" then
+		for _, item in ipairs(sellAllRes.state.items) do
+			if item.cat == "ore" and (tonumber(item.owned) or 0) > 0 then
+				pcall(function()
+					FarmSellRemote:InvokeServer("sell", item.id, "all")
+				end)
+				task.wait(0.15)
+			end
+		end
+	elseif not (okAll and type(sellAllRes) == "table" and sellAllRes.ok) then
+		for _, id in ipairs(ORE_IDS) do
+			if AutoFarm_Count(id) > 0 then
+				pcall(function()
+					FarmSellRemote:InvokeServer("sell", id, "all")
+				end)
+				task.wait(0.15)
+			end
+		end
+	end
+
+	for _ = 1, 6 do
+		local gain = AutoFarm_GetCash() - cashBefore
+		if gain > 0 then
+			AutoState.lastCashGain = gain
+			AutoState.lastError = ""
+			return true
+		end
+		task.wait(0.15)
+	end
+	AutoState.lastCashGain = math.max(0, AutoFarm_GetCash() - cashBefore)
+	AutoState.lastError = ""
+	return true
+end
+
+-- ============================================================
+-- 6. LIFECYCLE & STATE MACHINE TICK
+-- ============================================================
+local function AutoFarm_Stop(reason)
+	AutoState.enabled = false
+	AutoState.isGliding = false
+	AutoState.travelInfo = ""
+	if AutoState.phase == "FARM_ROCK" and FarmRemote then
+		pcall(function() FarmRemote:InvokeServer("stop") end)
+	end
+	local ch = LocalPlayer.Character
+	local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+	if ch and hum and ch:GetAttribute("SaimaiRagdoll") == true then
+		setCharacterRagdoll(ch, hum, false)
+	end
+	AutoState.phase = "IDLE"
+end
+
+local function AutoFarm_Start()
+	if game.PlaceId ~= 92008398898600 then
+		AutoState.lastError = "ต้องอยู่ในแมพ Roleplay (PlaceId 92008398898600)"
+		AutoState.enabled = false
+		AutoState.phase = "IDLE"
+		return
+	end
+	AutoState.lastError = ""
+	AutoState.zone = nil
+	AutoState.phase = "PREP"
+	AutoState.enabled = true
+	RefreshAllCoords()
+end
+
+local function AutoFarm_HandleDeath()
+	AutoState.phase = "RESPAWN"
+	AutoState.zone = nil
+	AutoState.lastError = "ตัวละครตาย/หมดสติ กำลังรอเกิดใหม่..."
+	local deathRemote = ReplicatedStorage:FindFirstChild("SaimaiDeathRemote")
+	local deadSince = os.clock()
+	local lastFireAt = 0
+	local reviveAttempts = 0
+
+	while AutoState.enabled and running do
+		if AutoFarm_IsAlive() then
+			AutoState.travelInfo = ""
+			AutoState.lastError = ""
+			task.wait(0.4)
+			AutoState.phase = "PREP"
+			return
+		end
+
+		local isSaimaiDead = LocalPlayer:GetAttribute("SaimaiDead") == true
+		local deathDeadline = LocalPlayer:GetAttribute("SaimaiDeathDeadline")
+		local nowServer = Workspace:GetServerTimeNow()
+
+		if isSaimaiDead and type(deathDeadline) == "number" and nowServer < deathDeadline then
+			local rem = math.max(1, math.ceil(deathDeadline - nowServer))
+			AutoState.travelInfo = string.format("รอเกิด %ds", rem)
+		elseif isSaimaiDead and deathRemote and (os.clock() - lastFireAt) >= 1.5 then
+			lastFireAt = os.clock()
+			reviveAttempts = reviveAttempts + 1
+			if reviveAttempts <= 3 then
+				AutoState.travelInfo = "กำลังกดเกิดตรงจุดเดิม..."
+				pcall(function()
+					deathRemote:FireServer("revive", deathDeadline)
+				end)
+			elseif reviveAttempts <= 6 then
+				AutoState.travelInfo = "กำลังกลับโรงพยาบาล..."
+				pcall(function()
+					deathRemote:FireServer("hospital", deathDeadline)
+				end)
+			else
+				AutoState.travelInfo = "กำลังบังคับเกิด (loopHospital)..."
+				pcall(function()
+					deathRemote:FireServer("loopHospital", deathDeadline)
+				end)
+			end
+		elseif (os.clock() - deadSince) > 3 then
+			AutoState.travelInfo = "รอตัวละครโหลด..."
+		end
+
+		task.wait(0.35)
+	end
+	AutoState.travelInfo = ""
+end
+
+local function AutoFarm_Tick()
+	if not AutoFarm_IsAlive() then
+		AutoFarm_HandleDeath()
+		return
+	end
+	if AutoFarm_CheckAndEat() then return end
+
+	local ch = LocalPlayer.Character
+	local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
+	if not hrp then return end
+
+	if AutoState.phase == "IDLE" or AutoState.phase == "PREP" then
+		AutoState.phase = "PREP"
+		if not AutoFarm_WaitReady(15, true) then return end
+		if not AutoState.enabled then return end
+		RefreshAllCoords()
+		if AutoFarm_IsOreFull() then
+			AutoState.phase = "TP_TO_SELLER"
+		elseif AutoFarm_Count("Rock") >= AutoFarm_GetLimit("Rock") then
+			AutoState.phase = "TP_TO_PROCESS"
+		else
+			AutoState.phase = "TP_TO_MINE"
+		end
+
+	elseif AutoState.phase == "TP_TO_MINE" then
+		RefreshAllCoords()
+		local zone = Coords.mineZonePart
+		if (zone and AutoFarm_InStoneZone(zone, hrp.Position, 0)) or (hrp.Position - Coords.minePos).Magnitude <= 12 then
+			if zone and AutoFarm_InStoneZone(zone, hrp.Position, 0) then
+				AutoState.zone = zone
+				AutoState.phase = "FARM_ROCK"
+			else
+				AutoState.phase = "WAIT_ZONE"
+			end
+		else
+			local ok, err = BypassTP(Coords.minePos, { requireEnabled = true })
+			if not AutoState.enabled then return end
+			if ok then
+				local z2 = Coords.mineZonePart or AutoFarm_FindStoneZone(4)
+				local hrp2 = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+				if z2 and hrp2 and AutoFarm_InStoneZone(z2, hrp2.Position, 0) then
+					AutoState.zone = z2
+					AutoState.phase = "FARM_ROCK"
+				else
+					AutoState.phase = "WAIT_ZONE"
+				end
+			else
+				AutoState.lastError = "กำลังวาร์ปไปเหมือง: " .. tostring(err)
+				task.wait(0.5)
 			end
 		end
 
-		if currentVehicle and currentVehicle.Parent then
-			local modelName = tostring(currentVehicle:GetAttribute("VehicleModel") or currentVehicle.Name)
-			local fuel = tonumber(currentVehicle:GetAttribute("Fuel")) or 0
-			local seat = currentVehicle:FindFirstChild("Chassis") and currentVehicle.Chassis:FindFirstChildOfClass("VehicleSeat")
-			local spdKmh = seat and math.floor(seat.AssemblyLinearVelocity.Magnitude * 0.6263 + 0.5) or 0
-			if InfoModel.Set then InfoModel:Set(modelName) end
-			if InfoSpeed.Set then InfoSpeed:Set(tostring(spdKmh) .. " km/h") end
-			if InfoFuel.Set then InfoFuel:Set(string.format("%.0f%%", fuel)) end
-
-			if antiBreak then
-				applyAntiBreak(currentVehicle)
+	elseif AutoState.phase == "WAIT_ZONE" then
+		local zone = AutoFarm_FindStoneZone(12)
+		if not AutoState.enabled then return end
+		if zone then
+			if AutoFarm_InStoneZone(zone, hrp.Position, 0) then
+				AutoState.zone = zone
+				AutoState.phase = "FARM_ROCK"
+			else
+				BypassTP(Coords.minePos, { requireEnabled = true })
 			end
+		else
+			AutoState.lastError = "ไม่พบ SaimaiFarmZone (Stone)"
+			AutoFarm_Stop("no_zone")
+		end
 
-			if keepLocked then
-				for key, val in pairs(activeTuning) do
-					local item = itemByKey[key]
-					if item then
-						applyItemValue(currentVehicle, item, val, false)
+	elseif AutoState.phase == "FARM_ROCK" then
+		local full = AutoFarm_FarmUntilFull(AutoState.zone)
+		if not AutoState.enabled then return end
+		if full then
+			AutoState.phase = AutoFarm_IsOreFull() and "TP_TO_SELLER" or "TP_TO_PROCESS"
+		else
+			AutoState.phase = "PREP"
+		end
+
+	elseif AutoState.phase == "TP_TO_PROCESS" then
+		RefreshAllCoords()
+		local standPos = getNpcStandPos(Coords.oreNpcModel, Coords.oreNpcPos)
+		local dist = (hrp.Position - Coords.oreNpcPos).Magnitude
+		if dist <= 8.5 then
+			AutoState.phase = "PROCESS"
+		else
+			local ok, err = BypassTP(standPos, { requireEnabled = true })
+			if not AutoState.enabled then return end
+			if ok then
+				local hrp2 = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+				if hrp2 and (hrp2.Position - Coords.oreNpcPos).Magnitude > 8.5 then
+					BypassTP(standPos, { requireEnabled = true })
+				end
+				AutoState.phase = "PROCESS"
+			else
+				AutoState.lastError = "กำลังวาร์ปไป OreNPC: " .. tostring(err)
+				task.wait(0.5)
+			end
+		end
+
+	elseif AutoState.phase == "PROCESS" then
+		AutoFarm_ProcessOnce()
+		if not AutoState.enabled then return end
+		if AutoFarm_IsOreFull() then
+			AutoState.phase = "TP_TO_SELLER"
+		elseif AutoFarm_Count("Rock") >= AutoFarm_GetLimit("Rock") then
+			AutoState.phase = "TP_TO_PROCESS"
+		else
+			AutoState.phase = "TP_TO_MINE"
+		end
+
+	elseif AutoState.phase == "CHECK_FULL" then
+		if AutoFarm_IsOreFull() then
+			AutoState.phase = "TP_TO_SELLER"
+		elseif AutoFarm_Count("Rock") >= AutoFarm_GetLimit("Rock") then
+			AutoState.phase = "TP_TO_PROCESS"
+		else
+			AutoState.phase = "TP_TO_MINE"
+		end
+
+	elseif AutoState.phase == "TP_TO_SELLER" then
+		RefreshAllCoords()
+		local standPos = getNpcStandPos(Coords.sellerModel, Coords.sellerPos)
+		local dist = (hrp.Position - Coords.sellerPos).Magnitude
+		if dist <= 8.5 then
+			AutoState.phase = "SELL"
+		else
+			local ok, err = BypassTP(standPos, { requireEnabled = true })
+			if not AutoState.enabled then return end
+			if ok then
+				local hrp2 = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+				if hrp2 and (hrp2.Position - Coords.sellerPos).Magnitude > 8.5 then
+					BypassTP(standPos, { requireEnabled = true })
+				end
+				AutoState.phase = "SELL"
+			else
+				AutoState.lastError = "กำลังวาร์ปไป Economy: " .. tostring(err)
+				task.wait(0.5)
+			end
+		end
+
+	elseif AutoState.phase == "SELL" then
+		local sold = AutoFarm_SellOres()
+		if not AutoState.enabled then return end
+		if sold then
+			AutoState.cycles = AutoState.cycles + 1
+			AutoState.phase = "TP_TO_MINE"
+		else
+			task.wait(0.45)
+			AutoState.phase = "PREP"
+		end
+	end
+end
+
+-- ============================================================
+-- 6B. AUTO FARM FISHING
+-- ============================================================
+local FISH_IDS = { "Fish", "Mackerel", "Squid", "Salmon", "Crab", "Tuna", "Shark", "Treasure" }
+local FishState = {
+	casting = false,
+	inGame = false,
+	lastCatchAt = 0,
+	lastCastAt = 0,
+	currentSpot = nil, -- { stand = Vector3, water = Vector3 }
+	lastSpotPos = nil, -- previous trip's spot so next trip never repeats it
+}
+
+local function AutoFarm_IsFishFull()
+	for _, id in ipairs(FISH_IDS) do
+		if AutoFarm_Count(id) >= AutoFarm_GetLimit(id) then
+			return true
+		end
+	end
+	return false
+end
+
+local KNOWN_FISHING_SPOTS = {
+	{ stand = Vector3.new(7317.1, 636.7, -133.5), water = Vector3.new(7324.1, 621.9, -133.5) },
+	{ stand = Vector3.new(7259.9, 636.7, -166.5), water = Vector3.new(7266.9, 620.0, -166.5) },
+	{ stand = Vector3.new(7220.9, 636.7, -98.9),  water = Vector3.new(7220.9, 622.0, -91.9) },
+	{ stand = Vector3.new(7265.1, 636.7, -163.5), water = Vector3.new(7272.1, 620.0, -163.5) },
+	{ stand = Vector3.new(7226.1, 636.7, -95.9),  water = Vector3.new(7226.1, 622.0, -88.9) },
+	{ stand = Vector3.new(7275.5, 636.7, -157.5), water = Vector3.new(7282.5, 621.0, -157.5) },
+	{ stand = Vector3.new(7236.5, 636.7, -89.9),  water = Vector3.new(7236.5, 622.0, -82.9) },
+	{ stand = Vector3.new(7285.9, 636.7, -151.5), water = Vector3.new(7292.9, 621.9, -151.5) },
+	{ stand = Vector3.new(7246.9, 636.7, -83.9),  water = Vector3.new(7246.9, 622.0, -76.9) },
+	{ stand = Vector3.new(7296.3, 636.7, -145.5), water = Vector3.new(7296.3, 621.9, -152.5) },
+}
+
+local function pickNonRepeatingSpot(pool, excludePos)
+	if #pool == 0 then return nil, nil end
+	if excludePos and #pool > 1 then
+		local filtered = {}
+		for _, s in ipairs(pool) do
+			if (s.stand - excludePos).Magnitude >= 10 then
+				table.insert(filtered, s)
+			end
+		end
+		if #filtered > 0 then
+			pool = filtered
+		end
+	end
+	local pick = pool[math.random(1, #pool)]
+	return pick.stand, pick.water
+end
+
+local function findFishingSpotAndLookDir(excludePos)
+	local fz = Workspace:FindFirstChild("SaimaiFishingZone")
+	if not (fz and fz:IsA("BasePart")) then
+		return pickNonRepeatingSpot(KNOWN_FISHING_SPOTS, excludePos)
+	end
+	local ch = LocalPlayer.Character
+	local rp = RaycastParams.new()
+	rp.FilterType = Enum.RaycastFilterType.Exclude
+	rp.FilterDescendantsInstances = ch and { ch } or {}
+	rp.IgnoreWater = false
+
+	local halfX = math.max(2, fz.Size.X * 0.5 - 5)
+	local halfZ = math.max(2, fz.Size.Z * 0.5 - 5)
+	local step = 6
+	local dockSpots = {}
+	local anySpots = {}
+	for dx = -halfX, halfX, step do
+		for dz = -halfZ, halfZ, step do
+			local worldXZ = (fz.CFrame * CFrame.new(dx, 0, dz)).Position
+			-- Raycast from just above pier deck (Y=650) to avoid high roofs/awnings
+			local gHit = Workspace:Raycast(Vector3.new(worldXZ.X, 650, worldXZ.Z), Vector3.new(0, -40, 0), rp)
+			if gHit and gHit.Material ~= Enum.Material.Water and gHit.Normal.Y >= 0.92 then
+				local standPos = Vector3.new(worldXZ.X, gHit.Position.Y + 3.0, worldXZ.Z)
+				if not RPSet2Config or RPSet2Config.inFishingZone(standPos) then
+					-- Ensure 2-stud body clearance around standPos (not inside boxes/posts)
+					local blocked = false
+					for _, off in ipairs({ Vector3.new(2, 0, 0), Vector3.new(-2, 0, 0), Vector3.new(0, 0, 2), Vector3.new(0, 0, -2) }) do
+						if Workspace:Raycast(standPos, off, rp) then
+							blocked = true
+							break
+						end
+					end
+					if not blocked then
+						for a = 0, 7 do
+							local rad = a * (math.pi * 0.25)
+							local dir = Vector3.new(math.cos(rad), 0, math.sin(rad))
+							-- Ensure clear line of sight toward the water (no railings/walls)
+							if not Workspace:Raycast(standPos + Vector3.new(0, 1, 0), dir * 5, rp) then
+								local w1 = Workspace:Raycast(standPos + dir * 7 + Vector3.new(0, 3, 0), Vector3.new(0, -34, 0), rp)
+								local w2 = Workspace:Raycast(standPos + dir * 10 + Vector3.new(0, 3, 0), Vector3.new(0, -34, 0), rp)
+								if w1 and w1.Material == Enum.Material.Water and w2 and w2.Material == Enum.Material.Water and (gHit.Position.Y - w1.Position.Y) <= 25 then
+									local spot = { stand = standPos, water = w1.Position }
+									table.insert(anySpots, spot)
+									if gHit.Position.Y >= 633 then
+										table.insert(dockSpots, spot)
+									end
+									break
+								end
+							end
+						end
 					end
 				end
 			end
 		end
-		task.wait(0.25)
+	end
+
+	local pool = (#dockSpots > 0) and dockSpots or anySpots
+	if #pool == 0 then
+		return pickNonRepeatingSpot(KNOWN_FISHING_SPOTS, excludePos)
+	end
+	return pickNonRepeatingSpot(pool, excludePos)
+end
+
+local KNOWN_VENDING_POS = {
+	Vector3.new(6540.6, 636.8, -332.1),
+	Vector3.new(4651.9, 634.1, -363.7),
+	Vector3.new(7210.5, 634.1, -1697.9),
+	Vector3.new(5871.5, 634.1, -1654.9),
+	Vector3.new(4909.5, 634.2, -1713.4),
+	Vector3.new(5253.5, 634.1, -410.0),
+	Vector3.new(6613.5, 641.1, -2427.6),
+	Vector3.new(2828.2, 634.4, -1429.6),
+	Vector3.new(4468.2, 805.9, 516.2),
+	Vector3.new(8168.1, 643.8, -2721.9),
+}
+
+local function findNearestVendingStandPos(curPos)
+	local bestPos, bestDist, bestPP = nil, math.huge, nil
+	for _, c in ipairs(Workspace:GetChildren()) do
+		if c.Name == "SaimaiVendingMachine" and c:IsA("Model") then
+			local ppPart = c:FindFirstChild("VendingPromptPart")
+			local pp = c:FindFirstChildWhichIsA("ProximityPrompt", true)
+			local pv = c:GetPivot()
+			local stand = ppPart and ppPart:IsA("BasePart") and (ppPart.Position + pv.LookVector * 3) or (pv.Position + pv.LookVector * 4)
+			local d = (stand - curPos).Magnitude
+			if d < bestDist then
+				bestDist = d
+				bestPos = stand
+				bestPP = pp
+			end
+		end
+	end
+	if bestPos then return bestPos, bestDist, bestPP end
+	for _, p in ipairs(KNOWN_VENDING_POS) do
+		local d = (p - curPos).Magnitude
+		if d < bestDist then
+			bestDist = d
+			bestPos = p
+		end
+	end
+	return bestPos, bestDist, nil
+end
+
+local function closeVendingUI(VendingReq)
+	if VendingReq then
+		pcall(function() VendingReq:InvokeServer("close") end)
+	end
+	local vGui = LocalPlayer.PlayerGui:FindFirstChild("SaimaiVendingGui")
+	if vGui then pcall(function() vGui.Enabled = false end) end
+	LocalPlayer:SetAttribute("SaimaiVendingOpen", false)
+	local blur = game:GetService("Lighting"):FindFirstChild("SaimaiVendingBlur")
+	if blur then pcall(function() blur:Destroy() end) end
+end
+
+local function openNearestVending(VendingReq, bypassOpts, minCost)
+	local ch = LocalPlayer.Character
+	local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
+	if not hrp then return false, "no_char" end
+
+	local vendPos, vendDist, vendPP = findNearestVendingStandPos(hrp.Position)
+	if not vendPos then return false, "no_vending_machine" end
+
+	if vendDist > 9 then
+		local okTP, errTP = BypassTP(vendPos, bypassOpts or {})
+		if not okTP then return false, tostring(errTP) end
+	end
+
+	local exactPos, exactDist, exactPP = vendPos, vendDist, vendPP
+	local waitStream = os.clock() + 2.5
+	while os.clock() < waitStream do
+		hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+		if hrp then
+			exactPos, exactDist, exactPP = findNearestVendingStandPos(hrp.Position)
+			if exactPP then break end
+		end
+		task.wait(0.15)
+	end
+	if exactPos and exactDist > 6.5 then
+		local okTP2, errTP2 = BypassTP(exactPos, bypassOpts or {})
+		if not okTP2 then return false, tostring(errTP2) end
+		hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+		if hrp then
+			_, _, exactPP = findNearestVendingStandPos(hrp.Position)
+		end
+	end
+	vendPP = exactPP or vendPP
+
+	if vendPP and type(fireproximityprompt) == "function" then
+		pcall(function() vendPP.RequiresLineOfSight = false end)
+		for _ = 1, 3 do
+			if LocalPlayer:GetAttribute("SaimaiVendingOpen") == true then break end
+			pcall(fireproximityprompt, vendPP)
+			task.wait(0.35)
+		end
+	end
+
+	local cash = AutoFarm_GetCash()
+	local bank = 0
+	local okSt, vSt = pcall(function() return VendingReq:InvokeServer("state") end)
+	if okSt and type(vSt) == "table" then
+		if type(vSt.cash) == "number" then cash = vSt.cash end
+		if type(vSt.bank) == "number" then bank = vSt.bank end
+	end
+
+	local req = tonumber(minCost) or 1
+	local account, balance
+	if cash >= req then
+		account, balance = "cash", cash
+	elseif bank >= req then
+		account, balance = "bank", bank
+	elseif bank > cash then
+		account, balance = "bank", bank
+	else
+		account, balance = "cash", cash
+	end
+	return true, account, balance
+end
+
+local function AutoFarm_EnsureFishGear()
+	if not RPSet2Request then return false, "no_rpset2" end
+
+	local bagRod = AutoFarm_Count("RodLv1") >= 1
+	local bagBait = AutoFarm_Count("Balt")
+	if bagRod and bagBait > 0 then
+		return true
+	end
+
+	local ok, st = pcall(function() return RPSet2Request:InvokeServer("fishState") end)
+	if not (ok and type(st) == "table" and st.ok ~= false and st.level ~= nil) then
+		-- If fishState was rate-limited, don't falsely assume gear is missing
+		if bagRod and bagBait > 0 then return true end
+		task.wait(0.4)
+		return false, "fishState_busy"
+	end
+	local hasRod = bagRod or (((st.rods or {})[1] or {}).owned == true) or (tonumber(st.rodLevel) or 0) >= 1
+	local baitCount = math.max(bagBait, tonumber(((st.baits or {})[1] or {}).count) or tonumber(st.bait) or 0)
+	if hasRod and baitCount > 0 then
+		return true
+	end
+
+	local VendingFolder = ReplicatedStorage:FindFirstChild("SaimaiVending")
+	local VendingReq = VendingFolder and VendingFolder:FindFirstChild("Request")
+	if not VendingReq then return false, "no_vending_remote" end
+
+	AutoState.phase = "BUY_FISH_GEAR"
+	local minCost = (not hasRod and 500 or 0) + (baitCount <= 0 and 20 or 0)
+	local okOpen, accountOrErr, balance = openNearestVending(VendingReq, { requireEnabled = true }, math.max(20, minCost))
+	if not okOpen then
+		closeVendingUI(VendingReq)
+		return false, tostring(accountOrErr)
+	end
+	local account = accountOrErr
+	local money = tonumber(balance) or 0
+
+	local maxBait = AutoFarm_GetLimit("Balt")
+	if RPItems and type(RPItems.getCarryLimit) == "function" then
+		local okLim, lim = pcall(RPItems.getCarryLimit, LocalPlayer, "Balt")
+		if okLim and type(lim) == "number" and lim > 0 then
+			maxBait = lim
+		end
+	end
+
+	local needBait = math.max(0, maxBait - baitCount)
+	if not hasRod and money < 500 then
+		closeVendingUI(VendingReq)
+		return false, "no_cash_for_rod"
+	end
+	if needBait > 0 and (money - (hasRod and 0 or 500)) < 20 then
+		closeVendingUI(VendingReq)
+		return false, "no_cash_for_bait"
+	end
+
+	-- Buy Rod + max affordable Balt up to bag carry limit (chunked by VendingConfig.MaxQuantity = 99)
+	local vc = safeRequire(Shared and Shared:FindFirstChild("VendingConfig"))
+	local maxPerTx = (vc and tonumber(vc.MaxQuantity)) or 99
+	local firstRound = true
+	while (not hasRod) or (needBait > 0 and money >= 20) do
+		local cart = {}
+		if not hasRod then
+			table.insert(cart, { id = "RodLv1", qty = 1 })
+			money = money - 500
+			hasRod = true
+		end
+		if needBait > 0 and money >= 20 then
+			local afford = math.floor(money / 20)
+			local buyQty = math.min(needBait, afford, maxPerTx)
+			if buyQty > 0 then
+				table.insert(cart, { id = "Balt", qty = buyQty })
+				money = money - (buyQty * 20)
+				needBait = needBait - buyQty
+			end
+		end
+		if #cart == 0 then break end
+		local okBuy, resBuy = pcall(function()
+			return VendingReq:InvokeServer("buy", cart, account, false)
+		end)
+		if not (okBuy and type(resBuy) == "table" and resBuy.ok) then
+			if firstRound then
+				closeVendingUI(VendingReq)
+				return false, tostring(type(resBuy) == "table" and resBuy.msg or "vending_buy_failed")
+			end
+			break
+		end
+		firstRound = false
+		task.wait(0.2)
+	end
+
+	closeVendingUI(VendingReq)
+	task.wait(0.25)
+	return true
+end
+
+local function AutoFarm_SellFish()
+	if not AutoFarm_WaitReady(10) then return false end
+	local standPos = getNpcStandPos(Coords.sellerModel, Coords.sellerPos)
+	local ch = LocalPlayer.Character
+	local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
+	if hrp and (hrp.Position - Coords.sellerPos).Magnitude > 8.5 then
+		local okTP = BypassTP(standPos, { requireEnabled = true })
+		if not okTP or not AutoState.enabled then return false end
+	end
+	local cashBefore = AutoFarm_GetCash()
+	local openOk = false
+	for _ = 1, 3 do
+		local ok, res = pcall(function() return FarmSellRemote:InvokeServer("open") end)
+		if ok and type(res) == "table" and res.ok then openOk = true; break end
+		task.wait(0.45)
+	end
+	if not openOk then return false end
+	pcall(function() FarmSellRemote:InvokeServer("sellAll", "fish") end)
+	for _, id in ipairs(FISH_IDS) do
+		if AutoFarm_Count(id) > 0 then
+			pcall(function() FarmSellRemote:InvokeServer("sell", id, "all") end)
+			task.wait(0.1)
+		end
+	end
+	task.wait(0.3)
+	AutoState.lastCashGain = math.max(0, AutoFarm_GetCash() - cashBefore)
+	AutoState.cycles = AutoState.cycles + 1
+	return true
+end
+
+local FOOD_IDS = { "Food", "Water", "Tea", "Coke" }
+
+local function AutoFarm_GetHunger()
+	return tonumber(LocalPlayer:GetAttribute("SaimaiHunger")) or 100
+end
+
+local function AutoFarm_FindAvailableFood()
+	for _, id in ipairs(FOOD_IDS) do
+		if AutoFarm_Count(id) > 0 then
+			return id
+		end
+	end
+	return nil
+end
+
+local function AutoFarm_BuyWaterFromVending()
+	local VendingFolder = ReplicatedStorage:FindFirstChild("SaimaiVending")
+	local VendingReq = VendingFolder and VendingFolder:FindFirstChild("Request")
+	if not VendingReq then return false, "no_vending_remote" end
+
+	local okOpen, accountOrErr, balance = openNearestVending(VendingReq, {}, 60)
+	if not okOpen then
+		closeVendingUI(VendingReq)
+		return false, tostring(accountOrErr)
+	end
+	local account = accountOrErr
+	local money = tonumber(balance) or 0
+	if money < 60 then
+		closeVendingUI(VendingReq)
+		return false, "no_cash_for_water"
+	end
+	local maxWater = AutoFarm_GetLimit("Water")
+	local curWater = AutoFarm_Count("Water")
+	local qty = math.clamp(math.min(maxWater - curWater, math.floor(money / 60)), 1, 15)
+	local okBuy, resBuy = pcall(function()
+		return VendingReq:InvokeServer("buy", { { id = "Water", qty = qty } }, account, false)
+	end)
+	closeVendingUI(VendingReq)
+	return okBuy and type(resBuy) == "table" and resBuy.ok == true
+end
+
+local function AutoFarm_CheckAndEat()
+	if not (AutoState.autoEat and running and AutoFarm_IsAlive()) then
+		return false
+	end
+	if AutoFarm_GetHunger() >= 30 then
+		return false
+	end
+
+	local RainbowRemotes = ReplicatedStorage:FindFirstChild("RainbowRemotes")
+	local UseSkinItem = RainbowRemotes and RainbowRemotes:FindFirstChild("UseSkinItem")
+	if not UseSkinItem then return false end
+
+	AutoState.isEating = true
+	local prevPhase = AutoState.phase
+	AutoState.phase = "AUTO_EAT"
+	if prevPhase == "FARM_ROCK" and FarmRemote then
+		pcall(function() FarmRemote:InvokeServer("stop") end)
+	end
+
+	while AutoState.autoEat and running and AutoFarm_IsAlive() and AutoFarm_GetHunger() <= 90 do
+		local foodId = AutoFarm_FindAvailableFood()
+		if not foodId then
+			AutoState.travelInfo = "อาหาร/น้ำหมด กำลังไปซื้อที่ตู้..."
+			local bought = AutoFarm_BuyWaterFromVending()
+			if not bought then
+				AutoState.lastError = "ซื้อน้ำ/อาหารไม่สำเร็จ"
+				break
+			end
+			foodId = AutoFarm_FindAvailableFood()
+			if not foodId then break end
+		end
+
+		AutoState.travelInfo = string.format("กำลังกิน %s (หิว %.0f%%)", foodId, AutoFarm_GetHunger())
+		local hBefore = AutoFarm_GetHunger()
+		pcall(function() UseSkinItem:InvokeServer(foodId) end)
+		local waitEnd = os.clock() + 3.0
+		while AutoState.autoEat and running and os.clock() < waitEnd do
+			if AutoFarm_GetHunger() > hBefore + 1 then
+				break
+			end
+			task.wait(0.2)
+		end
+		task.wait(0.2)
+	end
+
+	AutoState.isEating = false
+	AutoState.travelInfo = ""
+	if AutoState.enabled and prevPhase ~= "AUTO_EAT" then
+		AutoState.phase = (AutoState.farmMode == "Ore") and "PREP" or "TP_TO_FISH"
+	elseif not AutoState.enabled then
+		AutoState.phase = "IDLE"
+	end
+	return true
+end
+
+local function AutoFarm_FishingTick()
+	if not AutoFarm_IsAlive() then
+		AutoFarm_HandleDeath()
+		return
+	end
+	if AutoFarm_CheckAndEat() then return end
+	if not AutoFarm_WaitReady(15, false) or not AutoState.enabled then return end
+	RefreshAllCoords()
+
+	if AutoFarm_IsFishFull() then
+		AutoState.phase = "FISH_SELL"
+		if FishState.currentSpot then
+			FishState.lastSpotPos = FishState.currentSpot.stand
+			FishState.currentSpot = nil
+		end
+		AutoFarm_SellFish()
+		return
+	end
+
+	if FishState.casting or FishState.inGame then
+		local ch = LocalPlayer.Character
+		local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
+		local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+		if hrp and hum then
+			hum:Move(Vector3.zero)
+			hrp.AssemblyLinearVelocity = Vector3.new(0, hrp.AssemblyLinearVelocity.Y, 0)
+			hrp.AssemblyAngularVelocity = Vector3.zero
+		end
+		-- Continuously verify fishing conditions; break immediately if player left zone, entered water, drifted, or ran out of bait/rod
+		local fz = Workspace:FindFirstChild("SaimaiFishingZone")
+		local inWater = (not hum) or (hum:GetState() == Enum.HumanoidStateType.Swimming) or (ch:GetAttribute("SaimaiInWater") == true) or (hrp and hrp.Position.Y < 632)
+		local outOfZone = (not hrp) or (not (fz and fz:IsA("BasePart"))) or (not (RPSet2Config and RPSet2Config.inFishingZone(hrp.Position))) or inWater
+		local drifted = hrp and FishState.currentSpot and FishState.currentSpot.stand and ((hrp.Position - FishState.currentSpot.stand).Magnitude > 3.8)
+		local missingGear = (AutoFarm_Count("RodLv1") < 1) or (AutoFarm_Count("Balt") <= 0)
+		if outOfZone or drifted or missingGear then
+			FishState.casting = false
+			FishState.inGame = false
+			FishState.activeToken = nil
+			return
+		end
+		if FishState.casting and (os.clock() - FishState.lastCastAt) > 15 then
+			FishState.casting = false
+			return
+		elseif FishState.inGame and (os.clock() - FishState.lastCastAt) > 18 then
+			FishState.inGame = false
+			FishState.activeToken = nil
+			return
+		end
+		task.wait(0.1)
+		return
+	end
+
+	local okGear, gearErr = AutoFarm_EnsureFishGear()
+	if not okGear then
+		AutoState.lastError = tostring(gearErr)
+		task.wait(0.45)
+		return
+	end
+
+	local ch = LocalPlayer.Character
+	local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
+	local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+	if not (hrp and hum) then return end
+
+	local fz = Workspace:FindFirstChild("SaimaiFishingZone")
+	local inWater = (hum:GetState() == Enum.HumanoidStateType.Swimming) or (ch:GetAttribute("SaimaiInWater") == true) or (hrp.Position.Y < 632)
+	if not (fz and fz:IsA("BasePart")) or not (RPSet2Config and RPSet2Config.inFishingZone(hrp.Position)) or inWater then
+		AutoState.phase = "TP_TO_FISH"
+		if FishState.currentSpot then
+			FishState.lastSpotPos = FishState.currentSpot.stand
+			FishState.currentSpot = nil
+		end
+		local sPos, wPos = findFishingSpotAndLookDir(FishState.lastSpotPos)
+		if sPos and wPos then
+			FishState.currentSpot = { stand = sPos, water = wPos }
+			FishState.lastSpotPos = sPos
+		end
+		BypassTP(sPos or KNOWN_FISHING_SPOTS[1].stand, { requireEnabled = true })
+		return
+	end
+
+	if not FishState.currentSpot or not FishState.currentSpot.water then
+		local sPos, wPos = findFishingSpotAndLookDir(FishState.lastSpotPos)
+		if sPos then
+			FishState.currentSpot = { stand = sPos, water = wPos }
+			FishState.lastSpotPos = sPos
+		end
+	end
+
+	local standPos = FishState.currentSpot and FishState.currentSpot.stand
+	local waterPos = FishState.currentSpot and FishState.currentSpot.water
+	if standPos and waterPos then
+		if (hrp.Position - standPos).Magnitude > 6.5 then
+			BypassTP(standPos, { requireEnabled = true })
+		end
+		ch = LocalPlayer.Character
+		hrp = ch and ch:FindFirstChild("HumanoidRootPart")
+		local hum2 = ch and ch:FindFirstChildOfClass("Humanoid")
+		if hrp and hum2 then
+			local flatStand = Vector3.new(standPos.X, hrp.Position.Y, standPos.Z)
+			local lookTarget = Vector3.new(waterPos.X, hrp.Position.Y, waterPos.Z)
+			local dir = lookTarget - flatStand
+			local horizDrift = (Vector2.new(hrp.Position.X - standPos.X, hrp.Position.Z - standPos.Z)).Magnitude
+			local needRotate = dir.Magnitude > 0.1 and hrp.CFrame.LookVector:Dot(dir.Unit) < 0.98
+			if horizDrift > 0.5 or needRotate then
+				local targetPos = (horizDrift > 0.5) and flatStand or hrp.Position
+				if dir.Magnitude > 0.1 then
+					local u = dir.Unit
+					hrp.CFrame = CFrame.lookAt(targetPos, targetPos + u)
+					local cam = Workspace.CurrentCamera
+					if cam then
+						cam.CFrame = CFrame.lookAt(targetPos - u * 10 + Vector3.new(0, 5, 0), targetPos + u * 8)
+					end
+				else
+					hrp.CFrame = CFrame.new(targetPos) * (hrp.CFrame - hrp.CFrame.Position)
+				end
+				hum2:Move(Vector3.zero)
+				zeroVelocity(ch, hrp)
+				task.wait(0.08)
+			end
+		end
+	end
+
+	if (os.clock() - FishState.lastCastAt) > 0.25 and (os.clock() - FishState.lastCatchAt) > 0.15 then
+		AutoState.phase = "FISHING"
+		FishState.lastCastAt = os.clock()
+		local okCast, res = pcall(function() return RPSet2Request:InvokeServer("fishCast") end)
+		if okCast and type(res) == "table" and res.ok then
+			FishState.casting = true
+			AutoState.lastError = ""
+		elseif type(res) == "table" and res.msg then
+			AutoState.lastError = tostring(res.msg)
+			-- If water angle or zone edge missed slightly, pick a fresh spot on next tick
+			local m = tostring(res.msg)
+			if m:find("ริมน้ำ", 1, true) or m:find("ศาลาริมน้ำ", 1, true) then
+				FishState.currentSpot = nil
+			end
+		end
+	end
+	task.wait(0.1)
+end
+
+-- ============================================================
+-- 7. REMOTE EVENT LISTENERS
+-- ============================================================
+if FarmEvent then
+	table.insert(connections, FarmEvent.OnClientEvent:Connect(function(ev, data)
+		if ev == "full" then
+			AutoState.farmEventState = "full"
+		elseif ev == "stopped" then
+			AutoState.farmEventState = "stopped"
+			AutoState.farmEventReason = type(data) == "table" and data.reason or nil
+		end
+	end))
+end
+
+if OreProcessEvent then
+	table.insert(connections, OreProcessEvent.OnClientEvent:Connect(function(ev, data)
+		if ev == "finished" then
+			AutoState.processDone = true
+			if type(data) == "table" then
+				AutoState.processGot = data.got
+				AutoState.processReason = data.reason
+			end
+		end
+	end))
+end
+
+local function submitFishGameResult(token, payload)
+	local okRes, res = pcall(function()
+		return RPSet2Request:InvokeServer("fishGameResult", token, payload)
+	end)
+	if (not okRes or (type(res) == "table" and res.ok == false)) and AutoState.enabled and FishState.inGame and FishState.activeToken == token then
+		task.wait(0.08)
+		okRes, res = pcall(function()
+			return RPSet2Request:InvokeServer("fishGameResult", token, payload)
+		end)
+	end
+	if okRes and type(res) == "table" and res.ok == false then
+		if res.msg then AutoState.lastError = tostring(res.msg) end
+		FishState.inGame = false
+		FishState.casting = false
+		FishState.activeToken = nil
+	end
+end
+
+if RPSet2Push then
+	local RunService = game:GetService("RunService")
+	table.insert(connections, RPSet2Push.OnClientEvent:Connect(function(payload)
+		if type(payload) ~= "table" then return end
+		local kind = payload.kind
+		if kind == "fishCast" then
+			FishState.casting = true
+			FishState.inGame = false
+		elseif kind == "fishGame" and type(payload.spec) == "table" then
+			local spec = payload.spec
+			local token = spec.token
+			FishState.inGame = true
+			FishState.casting = false
+			FishState.activeToken = token
+			if AutoState.enabled and AutoState.farmMode == "Fishing" and RPSet2Request then
+				task.spawn(function()
+					local okSolve, errSolve = pcall(function()
+						local mgStart = os.clock()
+						local mgId = tostring(spec.id or "timing")
+						local function stillActive()
+							return AutoState.enabled and FishState.inGame and FishState.activeToken == token
+						end
+						if mgId == "timing" then
+							local centers = spec.centers or { 0.5 }
+							local periods = spec.periods or { 2.2 }
+							local segs = tonumber(spec.segments) or #centers
+							local minGap = math.max(tonumber(spec.minGap) or 0.16, 0.16)
+							local presses = {}
+							local tAcc = 0
+							for i = 1, segs do
+								local c = tonumber(centers[i]) or 0.5
+								local p = tonumber(periods[i]) or 2.2
+								-- Exact mathematical center where fishNeedle(dt, p) == c (clamped >= minGap)
+								local dt = math.max(minGap, c * p * 0.5)
+								tAcc = tAcc + dt
+								local targetClock = mgStart + tAcc + 0.015
+								local rem = targetClock - os.clock()
+								if rem > 0.04 then
+									task.wait(rem - 0.03)
+								end
+								while os.clock() < targetClock do
+									if not stillActive() then return end
+									RunService.Heartbeat:Wait()
+								end
+								if not stillActive() then return end
+								table.insert(presses, tAcc)
+								pcall(function()
+									local vim = game:GetService("VirtualInputManager")
+									vim:SendKeyEvent(true, Enum.KeyCode.E, false, game)
+									vim:SendKeyEvent(false, Enum.KeyCode.E, false, game)
+								end)
+							end
+							submitFishGameResult(token, { presses = presses })
+						elseif mgId == "keys" then
+							local seq = spec.seq or {}
+							local waitEnd = os.clock() + math.max(0.18, #seq * 0.06)
+							while os.clock() < waitEnd do
+								if not stillActive() then return end
+								task.wait(0.03)
+							end
+							if not stillActive() then return end
+							submitFishGameResult(token, { keys = seq, time = os.clock() - mgStart })
+						else
+							local sample = tonumber(spec.sample) or 0.05
+							local need = tonumber(spec.need) or 2.0
+							local a = tonumber(spec.a) or 0
+							local b = tonumber(spec.b) or 0
+							local zone = tonumber(spec.zone) or 0.3
+							local xs = {}
+							local t = 0
+							while t <= need + sample * 2 do
+								local x = (RPSet2Config and RPSet2Config.fishTrackZone) and RPSet2Config.fishTrackZone(t, a, b, zone) or 0.5
+								table.insert(xs, x)
+								t = t + sample
+							end
+							local waitEnd = mgStart + math.max(0.30, need + 0.03)
+							while os.clock() < waitEnd do
+								if not stillActive() then return end
+								task.wait(0.03)
+							end
+							if not stillActive() then return end
+							submitFishGameResult(token, { xs = xs })
+						end
+					end)
+					if not okSolve and errSolve then
+						AutoState.lastError = tostring(errSolve)
+						FishState.inGame = false
+						FishState.casting = false
+						FishState.activeToken = nil
+					end
+				end)
+			end
+		elseif kind == "fishGameEnd" or kind == "fishCatch" then
+			FishState.inGame = false
+			FishState.casting = false
+			FishState.activeToken = nil
+			FishState.lastCatchAt = os.clock()
+			if (kind == "fishCatch" and payload.missed == true) or (kind == "fishGameEnd" and payload.success == false) then
+				FishState.consecutiveMisses = (FishState.consecutiveMisses or 0) + 1
+				if FishState.consecutiveMisses >= 2 then
+					FishState.consecutiveMisses = 0
+					FishState.currentSpot = nil
+				end
+			elseif kind == "fishCatch" and not payload.missed then
+				FishState.consecutiveMisses = 0
+			end
+		end
+	end))
+end
+
+InitCoordListeners()
+
+-- ============================================================
+-- 8. DUCK X UI INTEGRATION
+-- ============================================================
+local Window = getgenv and getgenv().__DuckXUI_ActiveWindow
+
+if Window and Window.TabSection and Window.Tab then
+	local MainGroup = Window:TabSection({ Title = "Main", Icon = "home" })
+	local GeneralTab = Window:Tab({
+		Title = "General",
+		PageTitle = "General",
+		Subtitle = "Auto Farm",
+		Icon = "zap",
+		Columns = 1,
+		Section = MainGroup,
+	})
+
+	local MainSec = GeneralTab:Section({ Title = "Auto Farm", Icon = "zap", Column = 1 })
+
+	MainSec:Dropdown({
+		Title = "Select Farm",
+		Values = { "Fishing", "Ore" },
+		Value = "Ore",
+		Clearable = false,
+		SearchBarEnabled = false,
+		Flag = "SelectFarmMode",
+		Callback = function(val)
+			if type(val) == "string" and (val == "Fishing" or val == "Ore") then
+				AutoState.farmMode = val
+				if AutoState.enabled then
+					AutoFarm_Stop("mode_switch")
+					AutoFarm_Start()
+				end
+			end
+		end,
+	})
+
+	MainSec:Toggle({
+		Title = "Auto Farm",
+		Value = false,
+		Flag = "AutoFarmEnabled",
+		Callback = function(on)
+			if on then
+				AutoFarm_Start()
+			else
+				AutoFarm_Stop("user")
+			end
+		end,
+	})
+
+	MainSec:Toggle({
+		Title = "Auto Eat",
+		Desc = "เช็คอาหาร & น้ำในกระเป๋า: หิว < 30 กินจน > 90 (หมดแล้ววาร์ปไปซื้อทันที ความสำคัญสูงสุด)",
+		Value = false,
+		Flag = "AutoEatEnabled",
+		Callback = function(on)
+			AutoState.autoEat = on == true
+		end,
+	})
+
+	-- ============================================================
+	-- Settings & Config Tab
+	-- ============================================================
+	local SettingsGroup = Window:TabSection({ Title = "System", Icon = "settings" })
+	local SettingsTab = Window:Tab({
+		Title = "Settings",
+		PageTitle = "Settings",
+		Subtitle = "ตั้งค่าหน้าต่าง UI และการบันทึก Config",
+		Icon = "settings",
+		Section = SettingsGroup,
+	})
+
+	Window:BuildConfigSection(SettingsTab, {
+		Title = "Config",
+		Icon = "save",
+		Column = 1,
+	})
+
+	local OptSec = SettingsTab:Section({ Title = "UI Options", Icon = "sliders", Column = 2 })
+	OptSec:Toggle({
+		Title = "Notifications",
+		Value = true,
+		Flag = "NotificationsEnabled",
+		Callback = function(on)
+			if Window.Notifier then
+				Window.Notifier.Enabled = on
+			end
+		end,
+	})
+	OptSec:Toggle({
+		Title = "Hide Users",
+		Value = false,
+		Flag = "HideUsers",
+		Callback = function(on)
+			if Window.SetHideUsers then
+				Window:SetHideUsers(on)
+			end
+		end,
+	})
+	OptSec:Slider({
+		Title = "UI Scale",
+		Min = 80,
+		Max = 120,
+		Default = 100,
+		Unit = "%",
+		Flag = "UIScale",
+		Callback = function(val)
+			if DuckXUI.SetUIScale then
+				DuckXUI:SetUIScale(val / 100)
+			end
+		end,
+	})
+
+	local KeysSec = SettingsTab:Section({ Title = "Keybinds", Icon = "keyboard", Column = 2 })
+	KeysSec:Keybind({
+		Title = "Open / Hide Menu",
+		Value = "Right Shift",
+		Flag = "MenuToggleKey",
+		Callback = function(kc)
+			if Window.SetToggleKey then
+				Window:SetToggleKey(kc)
+			end
+		end,
+	})
+else
+	warn("[Saimai_Farm_Ore] DuckX Window not found — running headless API at getgenv().SaimaiAutoFarmOre")
+end
+
+-- ============================================================
+-- 9. BACKGROUND LOOPS & CLEANUP
+-- ============================================================
+task.spawn(function()
+	while running do
+		if AutoState.autoEat and AutoFarm_GetHunger() < 30 and not AutoState.enabled then
+			pcall(AutoFarm_CheckAndEat)
+		end
+		if AutoState.enabled then
+			local tickFn = (AutoState.farmMode == "Fishing") and AutoFarm_FishingTick or AutoFarm_Tick
+			local ok, err = pcall(tickFn)
+			if not ok then
+				AutoState.lastError = tostring(err)
+				AutoState.phase = "ERROR"
+				task.wait(0.45)
+			else
+				task.wait(0.05)
+			end
+		else
+			task.wait(0.25)
+		end
 	end
 end)
 
-syncUIWithVehicle(findPlayerVehicle())
+-- Periodic coordinate refresh
+task.spawn(function()
+	while running do
+		pcall(RefreshAllCoords)
+		task.wait(2.0)
+	end
+end)
+
+if getgenv then
+	getgenv().SaimaiAutoFarmOre = {
+		Start = AutoFarm_Start,
+		Stop = AutoFarm_Stop,
+		BypassTP = BypassTP,
+		RefreshCoords = RefreshAllCoords,
+		GetCoords = function() return Coords end,
+		GetState = function() return AutoState end,
+	}
+
+	getgenv()._SaimaiFarmOreCleanup = function()
+		running = false
+		AutoFarm_Stop("cleanup")
+		for _, conn in ipairs(connections) do
+			pcall(function() conn:Disconnect() end)
+		end
+		connections = {}
+	end
+end
+end
