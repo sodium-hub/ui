@@ -10228,8 +10228,10 @@ local DuckXUI = (function()
 			end
 
 			function self:Get()
-				return self.Value
+				return (Box and Box.Text) or self.Value
 			end
+
+			self.Box = Box
 
 			function self:Reset()
 				self:Set(self.Default, false)
@@ -10486,8 +10488,10 @@ local DuckXUI = (function()
 			end
 
 			function self:Get()
-				return self.Value
+				return (Box and Box.Text) or self.Value
 			end
+
+			self.Box = Box
 
 			function self:Reset()
 				self:Set(self.Default, false)
@@ -11152,8 +11156,10 @@ local DuckXUI = (function()
 			end
 
 			function self:Get()
-				return self.Value
+				return (Box and Box.Text) or self.Value
 			end
+
+			self.Box = Box
 
 			function self:Reset()
 				if isMulti then
@@ -11316,8 +11322,10 @@ local DuckXUI = (function()
 			end
 
 			function self:Get()
-				return self.Value
+				return (Box and Box.Text) or self.Value
 			end
+
+			self.Box = Box
 
 			function self:Reset()
 				self:Set(self.Default, false)
@@ -13294,6 +13302,8 @@ local AutoState = {
 	isEating = false,
 	farmMode = "Ore", -- "Fishing" | "Ore"
 	sellAllFull = false, -- false = any ore >= 50 (recommended), true = all 4 ores >= 50
+	autoVaultOre = false,
+	vaultOres = {}, -- map: { [oreId] = true }
 	isGliding = false,
 	travelInfo = "",
 	phase = "IDLE",
@@ -13301,6 +13311,8 @@ local AutoState = {
 	cycles = 0,
 	lastError = "",
 	lastCashGain = 0,
+	webhookUrl = "",
+	autoWebhook = false,
 	farmEventState = nil, -- "full" | "stopped"
 	farmEventReason = nil,
 	processDone = false,
@@ -13667,6 +13679,49 @@ local function raycastGroundForTP(ch, targetPos)
 	return Workspace:Raycast(Vector3.new(targetPos.X, targetPos.Y + 6, targetPos.Z), Vector3.new(0, -60, 0), rp)
 end
 
+local function pointInPartBox(part, pos)
+	if not (part and part:IsA("BasePart")) then return false end
+	local rel = part.CFrame:PointToObjectSpace(pos)
+	local half = part.Size * 0.5
+	return math.abs(rel.X) <= half.X and math.abs(rel.Z) <= half.Z and math.abs(rel.Y) <= half.Y
+end
+
+local function findBlockingZonePart(pos)
+	local sz = Workspace:FindFirstChild("SafeZone")
+	if sz then
+		for _, c in ipairs(sz:GetChildren()) do
+			if c.Name == "SafeZonePart" and pointInPartBox(c, pos) then
+				return c
+			end
+		end
+	end
+	local bf = Workspace:FindFirstChild("BampenFolder")
+	local bz = bf and bf:FindFirstChild("BampenZone")
+	if bz and pointInPartBox(bz, pos) then
+		return bz
+	end
+	return nil
+end
+
+local function isInCombatBlockedZone(hrp)
+	if not (hrp and hrp.Parent) then return false, nil end
+	local zp = findBlockingZonePart(hrp.Position)
+	if zp then return true, zp end
+	if LocalPlayer:GetAttribute("SaimaiSafeZoneCombatLocked") == true or LocalPlayer:GetAttribute("SaimaiBampenCombatLocked") == true then
+		return true, nil
+	end
+	return false, nil
+end
+
+local function getZoneDropPoint(hrp, zp)
+	if zp then
+		local rel = zp.CFrame:PointToObjectSpace(hrp.Position)
+		local half = zp.Size * 0.5
+		return zp.CFrame:PointToWorldSpace(Vector3.new(rel.X, -half.Y - 4.5, rel.Z))
+	end
+	return Vector3.new(hrp.Position.X, hrp.Position.Y - 14, hrp.Position.Z)
+end
+
 local function BypassTP(targetPos, opts)
 	opts = opts or {}
 	local RunService = game:GetService("RunService")
@@ -13723,6 +13778,9 @@ local function BypassTP(targetPos, opts)
 	AutoState.travelInfo = "⚡ กำลังเปิด Ragdoll TP..."
 
 	local ragOk = false
+	local preSavedCollide = nil
+	local origPos = hrp.Position
+
 	for attempt = 1, 3 do
 		if not (running and ch.Parent and hrp.Parent and hum.Health > 0) or LocalPlayer:GetAttribute("SaimaiDead") == true then
 			break
@@ -13734,33 +13792,83 @@ local function BypassTP(targetPos, opts)
 			ragOk = true
 			break
 		end
-		pcall(function()
-			hum:ChangeState(Enum.HumanoidStateType.Jumping)
-			hrp.AssemblyLinearVelocity = Vector3.new(0, 48, 0)
-		end)
-		task.wait(0.16)
-		pcall(function()
-			CombatRemote:FireServer("ragdollDive", {})
-		end)
-		for _ = 1, 15 do
-			if ch:GetAttribute("SaimaiRagdoll") == true then
-				ragOk = true
-				lastRagdollDiveAt = os.clock()
-				break
+
+		local inBlocked, zp = isInCombatBlockedZone(hrp)
+		if inBlocked then
+			-- Instant SafeZone/BampenZone bypass: noclip drop just below zone bottom Y (~0.12s), then fire ragdollDive
+			if not preSavedCollide then
+				preSavedCollide = setCharacterNoclip(ch, true)
 			end
-			task.wait(0.04)
+			local dropPoint = getZoneDropPoint(hrp, zp)
+			local dropConn = RunService.Stepped:Connect(function()
+				if type(preSavedCollide) == "table" then
+					for p in pairs(preSavedCollide) do
+						if p and p.Parent then p.CanCollide = false end
+					end
+				end
+				if hrp and hrp.Parent and ch:GetAttribute("SaimaiRagdoll") ~= true then
+					ch:PivotTo(CFrame.new(dropPoint))
+					hrp.AssemblyLinearVelocity = Vector3.new(0, -10, 0)
+					hrp.AssemblyAngularVelocity = Vector3.zero
+				end
+			end)
+			for _ = 1, 18 do
+				if not (running and ch.Parent and hrp.Parent and hum.Health > 0) or LocalPlayer:GetAttribute("SaimaiDead") == true then
+					break
+				end
+				task.wait(0.04)
+				if not findBlockingZonePart(hrp.Position) then
+					pcall(function() CombatRemote:FireServer("ragdollDive", {}) end)
+				end
+				if ch:GetAttribute("SaimaiRagdoll") == true then
+					ragOk = true
+					lastRagdollDiveAt = os.clock()
+					break
+				end
+			end
+			dropConn:Disconnect()
+			if ragOk then break end
+			-- Restore position if this attempt missed
+			if ch.Parent and hrp.Parent then
+				ch:PivotTo(CFrame.new(origPos))
+				zeroVelocity(ch, hrp)
+			end
+		else
+			pcall(function()
+				hum:ChangeState(Enum.HumanoidStateType.Jumping)
+				hrp.AssemblyLinearVelocity = Vector3.new(0, 48, 0)
+			end)
+			task.wait(0.16)
+			pcall(function()
+				CombatRemote:FireServer("ragdollDive", {})
+			end)
+			for _ = 1, 15 do
+				if ch:GetAttribute("SaimaiRagdoll") == true then
+					ragOk = true
+					lastRagdollDiveAt = os.clock()
+					break
+				end
+				task.wait(0.04)
+			end
+			if ragOk then break end
 		end
-		if ragOk then break end
 		task.wait(0.45)
 	end
 
 	if not ragOk then
+		if preSavedCollide then
+			setCharacterNoclip(ch, false, preSavedCollide)
+			if ch.Parent and hrp.Parent then
+				ch:PivotTo(CFrame.new(origPos))
+				zeroVelocity(ch, hrp)
+			end
+		end
 		AutoState.isGliding = false
 		AutoState.travelInfo = ""
 		return false, "ragdoll_dive_failed"
 	end
 
-	local savedCollide = setCharacterNoclip(ch, true)
+	local savedCollide = preSavedCollide or setCharacterNoclip(ch, true)
 	local stepConn
 	local ok, err = pcall(function()
 		local initHit = raycastGroundForTP(ch, targetPos)
@@ -13785,19 +13893,20 @@ local function BypassTP(targetPos, opts)
 		hrp.AssemblyLinearVelocity = Vector3.zero
 		hrp.AssemblyAngularVelocity = Vector3.zero
 
-		AutoState.travelInfo = "⚡ วาร์ปแล้ว (รอลุกขึ้น)..."
+		AutoState.travelInfo = "⚡ วาร์ปแล้ว (FastRecovery)..."
 		local waitEnd = os.clock() + 4.0
 		while running and ch.Parent and hrp.Parent and hum.Health > 0 and os.clock() < waitEnd do
 			if ch:GetAttribute("SaimaiRagdoll") ~= true then
 				break
 			end
-			task.wait(0.03)
+			pcall(function() CombatRemote:FireServer("stunRecover", {}) end)
+			RunService.Heartbeat:Wait()
 		end
 
 		if stepConn then stepConn:Disconnect(); stepConn = nil end
 		setCharacterNoclip(ch, false, savedCollide)
 
-		-- Snap cleanly onto streamed ground surface
+		-- Instant FastRecovery: restore Humanoid state & snap cleanly onto streamed ground
 		if ch.Parent and hrp.Parent then
 			local gHit = raycastGroundForTP(ch, targetPos)
 			if gHit then
@@ -13805,6 +13914,11 @@ local function BypassTP(targetPos, opts)
 			else
 				ch:PivotTo(CFrame.new(tpPoint))
 			end
+			pcall(function()
+				hum.PlatformStand = false
+				hum.Sit = false
+				hum:ChangeState(Enum.HumanoidStateType.Running)
+			end)
 			zeroVelocity(ch, hrp)
 		end
 	end)
@@ -13885,6 +13999,107 @@ local function AutoFarm_GetCash()
 	return 0
 end
 
+local function AutoFarm_GetBank()
+	local phoneRemotes = ReplicatedStorage:FindFirstChild("PhoneRemotes")
+	local bankReq = phoneRemotes and phoneRemotes:FindFirstChild("BankRequest")
+	if bankReq and bankReq:IsA("RemoteFunction") then
+		local ok, res = pcall(function()
+			return bankReq:InvokeServer("init")
+		end)
+		if ok and type(res) == "table" and type(res.bank) == "number" then
+			return math.floor(res.bank)
+		end
+	end
+	local pd = LocalPlayer:FindFirstChild("PlayerData")
+	local bv = pd and pd:FindFirstChild("Bank")
+	if bv and bv:IsA("ValueBase") then return tonumber(bv.Value) or 0 end
+	return 0
+end
+
+local function AutoFarm_FormatNumber(n)
+	local num = math.floor(tonumber(n) or 0)
+	local s = tostring(math.abs(num))
+	local formatted = s:reverse():gsub("(%d%d%d)", "%1,"):reverse():gsub("^,", "")
+	return (num < 0 and "-" or "") .. formatted
+end
+
+local function AutoFarm_FormatDuration(sec)
+	local s = math.max(0, math.floor(tonumber(sec) or 0))
+	local h = math.floor(s / 3600)
+	local m = math.floor((s % 3600) / 60)
+	local r = s % 60
+	if h > 0 then
+		return string.format("%dh %dm %ds", h, m, r)
+	elseif m > 0 then
+		return string.format("%dm %ds", m, r)
+	end
+	return string.format("%ds", r)
+end
+
+local function AutoFarm_SendWebhook(isTest, sellType, cashGain)
+	local url = tostring(AutoState.webhookUrl or ""):gsub("^%s+", ""):gsub("%s+$", "")
+	if url == "" or not url:match("^https?://") then
+		return false, "กรุณาใส่ Webhook URL ให้ถูกต้อง"
+	end
+	local reqFn = request or http_request or (syn and syn.request) or (http and http.request)
+	if type(reqFn) ~= "function" then
+		return false, "ไม่พบฟังก์ชัน HTTP request"
+	end
+
+	local cash = AutoFarm_GetCash()
+	local bank = AutoFarm_GetBank()
+	local totalMoney = cash + bank
+	local onlineSec = math.max(0, math.floor(workspace.DistributedGameTime or 0))
+	local gain = tonumber(cashGain) or 0
+	local mode = sellType or AutoState.farmMode or "Auto"
+
+	local fields = {
+		{ name = "👤 ตัวละคร", value = tostring(LocalPlayer.Name), inline = true },
+		{ name = "⏱️ เวลาที่ออนไลน์", value = AutoFarm_FormatDuration(onlineSec), inline = true },
+		{ name = "💵 เงินสด (Cash)", value = "$" .. AutoFarm_FormatNumber(cash), inline = true },
+		{ name = "🏦 ธนาคาร (Bank)", value = "$" .. AutoFarm_FormatNumber(bank), inline = true },
+		{ name = "💰 เงินทั้งหมด (Total)", value = "$" .. AutoFarm_FormatNumber(totalMoney), inline = true },
+	}
+	if not isTest then
+		table.insert(fields, { name = "📈 ได้รับรอบนี้", value = "+$" .. AutoFarm_FormatNumber(gain), inline = true })
+	end
+
+	local payload = {
+		username = "DuckX Hub • Saimai Town",
+		embeds = {
+			{
+				title = isTest and "🔔 Test Webhook" or ("💰 สรุปการขาย (" .. tostring(mode) .. ")"),
+				color = isTest and 5793266 or 5763719,
+				fields = fields,
+				footer = { text = "Saimai Town • " .. os.date("%Y-%m-%d %H:%M:%S") },
+			},
+		},
+	}
+
+	local okEnc, body = pcall(function()
+		local HttpService = game:GetService("HttpService")
+		return HttpService:JSONEncode(payload)
+	end)
+	if not okEnc then
+		return false, "JSONEncode failed"
+	end
+
+	local okReq, res = pcall(reqFn, {
+		Url = url,
+		Method = "POST",
+		Headers = { ["Content-Type"] = "application/json" },
+		Body = body,
+	})
+	if not okReq then
+		return false, tostring(res)
+	end
+	local code = type(res) == "table" and tonumber(res.StatusCode or res.Status) or 200
+	if code and code >= 200 and code < 300 then
+		return true
+	end
+	return false, "HTTP " .. tostring(code)
+end
+
 AutoFarm_IsAlive = function()
 	local ch = LocalPlayer.Character
 	local hum = ch and ch:FindFirstChildOfClass("Humanoid")
@@ -13963,6 +14178,8 @@ local function AutoFarm_FindStoneZone(timeoutSec)
 	return Coords.mineZonePart
 end
 
+local AutoFarm_CheckAndEat
+
 local function AutoFarm_FarmUntilFull(zone)
 	local rockLimit = AutoFarm_GetLimit("Rock")
 	if AutoFarm_Count("Rock") >= rockLimit then
@@ -13981,7 +14198,11 @@ local function AutoFarm_FarmUntilFull(zone)
 		if not (ch and hum and hrp) then return false end
 		if hum.SeatPart ~= nil then
 			hum.Sit = false
-			task.wait(0.15)
+			task.wait(0.08)
+		end
+		if ch:GetAttribute("SaimaiRagdoll") == true then
+			setCharacterRagdoll(ch, hum, false)
+			task.wait(0.08)
 		end
 		if not AutoFarm_InStoneZone(zone, hrp.Position, 0) then
 			AutoState.lastError = "หลุดออกนอกเขตเหมือง กำลังกลับเข้าเขต..."
@@ -13992,7 +14213,7 @@ local function AutoFarm_FarmUntilFull(zone)
 				return false
 			end
 		end
-		for attempt = 1, 3 do
+		for attempt = 1, 5 do
 			if not (AutoState.enabled and running and AutoFarm_IsAlive()) then return false end
 			local ok, res = pcall(function()
 				return FarmRemote:InvokeServer("start", zone)
@@ -14001,7 +14222,12 @@ local function AutoFarm_FarmUntilFull(zone)
 				AutoState.lastError = ""
 				return true
 			end
-			task.wait(1.0)
+			local msg = type(res) == "table" and tostring(res.msg or "") or ""
+			if msg:find("เต็ม", 1, true) then
+				AutoState.farmEventState = "full"
+				return true
+			end
+			task.wait(0.25)
 		end
 		return false
 	end
@@ -14071,16 +14297,16 @@ local function AutoFarm_FarmUntilFull(zone)
 			if reason == "left" then
 				BypassTP(Coords.minePos, { requireEnabled = true, stopCheck = isInsideMineEnough })
 			else
-				task.wait(0.4)
+				task.wait(0.15)
 			end
 			if not ensureInZoneAndStart() then
 				AutoState.travelInfo = ""
 				return false
 			end
 			lastRockAt = os.clock()
-		elseif (os.clock() - lastRockAt) > 7 then
-			-- Watchdog: Rock didn't increase for 7s -> re-check readiness & restart farm
-			AutoState.lastError = "ขุดหินค้าง >7วิ กำลังรีเฟรช..."
+		elseif (os.clock() - lastRockAt) > 7.5 then
+			-- Watchdog: Rock didn't increase for 7.5s -> re-check readiness & restart farm
+			AutoState.lastError = "ขุดหินค้าง >7.5วิ กำลังรีเฟรช..."
 			pcall(function() FarmRemote:InvokeServer("stop") end)
 			if not AutoFarm_WaitReady(8) or not ensureInZoneAndStart() then
 				AutoState.travelInfo = ""
@@ -14089,7 +14315,7 @@ local function AutoFarm_FarmUntilFull(zone)
 			lastRockAt = os.clock()
 		end
 
-		task.wait(0.25)
+		task.wait(0.12)
 	end
 
 	pcall(function() FarmRemote:InvokeServer("stop") end)
@@ -14103,9 +14329,24 @@ local function AutoFarm_ProcessOnce()
 		return true
 	end
 
-	local okOpen, openState = pcall(function()
-		return OreProcessRemote:InvokeServer("open")
-	end)
+	local ch0 = LocalPlayer.Character
+	local hum0 = ch0 and ch0:FindFirstChildOfClass("Humanoid")
+	if ch0 and hum0 and ch0:GetAttribute("SaimaiRagdoll") == true then
+		setCharacterRagdoll(ch0, hum0, false)
+		task.wait(0.08)
+	end
+
+	local okOpen, openState
+	for _ = 1, 3 do
+		local ok, res = pcall(function()
+			return OreProcessRemote:InvokeServer("open")
+		end)
+		if ok and type(res) == "table" then
+			okOpen, openState = true, res
+			break
+		end
+		task.wait(0.15)
+	end
 	if not okOpen or type(openState) ~= "table" then
 		AutoState.lastError = "เปิด OreProcess ไม่สำเร็จ"
 		return false
@@ -14116,7 +14357,15 @@ local function AutoFarm_ProcessOnce()
 		local waitBusy = os.clock() + 180
 		while AutoState.enabled and running and not AutoState.processDone and os.clock() < waitBusy do
 			if not AutoFarm_IsAlive() then return false end
-			task.wait(0.25)
+			if AutoFarm_IsOreFull() then
+				pcall(function() OreProcessRemote:InvokeServer("cancel") end)
+				return true
+			end
+			if AutoFarm_Count("Rock") < 3 then
+				task.wait(0.15)
+				return true
+			end
+			task.wait(0.15)
 		end
 		rockCount = AutoFarm_Count("Rock")
 		if rockCount < 3 then return true end
@@ -14127,7 +14376,7 @@ local function AutoFarm_ProcessOnce()
 	AutoState.processReason = nil
 
 	local startRes
-	for attempt = 1, 3 do
+	for attempt = 1, 4 do
 		if not (AutoState.enabled and running and AutoFarm_IsAlive()) then return false end
 		local ok, res = pcall(function()
 			return OreProcessRemote:InvokeServer("start", rockCount)
@@ -14136,7 +14385,7 @@ local function AutoFarm_ProcessOnce()
 			startRes = res
 			break
 		end
-		task.wait(0.45)
+		task.wait(0.2)
 	end
 
 	if not startRes then
@@ -14153,9 +14402,22 @@ local function AutoFarm_ProcessOnce()
 			AutoState.travelInfo = ""
 			return false
 		end
-		AutoState.travelInfo = string.format("คัดแร่ (%d หิน)", AutoFarm_Count("Rock"))
+		if AutoFarm_IsOreFull() then
+			pcall(function() OreProcessRemote:InvokeServer("cancel") end)
+			AutoState.travelInfo = ""
+			AutoState.lastError = ""
+			return true
+		end
+		local remRockNow = AutoFarm_Count("Rock")
+		AutoState.travelInfo = string.format("คัดแร่ (%d หิน)", remRockNow)
+		if remRockNow < 3 then
+			task.wait(0.15)
+			AutoState.travelInfo = ""
+			AutoState.lastError = ""
+			return true
+		end
 		local hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
-		if hrp and (hrp.Position - Coords.oreNpcPos).Magnitude > 12 then
+		if hrp and (hrp.Position - Coords.oreNpcPos).Magnitude > 11 then
 			AutoState.lastError = "ออกห่าง OreNPC กำลังกลับเข้าไป..."
 			local standPos = getNpcStandPos(Coords.oreNpcModel, Coords.oreNpcPos)
 			BypassTP(standPos, { requireEnabled = true })
@@ -14171,7 +14433,7 @@ local function AutoFarm_ProcessOnce()
 			end
 			pcall(function() OreProcessRemote:InvokeServer("start", remRock) end)
 		end
-		task.wait(0.2)
+		task.wait(0.1)
 	end
 	AutoState.travelInfo = ""
 
@@ -14196,7 +14458,7 @@ local function AutoFarm_SellOres()
 
 	local cashBefore = AutoFarm_GetCash()
 	local openOk, openRes
-	for attempt = 1, 3 do
+	for attempt = 1, 4 do
 		local ok, res = pcall(function()
 			return FarmSellRemote:InvokeServer("open")
 		end)
@@ -14204,7 +14466,7 @@ local function AutoFarm_SellOres()
 			openOk, openRes = true, res
 			break
 		end
-		task.wait(0.45)
+		task.wait(0.15)
 	end
 
 	if not openOk then
@@ -14212,42 +14474,78 @@ local function AutoFarm_SellOres()
 		return false
 	end
 
-	local okAll, sellAllRes = pcall(function()
-		return FarmSellRemote:InvokeServer("sellAll", "ore")
-	end)
+	if AutoState.autoVaultOre then
+		local hasKey = AutoFarm_Count("Key") >= 1
+		local craftKeep = { Iron = 30, Gold = 20, Diamond = 5 }
+		local sellList = { "Iron", "Gold", "Ruby", "Diamond", "Treasure" }
 
-	-- Fallback: sell any remaining ore items individually
-	if okAll and type(sellAllRes) == "table" and sellAllRes.state and type(sellAllRes.state.items) == "table" then
-		for _, item in ipairs(sellAllRes.state.items) do
-			if item.cat == "ore" and (tonumber(item.owned) or 0) > 0 then
-				pcall(function()
-					FarmSellRemote:InvokeServer("sell", item.id, "all")
-				end)
-				task.wait(0.15)
+		for _, id in ipairs(sellList) do
+			local cnt = AutoFarm_Count(id)
+			if cnt > 0 then
+				local sellAmt = 0
+				if not hasKey then
+					local need = craftKeep[id] or 0
+					if cnt > need then
+						sellAmt = cnt - need
+					end
+				else
+					if not AutoState.vaultOres[id] then
+						sellAmt = cnt
+					end
+				end
+
+				if sellAmt > 0 then
+					pcall(function()
+						FarmSellRemote:InvokeServer("sell", id, sellAmt)
+					end)
+					task.wait(0.05)
+				end
 			end
 		end
-	elseif not (okAll and type(sellAllRes) == "table" and sellAllRes.ok) then
-		for _, id in ipairs(ORE_IDS) do
-			if AutoFarm_Count(id) > 0 then
-				pcall(function()
-					FarmSellRemote:InvokeServer("sell", id, "all")
-				end)
-				task.wait(0.15)
+	else
+		local okAll, sellAllRes = pcall(function()
+			return FarmSellRemote:InvokeServer("sellAll", "ore")
+		end)
+
+		-- Fallback: sell any remaining ore items individually
+		if okAll and type(sellAllRes) == "table" and sellAllRes.state and type(sellAllRes.state.items) == "table" then
+			for _, item in ipairs(sellAllRes.state.items) do
+				if item.cat == "ore" and (tonumber(item.owned) or 0) > 0 then
+					pcall(function()
+						FarmSellRemote:InvokeServer("sell", item.id, "all")
+					end)
+					task.wait(0.05)
+				end
+			end
+		elseif not (okAll and type(sellAllRes) == "table" and sellAllRes.ok) then
+			for _, id in ipairs(ORE_IDS) do
+				if AutoFarm_Count(id) > 0 then
+					pcall(function()
+						FarmSellRemote:InvokeServer("sell", id, "all")
+					end)
+					task.wait(0.05)
+				end
 			end
 		end
 	end
 
-	for _ = 1, 6 do
+	for _ = 1, 4 do
 		local gain = AutoFarm_GetCash() - cashBefore
 		if gain > 0 then
 			AutoState.lastCashGain = gain
 			AutoState.lastError = ""
+			if AutoState.autoWebhook then
+				task.spawn(AutoFarm_SendWebhook, false, "Ore", gain)
+			end
 			return true
 		end
-		task.wait(0.15)
+		task.wait(0.05)
 	end
 	AutoState.lastCashGain = math.max(0, AutoFarm_GetCash() - cashBefore)
 	AutoState.lastError = ""
+	if AutoState.autoWebhook then
+		task.spawn(AutoFarm_SendWebhook, false, "Ore", AutoState.lastCashGain)
+	end
 	return true
 end
 
@@ -14351,14 +14649,247 @@ local function AutoFarm_Tick()
 		AutoState.phase = "PREP"
 		if not AutoFarm_WaitReady(15, true) then return end
 		if not AutoState.enabled then return end
-		RefreshAllCoords()
-		if AutoFarm_IsOreFull() then
-			AutoState.phase = "TP_TO_SELLER"
-		elseif AutoFarm_Count("Rock") >= AutoFarm_GetLimit("Rock") then
-			AutoState.phase = "TP_TO_PROCESS"
-		else
-			AutoState.phase = "TP_TO_MINE"
+local VAULT_KEY_RECIPE = { Iron = 30, Gold = 20, Diamond = 5 }
+
+local function AutoFarm_HasVaultKey()
+	return AutoFarm_Count("Key") >= 1
+end
+
+local function AutoFarm_CanCraftVaultKey()
+	return AutoFarm_Count("Iron") >= VAULT_KEY_RECIPE.Iron
+		and AutoFarm_Count("Gold") >= VAULT_KEY_RECIPE.Gold
+		and AutoFarm_Count("Diamond") >= VAULT_KEY_RECIPE.Diamond
+end
+
+local function AutoFarm_HasSelectedVaultOre()
+	for _, id in ipairs(ORE_IDS) do
+		if AutoState.vaultOres[id] and AutoFarm_Count(id) > 0 then
+			return true
 		end
+	end
+	return false
+end
+
+local function AutoFarm_HasUnselectedOre()
+	for _, id in ipairs(ORE_IDS) do
+		if not AutoState.vaultOres[id] and AutoFarm_Count(id) > 0 then
+			return true
+		end
+	end
+	return false
+end
+
+local function AutoFarm_GetNextOreActionPhase()
+	if AutoState.autoVaultOre then
+		if not AutoFarm_HasVaultKey() then
+			if AutoFarm_CanCraftVaultKey() then
+				return "TP_TO_CRAFT_KEY"
+			end
+			if AutoFarm_IsOreFull() then
+				return "TP_TO_SELLER"
+			end
+		else
+			if AutoFarm_IsOreFull() then
+				if AutoFarm_HasSelectedVaultOre() then
+					return "TP_TO_VAULT"
+				elseif AutoFarm_HasUnselectedOre() then
+					return "TP_TO_SELLER"
+				end
+			end
+		end
+	else
+		if AutoFarm_IsOreFull() then
+			return "TP_TO_SELLER"
+		end
+	end
+	if AutoFarm_Count("Rock") >= AutoFarm_GetLimit("Rock") then
+		return "TP_TO_PROCESS"
+	end
+	return "TP_TO_MINE"
+end
+
+local function AutoFarm_FindCraftBenchPos(fromPos)
+	local candidates = {}
+	local benches = Workspace:FindFirstChild("RebelCraftBenches")
+	if benches then
+		for _, child in ipairs(benches:GetChildren()) do
+			if child:GetAttribute("Bench") == "general" then
+				local pos = child:IsA("Model") and child:GetPivot().Position or (child:IsA("BasePart") and child.Position)
+				if pos then
+					table.insert(candidates, pos)
+				end
+			end
+		end
+	end
+	if #candidates == 0 then
+		candidates = {
+			Vector3.new(2616.3, 692.4, -3163.2),
+			Vector3.new(8160.1, 646.0, -2780.5),
+		}
+	end
+	local best, bestDist = candidates[1], math.huge
+	for _, pos in ipairs(candidates) do
+		local d = fromPos and (pos - fromPos).Magnitude or 0
+		if d < bestDist then
+			bestDist = d
+			best = pos
+		end
+	end
+	return best
+end
+
+local function AutoFarm_CraftVaultKey()
+	if AutoFarm_HasVaultKey() then
+		return true
+	end
+	if not AutoFarm_WaitReady(10) then
+		return false
+	end
+	local rebelCraft = ReplicatedStorage:FindFirstChild("RebelCraft")
+	if not (rebelCraft and rebelCraft:IsA("RemoteFunction")) then
+		AutoState.lastError = "ไม่พบ Remote RebelCraft"
+		return false
+	end
+	AutoState.travelInfo = "กำลังคราฟกุญแจตู้เซฟ..."
+	local ok, res = pcall(function()
+		return rebelCraft:InvokeServer("craft", "general", "g_key", 1, true, false, nil)
+	end)
+	task.wait(0.2)
+	if AutoFarm_HasVaultKey() or (ok and type(res) == "table" and res.ok and res.success) then
+		AutoState.lastError = ""
+		return true
+	end
+	if ok and type(res) == "table" and res.msg then
+		AutoState.lastError = "คราฟกุญแจไม่สำเร็จ: " .. tostring(res.msg)
+	else
+		AutoState.lastError = "คราฟกุญแจไม่สำเร็จ"
+	end
+	return false
+end
+
+local function AutoFarm_FindNearestVault(fromPos)
+	local holdRemote = ReplicatedStorage:FindFirstChild("SaimaiLabelVaultHold")
+	local list = {}
+	if holdRemote then
+		for _, vName in ipairs({ "Vault_RebelUp", "Vault_RebelDock" }) do
+			local cf = holdRemote:GetAttribute(vName)
+			local holdDur = tonumber(holdRemote:GetAttribute(vName .. "Hold")) or 0.3
+			if typeof(cf) == "CFrame" then
+				table.insert(list, { name = vName, cf = cf, hold = holdDur })
+			end
+		end
+	end
+	if #list == 0 then
+		list = {
+			{ name = "Vault_RebelUp", cf = CFrame.new(2606.14, 670.90, -3160.73), hold = 0.3 },
+			{ name = "Vault_RebelDock", cf = CFrame.new(8099.20, 646.90, -2752.40), hold = 0.3 },
+		}
+	end
+	local best, bestDist = list[1], math.huge
+	for _, entry in ipairs(list) do
+		local d = fromPos and (entry.cf.Position - fromPos).Magnitude or 0
+		if d < bestDist then
+			bestDist = d
+			best = entry
+		end
+	end
+	return best
+end
+
+local function AutoFarm_StoreOresInVault(vaultEntry)
+	if not AutoFarm_WaitReady(10) then
+		return false, false
+	end
+	local vaultRemote = ReplicatedStorage:FindFirstChild("SaimaiVault")
+	local vaultUpdate = ReplicatedStorage:FindFirstChild("SaimaiVaultUpdate")
+	local holdRemote = ReplicatedStorage:FindFirstChild("SaimaiLabelVaultHold")
+	if not (vaultRemote and vaultRemote:IsA("RemoteFunction") and holdRemote) then
+		AutoState.lastError = "ไม่พบ Remote SaimaiVault"
+		return false, false
+	end
+
+	local vaultState = nil
+	local conn
+	if vaultUpdate and vaultUpdate:IsA("RemoteEvent") then
+		conn = vaultUpdate.OnClientEvent:Connect(function(st)
+			if type(st) == "table" then
+				vaultState = st
+			end
+		end)
+	end
+
+	AutoState.travelInfo = "กำลังเปิดตู้เซฟ..."
+	pcall(function() holdRemote:FireServer("begin", vaultEntry.name) end)
+	task.wait((vaultEntry.hold or 0.3) + 0.08)
+	pcall(function() holdRemote:FireServer("finish", vaultEntry.name) end)
+
+	local waitT = os.clock()
+	while not vaultState and (os.clock() - waitT) < 1.5 do
+		task.wait(0.05)
+	end
+	if conn then
+		conn:Disconnect()
+	end
+
+	local freeCap = nil
+	if type(vaultState) == "table" and vaultState.cap then
+		freeCap = math.max(0, (tonumber(vaultState.cap) or 0) - (tonumber(vaultState.used) or 0))
+	end
+
+	local storedAny = false
+	local vaultFull = (freeCap ~= nil and freeCap <= 0)
+	if not vaultFull then
+		for _, id in ipairs(ORE_IDS) do
+			if AutoState.vaultOres[id] then
+				local cnt = AutoFarm_Count(id)
+				if cnt > 0 then
+					local putAmt = freeCap and math.min(cnt, freeCap) or cnt
+					if putAmt > 0 then
+						AutoState.travelInfo = ("กำลังเก็บ %s x%d เข้าตู้เซฟ..."):format(id, putAmt)
+						local ok, res = pcall(function()
+							return vaultRemote:InvokeServer("put", id, putAmt)
+						end)
+						if ok and type(res) == "table" then
+							if type(res.state) == "table" and res.state.cap then
+								vaultState = res.state
+								freeCap = math.max(0, (tonumber(res.state.cap) or 0) - (tonumber(res.state.used) or 0))
+							end
+							if res.ok then
+								storedAny = true
+							elseif res.msg and tostring(res.msg):find("เต็ม") then
+								vaultFull = true
+								break
+							end
+						end
+						task.wait(0.08)
+					end
+					if freeCap ~= nil and freeCap <= 0 then
+						vaultFull = true
+						break
+					end
+				end
+			end
+		end
+	end
+
+	pcall(function() vaultRemote:InvokeServer("close") end)
+	LocalPlayer:SetAttribute("SaimaiVaultOpen", nil)
+	local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+	local vg = pg and pg:FindFirstChild("SaimaiVaultGui")
+	if vg and vg:IsA("ScreenGui") then
+		vg.Enabled = false
+	end
+
+	if vaultFull then
+		AutoState.lastError = "ตู้เซฟเต็ม! ไม่สามารถเก็บแร่เพิ่มได้"
+	elseif storedAny then
+		AutoState.lastError = ""
+	end
+	return storedAny or (not AutoFarm_HasSelectedVaultOre()), vaultFull
+end
+
+		RefreshAllCoords()
+		AutoState.phase = AutoFarm_GetNextOreActionPhase()
 
 	elseif AutoState.phase == "TP_TO_MINE" then
 		RefreshAllCoords()
@@ -14374,7 +14905,9 @@ local function AutoFarm_Tick()
 			local ok, err = BypassTP(Coords.minePos, { requireEnabled = true })
 			if not AutoState.enabled then return end
 			if ok then
-				local z2 = Coords.mineZonePart or AutoFarm_FindStoneZone(4)
+				local z2 = Coords.mineZonePart or AutoFarm_FindStoneZone(2)
+				RefreshAllCoords()
+				z2 = Coords.mineZonePart or z2
 				local hrp2 = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
 				if z2 and hrp2 and AutoFarm_InStoneZone(z2, hrp2.Position, 0) then
 					AutoState.zone = z2
@@ -14384,7 +14917,7 @@ local function AutoFarm_Tick()
 				end
 			else
 				AutoState.lastError = "กำลังวาร์ปไปเหมือง: " .. tostring(err)
-				task.wait(0.5)
+				task.wait(0.25)
 			end
 		end
 
@@ -14407,7 +14940,8 @@ local function AutoFarm_Tick()
 		local full = AutoFarm_FarmUntilFull(AutoState.zone)
 		if not AutoState.enabled then return end
 		if full then
-			AutoState.phase = AutoFarm_IsOreFull() and "TP_TO_SELLER" or "TP_TO_PROCESS"
+			local nextPhase = AutoFarm_GetNextOreActionPhase()
+			AutoState.phase = (nextPhase == "TP_TO_MINE") and "TP_TO_PROCESS" or nextPhase
 		else
 			AutoState.phase = "PREP"
 		end
@@ -14422,31 +14956,110 @@ local function AutoFarm_Tick()
 			local ok, err = BypassTP(standPos, { requireEnabled = true })
 			if not AutoState.enabled then return end
 			if ok then
+				RefreshAllCoords()
 				local hrp2 = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
-				if hrp2 and (hrp2.Position - Coords.oreNpcPos).Magnitude > 8.5 then
-					BypassTP(standPos, { requireEnabled = true })
+				if hrp2 and (hrp2.Position - Coords.oreNpcPos).Magnitude > 9.0 then
+					BypassTP(getNpcStandPos(Coords.oreNpcModel, Coords.oreNpcPos), { requireEnabled = true })
 				end
-				AutoState.phase = "PROCESS"
+				local hrp3 = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+				if hrp3 and (hrp3.Position - Coords.oreNpcPos).Magnitude <= 10.0 then
+					AutoState.phase = "PROCESS"
+				else
+					AutoState.lastError = "ระยะห่าง OreNPC เกิน 10 studs กำลังวาร์ปซ้ำ..."
+					task.wait(0.2)
+				end
 			else
 				AutoState.lastError = "กำลังวาร์ปไป OreNPC: " .. tostring(err)
-				task.wait(0.5)
+				task.wait(0.25)
 			end
 		end
 
 	elseif AutoState.phase == "PROCESS" then
-		AutoFarm_ProcessOnce()
+		local okProc = AutoFarm_ProcessOnce()
 		if not AutoState.enabled then return end
-		if AutoFarm_IsOreFull() then
-			AutoState.phase = "TP_TO_SELLER"
+		local nextPhase = AutoFarm_GetNextOreActionPhase()
+		if nextPhase ~= "TP_TO_MINE" and nextPhase ~= "TP_TO_PROCESS" then
+			AutoState.phase = nextPhase
 		elseif AutoFarm_Count("Rock") >= AutoFarm_GetLimit("Rock") then
+			AutoState.phase = "TP_TO_PROCESS"
+		elseif not okProc and AutoFarm_Count("Rock") >= 3 then
+			task.wait(0.2)
 			AutoState.phase = "TP_TO_PROCESS"
 		else
 			AutoState.phase = "TP_TO_MINE"
 		end
 
 	elseif AutoState.phase == "CHECK_FULL" then
-		if AutoFarm_IsOreFull() then
+		AutoState.phase = AutoFarm_GetNextOreActionPhase()
+
+	elseif AutoState.phase == "TP_TO_CRAFT_KEY" then
+		local benchPos = AutoFarm_FindCraftBenchPos(hrp.Position)
+		if (hrp.Position - benchPos).Magnitude <= 8 then
+			AutoState.phase = "CRAFT_KEY"
+		else
+			local ok, err = BypassTP(benchPos + Vector3.new(0, 1, 0), { requireEnabled = true })
+			if not AutoState.enabled then return end
+			if ok then
+				local hrp2 = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+				if hrp2 and (hrp2.Position - benchPos).Magnitude <= 10 then
+					AutoState.phase = "CRAFT_KEY"
+				else
+					task.wait(0.2)
+				end
+			else
+				AutoState.lastError = "กำลังวาร์ปไปโต๊ะคราฟ: " .. tostring(err)
+				task.wait(0.25)
+			end
+		end
+
+	elseif AutoState.phase == "CRAFT_KEY" then
+		local okCraft = AutoFarm_CraftVaultKey()
+		if not AutoState.enabled then return end
+		if okCraft then
+			if AutoFarm_HasSelectedVaultOre() then
+				AutoState.phase = "TP_TO_VAULT"
+			elseif AutoFarm_HasUnselectedOre() then
+				AutoState.phase = "TP_TO_SELLER"
+			elseif AutoFarm_Count("Rock") >= AutoFarm_GetLimit("Rock") then
+				AutoState.phase = "TP_TO_PROCESS"
+			else
+				AutoState.phase = "TP_TO_MINE"
+			end
+		else
+			task.wait(0.5)
+			AutoState.phase = "PREP"
+		end
+
+	elseif AutoState.phase == "TP_TO_VAULT" then
+		local vaultEntry = AutoFarm_FindNearestVault(hrp.Position)
+		local standPos = (vaultEntry.cf * CFrame.new(0, 0, -2.5)).Position
+		local localOff = vaultEntry.cf:PointToObjectSpace(hrp.Position)
+		if math.abs(localOff.X) <= 5 and math.abs(localOff.Y) <= 5 and localOff.Z <= 2 and localOff.Z >= -6 then
+			AutoState.phase = "STORE_VAULT"
+		else
+			local ok, err = BypassTP(standPos, { requireEnabled = true })
+			if not AutoState.enabled then return end
+			if ok then
+				local hrp2 = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+				if hrp2 and (hrp2.Position - vaultEntry.cf.Position).Magnitude <= 8.5 then
+					AutoState.phase = "STORE_VAULT"
+				else
+					task.wait(0.2)
+				end
+			else
+				AutoState.lastError = "กำลังวาร์ปไปตู้เซฟ: " .. tostring(err)
+				task.wait(0.25)
+			end
+		end
+
+	elseif AutoState.phase == "STORE_VAULT" then
+		local vaultEntry = AutoFarm_FindNearestVault(hrp.Position)
+		local okStore, vaultFull = AutoFarm_StoreOresInVault(vaultEntry)
+		if not AutoState.enabled then return end
+		if AutoFarm_HasUnselectedOre() then
 			AutoState.phase = "TP_TO_SELLER"
+		elseif vaultFull and AutoFarm_IsOreFull() then
+			AutoFarm_Stop("vault_full")
 		elseif AutoFarm_Count("Rock") >= AutoFarm_GetLimit("Rock") then
 			AutoState.phase = "TP_TO_PROCESS"
 		else
@@ -14463,14 +15076,21 @@ local function AutoFarm_Tick()
 			local ok, err = BypassTP(standPos, { requireEnabled = true })
 			if not AutoState.enabled then return end
 			if ok then
+				RefreshAllCoords()
 				local hrp2 = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
-				if hrp2 and (hrp2.Position - Coords.sellerPos).Magnitude > 8.5 then
-					BypassTP(standPos, { requireEnabled = true })
+				if hrp2 and (hrp2.Position - Coords.sellerPos).Magnitude > 9.0 then
+					BypassTP(getNpcStandPos(Coords.sellerModel, Coords.sellerPos), { requireEnabled = true })
 				end
-				AutoState.phase = "SELL"
+				local hrp3 = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+				if hrp3 and (hrp3.Position - Coords.sellerPos).Magnitude <= 10.0 then
+					AutoState.phase = "SELL"
+				else
+					AutoState.lastError = "ระยะห่าง Economy เกิน 10 studs กำลังวาร์ปซ้ำ..."
+					task.wait(0.2)
+				end
 			else
 				AutoState.lastError = "กำลังวาร์ปไป Economy: " .. tostring(err)
-				task.wait(0.5)
+				task.wait(0.25)
 			end
 		end
 
@@ -14479,9 +15099,15 @@ local function AutoFarm_Tick()
 		if not AutoState.enabled then return end
 		if sold then
 			AutoState.cycles = AutoState.cycles + 1
-			AutoState.phase = "TP_TO_MINE"
+			if AutoState.autoVaultOre and not AutoFarm_HasVaultKey() and AutoFarm_CanCraftVaultKey() then
+				AutoState.phase = "TP_TO_CRAFT_KEY"
+			elseif AutoFarm_Count("Rock") >= AutoFarm_GetLimit("Rock") then
+				AutoState.phase = "TP_TO_PROCESS"
+			else
+				AutoState.phase = "TP_TO_MINE"
+			end
 		else
-			task.wait(0.45)
+			task.wait(0.2)
 			AutoState.phase = "PREP"
 		end
 	end
@@ -14803,11 +15429,11 @@ local function AutoFarm_EnsureFishGear()
 			break
 		end
 		firstRound = false
-		task.wait(0.2)
+		task.wait(0.08)
 	end
 
 	closeVendingUI(VendingReq)
-	task.wait(0.25)
+	task.wait(0.05)
 	return true
 end
 
@@ -14825,68 +15451,76 @@ local function AutoFarm_SellFish()
 	for _ = 1, 3 do
 		local ok, res = pcall(function() return FarmSellRemote:InvokeServer("open") end)
 		if ok and type(res) == "table" and res.ok then openOk = true; break end
-		task.wait(0.45)
+		task.wait(0.25)
 	end
 	if not openOk then return false end
 	pcall(function() FarmSellRemote:InvokeServer("sellAll", "fish") end)
 	for _, id in ipairs(FISH_IDS) do
 		if AutoFarm_Count(id) > 0 then
 			pcall(function() FarmSellRemote:InvokeServer("sell", id, "all") end)
-			task.wait(0.1)
+			task.wait(0.05)
 		end
 	end
-	task.wait(0.3)
+	task.wait(0.08)
 	AutoState.lastCashGain = math.max(0, AutoFarm_GetCash() - cashBefore)
 	AutoState.cycles = AutoState.cycles + 1
+	if AutoState.autoWebhook then
+		task.spawn(AutoFarm_SendWebhook, false, "Fishing", AutoState.lastCashGain)
+	end
 	return true
 end
 
-local FOOD_IDS = { "Food", "Water", "Tea", "Coke" }
+local COKE_PRICE = 100
+local COKE_HUNGER_GAIN = 15
 
 local function AutoFarm_GetHunger()
 	return tonumber(LocalPlayer:GetAttribute("SaimaiHunger")) or 100
 end
 
-local function AutoFarm_FindAvailableFood()
-	for _, id in ipairs(FOOD_IDS) do
-		if AutoFarm_Count(id) > 0 then
-			return id
-		end
-	end
-	return nil
-end
-
-local function AutoFarm_BuyWaterFromVending()
+local function AutoFarm_BuyCokeFromVending()
 	local VendingFolder = ReplicatedStorage:FindFirstChild("SaimaiVending")
 	local VendingReq = VendingFolder and VendingFolder:FindFirstChild("Request")
 	if not VendingReq then return false, "no_vending_remote" end
 
-	local okOpen, accountOrErr, balance = openNearestVending(VendingReq, {}, 60)
+	local okOpen, accountOrErr, balance = openNearestVending(VendingReq, { requireEnabled = true }, COKE_PRICE)
 	if not okOpen then
 		closeVendingUI(VendingReq)
 		return false, tostring(accountOrErr)
 	end
 	local account = accountOrErr
 	local money = tonumber(balance) or 0
-	if money < 60 then
+	if money < COKE_PRICE then
 		closeVendingUI(VendingReq)
-		return false, "no_cash_for_water"
+		return false, "no_cash_for_coke"
 	end
-	local maxWater = AutoFarm_GetLimit("Water")
-	local curWater = AutoFarm_Count("Water")
-	local qty = math.clamp(math.min(maxWater - curWater, math.floor(money / 60)), 1, 15)
+
+	local maxCoke = AutoFarm_GetLimit("Coke")
+	local curCoke = AutoFarm_Count("Coke")
+	local space = math.max(0, maxCoke - curCoke)
+	local needFor90 = math.max(1, math.ceil((92 - AutoFarm_GetHunger()) / COKE_HUNGER_GAIN))
+	local afford = math.floor(money / COKE_PRICE)
+	local qty = math.min(needFor90, space, afford)
+	if qty < 1 then
+		closeVendingUI(VendingReq)
+		return false, "bag_full_or_no_cash"
+	end
+
 	local okBuy, resBuy = pcall(function()
-		return VendingReq:InvokeServer("buy", { { id = "Water", qty = qty } }, account, false)
+		return VendingReq:InvokeServer("buy", { { id = "Coke", qty = qty } }, account, false)
 	end)
 	closeVendingUI(VendingReq)
+	task.wait(0.05)
 	return okBuy and type(resBuy) == "table" and resBuy.ok == true
 end
 
-local function AutoFarm_CheckAndEat()
-	if not (AutoState.autoEat and running and AutoFarm_IsAlive()) then
+AutoFarm_CheckAndEat = function()
+	if not (AutoState.enabled and running and AutoFarm_IsAlive()) then
 		return false
 	end
 	if AutoFarm_GetHunger() >= 30 then
+		return false
+	end
+	if AutoFarm_Count("Coke") <= 0 and (os.clock() - (AutoState.lastNoCashEatAt or 0)) < 15 and AutoFarm_GetCash() < COKE_PRICE then
 		return false
 	end
 
@@ -14901,30 +15535,26 @@ local function AutoFarm_CheckAndEat()
 		pcall(function() FarmRemote:InvokeServer("stop") end)
 	end
 
-	while AutoState.autoEat and running and AutoFarm_IsAlive() and AutoFarm_GetHunger() <= 90 do
-		local foodId = AutoFarm_FindAvailableFood()
-		if not foodId then
-			AutoState.travelInfo = "อาหาร/น้ำหมด กำลังไปซื้อที่ตู้..."
-			local bought = AutoFarm_BuyWaterFromVending()
-			if not bought then
-				AutoState.lastError = "ซื้อน้ำ/อาหารไม่สำเร็จ"
+	while AutoState.enabled and running and AutoFarm_IsAlive() and AutoFarm_GetHunger() <= 90 do
+		if AutoFarm_Count("Coke") <= 0 then
+			AutoState.travelInfo = "โค้กหมด กำลังไปซื้อที่ตู้..."
+			local bought = AutoFarm_BuyCokeFromVending()
+			if not bought or AutoFarm_Count("Coke") <= 0 then
+				AutoState.lastNoCashEatAt = os.clock()
 				break
 			end
-			foodId = AutoFarm_FindAvailableFood()
-			if not foodId then break end
 		end
 
-		AutoState.travelInfo = string.format("กำลังกิน %s (หิว %.0f%%)", foodId, AutoFarm_GetHunger())
+		AutoState.travelInfo = string.format("กำลังกิน Coke (หิว %.0f%%)", AutoFarm_GetHunger())
 		local hBefore = AutoFarm_GetHunger()
-		pcall(function() UseSkinItem:InvokeServer(foodId) end)
-		local waitEnd = os.clock() + 3.0
-		while AutoState.autoEat and running and os.clock() < waitEnd do
+		pcall(function() UseSkinItem:InvokeServer("Coke") end)
+		local waitEnd = os.clock() + 1.8
+		while AutoState.enabled and running and os.clock() < waitEnd do
 			if AutoFarm_GetHunger() > hBefore + 1 then
 				break
 			end
-			task.wait(0.2)
+			task.wait(0.08)
 		end
-		task.wait(0.2)
 	end
 
 	AutoState.isEating = false
@@ -15003,7 +15633,9 @@ local function AutoFarm_FishingTick()
 
 	local fz = Workspace:FindFirstChild("SaimaiFishingZone")
 	local inWater = (hum:GetState() == Enum.HumanoidStateType.Swimming) or (ch:GetAttribute("SaimaiInWater") == true) or (hrp.Position.Y < 632)
-	if not (fz and fz:IsA("BasePart")) or not (RPSet2Config and RPSet2Config.inFishingZone(hrp.Position)) or inWater then
+	local insideZone = (fz and fz:IsA("BasePart")) and (not RPSet2Config or RPSet2Config.inFishingZone(hrp.Position)) and (not inWater)
+
+	if not insideZone then
 		AutoState.phase = "TP_TO_FISH"
 		if FishState.currentSpot then
 			FishState.lastSpotPos = FishState.currentSpot.stand
@@ -15014,53 +15646,69 @@ local function AutoFarm_FishingTick()
 			FishState.currentSpot = { stand = sPos, water = wPos }
 			FishState.lastSpotPos = sPos
 		end
-		BypassTP(sPos or KNOWN_FISHING_SPOTS[1].stand, { requireEnabled = true })
-		return
+		local targetStand = sPos or KNOWN_FISHING_SPOTS[1].stand
+		local okTP = BypassTP(targetStand, { requireEnabled = true })
+		if not okTP or not AutoState.enabled then return end
+
+		-- Wait briefly for SaimaiFishingZone to stream in at destination; do NOT re-roll and re-TP
+		local streamEnd = os.clock() + 0.8
+		while os.clock() < streamEnd do
+			fz = Workspace:FindFirstChild("SaimaiFishingZone")
+			if fz and fz:IsA("BasePart") then break end
+			task.wait(0.05)
+		end
+		ch = LocalPlayer.Character
+		hrp = ch and ch:FindFirstChild("HumanoidRootPart")
+		hum = ch and ch:FindFirstChildOfClass("Humanoid")
+		if not (hrp and hum) then return end
 	end
 
+	-- If already inside SaimaiFishingZone with no water target yet, find nearest water from current position without re-TPing
 	if not FishState.currentSpot or not FishState.currentSpot.water then
-		local sPos, wPos = findFishingSpotAndLookDir(FishState.lastSpotPos)
-		if sPos then
-			FishState.currentSpot = { stand = sPos, water = wPos }
-			FishState.lastSpotPos = sPos
+		local bestWater = nil
+		local rp = RaycastParams.new()
+		rp.FilterType = Enum.RaycastFilterType.Exclude
+		rp.FilterDescendantsInstances = { ch }
+		rp.IgnoreWater = false
+		for a = 0, 7 do
+			local rad = a * (math.pi * 0.25)
+			local dir = Vector3.new(math.cos(rad), 0, math.sin(rad))
+			local w1 = Workspace:Raycast(hrp.Position + dir * 8 + Vector3.new(0, 3, 0), Vector3.new(0, -34, 0), rp)
+			if w1 and w1.Material == Enum.Material.Water then
+				bestWater = w1.Position
+				break
+			end
 		end
+		FishState.currentSpot = { stand = hrp.Position, water = bestWater or KNOWN_FISHING_SPOTS[1].water }
+		FishState.lastSpotPos = hrp.Position
 	end
 
 	local standPos = FishState.currentSpot and FishState.currentSpot.stand
 	local waterPos = FishState.currentSpot and FishState.currentSpot.water
 	if standPos and waterPos then
-		if (hrp.Position - standPos).Magnitude > 6.5 then
-			BypassTP(standPos, { requireEnabled = true })
-		end
-		ch = LocalPlayer.Character
-		hrp = ch and ch:FindFirstChild("HumanoidRootPart")
-		local hum2 = ch and ch:FindFirstChildOfClass("Humanoid")
-		if hrp and hum2 then
-			local flatStand = Vector3.new(standPos.X, hrp.Position.Y, standPos.Z)
-			local lookTarget = Vector3.new(waterPos.X, hrp.Position.Y, waterPos.Z)
-			local dir = lookTarget - flatStand
-			local horizDrift = (Vector2.new(hrp.Position.X - standPos.X, hrp.Position.Z - standPos.Z)).Magnitude
-			local needRotate = dir.Magnitude > 0.1 and hrp.CFrame.LookVector:Dot(dir.Unit) < 0.98
-			if horizDrift > 0.5 or needRotate then
-				local targetPos = (horizDrift > 0.5) and flatStand or hrp.Position
-				if dir.Magnitude > 0.1 then
-					local u = dir.Unit
-					hrp.CFrame = CFrame.lookAt(targetPos, targetPos + u)
-					local cam = Workspace.CurrentCamera
-					if cam then
-						cam.CFrame = CFrame.lookAt(targetPos - u * 10 + Vector3.new(0, 5, 0), targetPos + u * 8)
-					end
-				else
-					hrp.CFrame = CFrame.new(targetPos) * (hrp.CFrame - hrp.CFrame.Position)
+		local flatStand = Vector3.new(standPos.X, hrp.Position.Y, standPos.Z)
+		local lookTarget = Vector3.new(waterPos.X, hrp.Position.Y, waterPos.Z)
+		local dir = lookTarget - flatStand
+		local horizDrift = (Vector2.new(hrp.Position.X - standPos.X, hrp.Position.Z - standPos.Z)).Magnitude
+		local needRotate = dir.Magnitude > 0.1 and hrp.CFrame.LookVector:Dot(dir.Unit) < 0.98
+		if horizDrift > 0.8 or needRotate then
+			local targetPos = (horizDrift > 0.8 and horizDrift <= 6.5) and flatStand or hrp.Position
+			if dir.Magnitude > 0.1 then
+				local u = dir.Unit
+				hrp.CFrame = CFrame.lookAt(targetPos, targetPos + u)
+				local cam = Workspace.CurrentCamera
+				if cam then
+					cam.CFrame = CFrame.lookAt(targetPos - u * 10 + Vector3.new(0, 5, 0), targetPos + u * 8)
 				end
-				hum2:Move(Vector3.zero)
-				zeroVelocity(ch, hrp)
-				task.wait(0.08)
+			else
+				hrp.CFrame = CFrame.new(targetPos) * (hrp.CFrame - hrp.CFrame.Position)
 			end
+			hum:Move(Vector3.zero)
+			zeroVelocity(ch, hrp)
 		end
 	end
 
-	if (os.clock() - FishState.lastCastAt) > 0.25 and (os.clock() - FishState.lastCatchAt) > 0.15 then
+	if (os.clock() - FishState.lastCastAt) > 0.15 and (os.clock() - FishState.lastCatchAt) > 0.08 then
 		AutoState.phase = "FISHING"
 		FishState.lastCastAt = os.clock()
 		local okCast, res = pcall(function() return RPSet2Request:InvokeServer("fishCast") end)
@@ -15069,14 +15717,19 @@ local function AutoFarm_FishingTick()
 			AutoState.lastError = ""
 		elseif type(res) == "table" and res.msg then
 			AutoState.lastError = tostring(res.msg)
-			-- If water angle or zone edge missed slightly, pick a fresh spot on next tick
 			local m = tostring(res.msg)
 			if m:find("ริมน้ำ", 1, true) or m:find("ศาลาริมน้ำ", 1, true) then
 				FishState.currentSpot = nil
+				local sPos, wPos = findFishingSpotAndLookDir(hrp.Position)
+				if sPos then
+					FishState.currentSpot = { stand = sPos, water = wPos }
+					FishState.lastSpotPos = sPos
+					BypassTP(sPos, { requireEnabled = true })
+				end
 			end
 		end
 	end
-	task.wait(0.1)
+	task.wait(0.05)
 end
 
 -- ============================================================
@@ -15271,36 +15924,109 @@ if Window and Window.TabSection and Window.Tab then
 		end,
 	})
 
+	MainSec:Dropdown({
+		Title = "Select Vault Ores",
+		Values = { "Iron", "Gold", "Ruby", "Diamond" },
+		Value = {},
+		Multi = true,
+		AllowNone = true,
+		SearchBarEnabled = false,
+		Flag = "VaultSelectOres",
+		Callback = function(val)
+			local map = {}
+			if type(val) == "table" then
+				for k, v in pairs(val) do
+					if type(k) == "number" and type(v) == "string" then
+						map[v] = true
+					elseif type(k) == "string" and v == true then
+						map[k] = true
+					end
+				end
+			end
+			AutoState.vaultOres = map
+		end,
+	})
+
+	MainSec:Toggle({
+		Title = "Auto Vault Ore",
+		Value = false,
+		Flag = "AutoVaultOre",
+		Callback = function(on)
+			AutoState.autoVaultOre = (on == true)
+		end,
+	})
+
 	MainSec:Toggle({
 		Title = "Auto Farm",
 		Value = false,
 		Flag = "AutoFarmEnabled",
 		Callback = function(on)
 			if on then
+				AutoState.autoEat = true
 				AutoFarm_Start()
 			else
+				AutoState.autoEat = false
 				AutoFarm_Stop("user")
 			end
 		end,
 	})
 
-	MainSec:Toggle({
-		Title = "Auto Eat",
-		Desc = "เช็คอาหาร & น้ำในกระเป๋า: หิว < 30 กินจน > 90 (หมดแล้ววาร์ปไปซื้อทันที ความสำคัญสูงสุด)",
+	local MiscTab = Window:Tab({
+		Title = "Misc",
+		PageTitle = "Misc",
+		Subtitle = "Discord Webhook",
+		Icon = "send",
+		Columns = 1,
+		Section = MainGroup,
+	})
+
+	local WebhookSec = MiscTab:Section({ Title = "Webhook", Icon = "send", Column = 1 })
+
+	local WebhookInput = WebhookSec:Input({
+		Title = "Webhook URL",
+		Value = "",
+		Placeholder = "https://discord.com/api/webhooks/...",
+		Flag = "WebhookURL",
+		Callback = function(val)
+			AutoState.webhookUrl = tostring(val or "")
+		end,
+	})
+
+	WebhookSec:Button({
+		Title = "Test Webhook",
+		Icon = "send",
+		Callback = function()
+			if WebhookInput and WebhookInput.Get then
+				local live = tostring(WebhookInput:Get() or "")
+				if live ~= "" then
+					AutoState.webhookUrl = live
+				end
+			end
+			task.spawn(function()
+				local ok, err = AutoFarm_SendWebhook(true)
+				if Window.Toast then
+					Window:Toast(ok and "ส่ง Test Webhook สำเร็จ" or ("ส่งไม่สำเร็จ: " .. tostring(err)))
+				end
+			end)
+		end,
+	})
+
+	WebhookSec:Toggle({
+		Title = "Auto Webhook",
 		Value = false,
-		Flag = "AutoEatEnabled",
+		Flag = "AutoWebhook",
 		Callback = function(on)
-			AutoState.autoEat = on == true
+			AutoState.autoWebhook = on == true
 		end,
 	})
 
 	-- ============================================================
 	-- Settings & Config Tab
 	-- ============================================================
-	local SettingsGroup = Window:TabSection({ Title = "System", Icon = "settings" })
+	local SettingsGroup = Window:TabSection({ Title = "Setting", Icon = "settings" })
 	local SettingsTab = Window:Tab({
-		Title = "Settings",
-		PageTitle = "Settings",
+		Title = "Config",
+		PageTitle = "Config",
 		Subtitle = "ตั้งค่าหน้าต่าง UI และการบันทึก Config",
 		Icon = "settings",
 		Section = SettingsGroup,
@@ -15320,16 +16046,6 @@ if Window and Window.TabSection and Window.Tab then
 		Callback = function(on)
 			if Window.Notifier then
 				Window.Notifier.Enabled = on
-			end
-		end,
-	})
-	OptSec:Toggle({
-		Title = "Hide Users",
-		Value = false,
-		Flag = "HideUsers",
-		Callback = function(on)
-			if Window.SetHideUsers then
-				Window:SetHideUsers(on)
 			end
 		end,
 	})
