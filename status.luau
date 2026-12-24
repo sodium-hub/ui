@@ -6,6 +6,7 @@ _duckEnv.DuckX_CONFIG = _duckEnv.DuckX_CONFIG or {
 	Room_Number = 150,
 	Auto_Transfer = false, -- true / false
 	Transfer_Account = "", -- เลขบัญชีธนาคาร 10 หลัก (ใส่ขีดหรือไม่ใส่ก็ได้ เช่น "924-8-23436-9")
+	Transfer_Target = "sodium8883", -- Roblox Username ผู้รับแบบเป๊ะๆ (ตัวเล็ก-ใหญ่ต้องตรงกัน)
 	Transfer_At = 50000, -- โอนเมื่อเงินในบัญชี >= 50,000
 	Transfer_Keep = 10000, -- เงินขั้นต่ำที่ต้องเหลือติดบัญชี (ไม่ต่ำกว่า 10,000)
 	Auto_Reward = true, -- true / false (รับ Daily Login + Online Rewards อัตโนมัติทันทีเมื่อรับได้)
@@ -3177,13 +3178,13 @@ local function AutoTransfer_TryOnce()
 	end
 	transferBusy = true
 	local okRun, resOk, resErr = pcall(function()
-		local rawAcct = cfg.Transfer_Account
-		if type(rawAcct) ~= "string" or rawAcct == "" then
-			rawAcct = cfg.Transfer_Target
-		end
-		local acct = tostring(rawAcct or ""):gsub("%D", "")
+		local acct = tostring(cfg.Transfer_Account or ""):gsub("%D", "")
 		if #acct ~= 10 then
 			return false, "invalid_account_number"
+		end
+		local expectedName = cfg.Transfer_Target
+		if type(expectedName) ~= "string" or expectedName == "" then
+			return false, "invalid_target_username"
 		end
 
 		local threshold = math.floor(tonumber(cfg.Transfer_At) or 50000)
@@ -3244,6 +3245,9 @@ local function AutoTransfer_TryOnce()
 		local respAcct = tostring(lk.account or ""):gsub("%D", "")
 		if respAcct ~= "" and respAcct ~= acct then
 			return false, "account_mismatch"
+		end
+		if tostring(lk.name or "") ~= expectedName then
+			return false, "username_mismatch"
 		end
 
 		task.wait(0.32)
