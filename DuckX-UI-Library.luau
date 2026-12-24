@@ -13147,10 +13147,10 @@ __MODULES["src/init"] = function()
 				return hui
 			end
 		end
-		local okCore, hasCore = pcall(function()
-			return CoreGui.Name
+		local okCore = pcall(function()
+			return CoreGui:GetChildren()
 		end)
-		if okCore and hasCore then
+		if okCore then
 			return CoreGui
 		end
 		local lp = Players.LocalPlayer
@@ -13326,10 +13326,15 @@ __MODULES["src/init"] = function()
 
 		for _, root in ipairs(roots) do
 			if typeof(root) == "Instance" then
-				for _, child in ipairs(root:GetChildren()) do
-					if child:IsA("ScreenGui") and child.Name == guiName then
+				local ok, children = pcall(function()
+					return root:GetChildren()
+				end)
+				if ok and type(children) == "table" then
+					for _, child in ipairs(children) do
 						pcall(function()
-							child:Destroy()
+							if child:IsA("ScreenGui") and child.Name == guiName then
+								child:Destroy()
+							end
 						end)
 					end
 				end
