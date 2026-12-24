@@ -12913,17 +12913,29 @@ local DuckXUI = (function()
 			ScreenGui = nil,
 		}
 
+		local function canParentGuiTo(target)
+			if typeof(target) ~= "Instance" then
+				return false
+			end
+			local ok = pcall(function()
+				local probe = Instance.new("ScreenGui")
+				probe.Name = "_DuckXProbe"
+				probe.Parent = target
+				local child = Instance.new("Frame")
+				child.Parent = probe
+				probe:Destroy()
+			end)
+			return ok
+		end
+
 		local function resolveGuiParent()
 			if type(gethui) == "function" then
 				local ok, hui = pcall(gethui)
-				if ok and typeof(hui) == "Instance" then
+				if ok and canParentGuiTo(hui) then
 					return hui
 				end
 			end
-			local okCore, hasCore = pcall(function()
-				return CoreGui.Name
-			end)
-			if okCore and hasCore then
+			if canParentGuiTo(CoreGui) then
 				return CoreGui
 			end
 			local lp = Players.LocalPlayer
