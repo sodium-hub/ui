@@ -4,6 +4,10 @@ local _duckEnv = (type(getgenv) == "function" and getgenv()) or _G
 _duckEnv.DuckX_CONFIG = _duckEnv.DuckX_CONFIG or {
 	room_type = {"Roleplay"}, -- Training / Roleplay
 	Room_Number = 150,
+	Auto_Transfer = false, -- true / false
+	Transfer_Target = "", -- Roblox Username แบบเป๊ะๆ (ตัวเล็ก-ใหญ่ต้องตรงกัน)
+	Transfer_At = 50000, -- โอนเมื่อเงินในบัญชี >= 50,000
+	Transfer_Keep = 10000, -- เงินขั้นต่ำที่ต้องเหลือติดบัญชี (ไม่ต่ำกว่า 10,000)
 }
 
 local function DuckX_AutoJoinConfiguredRoom()
@@ -3142,32 +3146,40 @@ end
 InitCoordListeners()
 
 -- ============================================================
--- 7B. AUTO TRANSFER (EXACT BANK CHECK + KEEP >= 10,000)
+-- 7B. AUTO TRANSFER (CONFIG-DRIVEN, EXACT USERNAME + KEEP >= 10,000)
 -- ============================================================
 local TRANSFER_MIN_KEEP = 10000
-local transferPlayerMap = {}
+local transferLiveByName = {}
 local transferBusy = false
-local transferSliderRef = nil
-local transferDropdownRef = nil
 
-local function AutoTransfer_BuildPlayerList()
-	local labels = {}
+local function AutoTransfer_RebuildLivePlayers()
 	local map = {}
 	for _, pl in ipairs(Players:GetPlayers()) do
-		if pl ~= LocalPlayer then
-			local label = string.format("%s (@%s)", pl.DisplayName, pl.Name)
-			map[label] = {
-				userId = pl.UserId,
-				name = pl.Name,
-				displayName = pl.DisplayName,
-				label = label,
-			}
-			table.insert(labels, label)
+		if pl ~= LocalPlayer and type(pl.Name) == "string" then
+			map[pl.Name] = pl
 		end
 	end
-	table.sort(labels)
-	transferPlayerMap = map
-	return labels
+	transferLiveByName = map
+end
+
+local function AutoTransfer_FindExactTarget(targetName)
+	if type(targetName) ~= "string" or targetName == "" then
+		return nil
+	end
+	if targetName == LocalPlayer.Name then
+		return nil
+	end
+	local pl = transferLiveByName[targetName]
+	if pl and pl.Parent == Players and pl.Name == targetName then
+		return pl
+	end
+	for _, candidate in ipairs(Players:GetPlayers()) do
+		if candidate ~= LocalPlayer and candidate.Name == targetName then
+			transferLiveByName[candidate.Name] = candidate
+			return candidate
+		end
+	end
+	return nil
 end
 
 local function AutoTransfer_GetExactBank()
@@ -3186,7 +3198,8 @@ local function AutoTransfer_GetExactBank()
 end
 
 local function AutoTransfer_TryOnce()
-	if not (AutoState.autoTransfer and running) then
+	local cfg = _duckEnv and _duckEnv.DuckX_CONFIG
+	if not (running and type(cfg) == "table" and cfg.Auto_Transfer == true) then
 		return false, "disabled"
 	end
 	if transferBusy then
@@ -3194,30 +3207,16 @@ local function AutoTransfer_TryOnce()
 	end
 	transferBusy = true
 	local okRun, resOk, resErr = pcall(function()
-		if transferDropdownRef and transferDropdownRef.Get then
-			local liveLbl = transferDropdownRef:Get()
-			if type(liveLbl) == "string" and transferPlayerMap[liveLbl] then
-				AutoState.transferTarget = transferPlayerMap[liveLbl]
-			end
-		end
-		if transferSliderRef and transferSliderRef.Get then
-			local liveAmt = tonumber(transferSliderRef:Get())
-			if liveAmt then
-				AutoState.transferAmount = math.floor(liveAmt)
-			end
+		local targetName = cfg.Transfer_Target
+		local targetPlayer = AutoTransfer_FindExactTarget(targetName)
+		if not targetPlayer then
+			return false, "target_not_in_server"
 		end
 
-		local target = AutoState.transferTarget
-		if type(target) ~= "table" or not target.userId then
-			return false, "no_target"
-		end
-		if not Players:GetPlayerByUserId(target.userId) then
-			return false, "target_left"
-		end
-
-		local threshold = math.floor(tonumber(AutoState.transferAmount) or 0)
-		if threshold < 0 then
-			return false, "invalid_threshold"
+		local threshold = math.floor(tonumber(cfg.Transfer_At) or 50000)
+		local minKeep = math.max(TRANSFER_MIN_KEEP, math.floor(tonumber(cfg.Transfer_Keep) or TRANSFER_MIN_KEEP))
+		if threshold < minKeep then
+			threshold = minKeep
 		end
 
 		local phoneCfg = safeRequire(Shared and Shared:FindFirstChild("Phone") and Shared.Phone:FindFirstChild("PhoneConfig"))
@@ -3233,16 +3232,20 @@ local function AutoTransfer_TryOnce()
 			return false, bankErr
 		end
 
-		-- Trigger only when bank > slider threshold, then transfer all excess keeping exactly 10,000 in bank
-		if bank <= threshold or bank <= TRANSFER_MIN_KEEP then
+		-- Trigger when bank >= threshold (e.g. 50,000), keeping at least 10,000 in bank
+		if bank < threshold or bank <= minKeep then
 			return false, "below_threshold_or_10k"
 		end
 
 		local feePct = (bankCfg and tonumber(bankCfg.TransferFeePercent)) or 0
-		local rawExcess = bank - TRANSFER_MIN_KEEP
+		local rawExcess = bank - minKeep
 		local amount = (feePct <= 0) and rawExcess or math.floor(rawExcess / (1 + feePct / 100))
 		amount = math.min(amount, maxPerTx)
-		local fee = feePct <= 0 and 0 or math.ceil(amount * feePct / 100)
+		local fee = (feePct <= 0) and 0 or math.ceil(amount * feePct / 100)
+		while amount > 0 and (bank - amount - fee) < minKeep do
+			amount = amount - 1
+			fee = (feePct <= 0) and 0 or math.ceil(amount * feePct / 100)
+		end
 		if amount < 1 or (bank - amount - fee) < TRANSFER_MIN_KEEP then
 			return false, "insufficient_keep_10k"
 		end
@@ -3255,20 +3258,28 @@ local function AutoTransfer_TryOnce()
 
 		-- Respect PhoneConfig.RemoteCallMinInterval (0.25s) between BankRequest calls
 		task.wait(0.32)
-		if not (AutoState.autoTransfer and running) then
+		if not (running and type(_duckEnv.DuckX_CONFIG) == "table" and _duckEnv.DuckX_CONFIG.Auto_Transfer == true) then
 			return false, "disabled"
 		end
+		targetPlayer = AutoTransfer_FindExactTarget(targetName)
+		if not targetPlayer then
+			return false, "target_left"
+		end
 
+		local targetUid = targetPlayer.UserId
 		local okLk, lk = pcall(function()
-			return bankReq:InvokeServer("lookup", "user", tostring(target.userId))
+			return bankReq:InvokeServer("lookup", "user", tostring(targetUid))
 		end)
-		if not (okLk and type(lk) == "table" and lk.found == true and lk.token and lk.userId) then
+		if not (okLk and type(lk) == "table" and lk.found == true and lk.token and tonumber(lk.userId) == targetUid) then
 			return false, "lookup_failed"
 		end
 
 		task.wait(0.32)
-		if not (AutoState.autoTransfer and running) then
+		if not (running and type(_duckEnv.DuckX_CONFIG) == "table" and _duckEnv.DuckX_CONFIG.Auto_Transfer == true) then
 			return false, "disabled"
+		end
+		if not AutoTransfer_FindExactTarget(targetName) then
+			return false, "target_left"
 		end
 
 		AutoState.lastTransferAt = os.clock()
@@ -3277,9 +3288,9 @@ local function AutoTransfer_TryOnce()
 		end)
 		if okTx and type(tx) == "table" and tx.ok == true then
 			if Window and Window.Toast then
-				Window:Toast(("โอน $%s ให้ @%s สำเร็จ"):format(AutoFarm_FormatNumber(amount), tostring(target.name)))
+				Window:Toast(("โอน $%s ให้ @%s สำเร็จ (เหลือ $%s)"):format(AutoFarm_FormatNumber(amount), targetName, AutoFarm_FormatNumber(bank - amount - fee)))
 			elseif DuckXUI and DuckXUI.Toast then
-				DuckXUI:Toast(("โอน $%s ให้ @%s สำเร็จ"):format(AutoFarm_FormatNumber(amount), tostring(target.name)))
+				DuckXUI:Toast(("โอน $%s ให้ @%s สำเร็จ (เหลือ $%s)"):format(AutoFarm_FormatNumber(amount), targetName, AutoFarm_FormatNumber(bank - amount - fee)))
 			end
 			return true, nil
 		end
@@ -3292,6 +3303,22 @@ local function AutoTransfer_TryOnce()
 	end
 	return resOk, resErr
 end
+
+AutoTransfer_RebuildLivePlayers()
+table.insert(connections, Players.PlayerAdded:Connect(function(pl)
+	if pl ~= LocalPlayer and type(pl.Name) == "string" then
+		transferLiveByName[pl.Name] = pl
+		local cfg = _duckEnv and _duckEnv.DuckX_CONFIG
+		if running and type(cfg) == "table" and cfg.Auto_Transfer == true and pl.Name == cfg.Transfer_Target then
+			task.spawn(AutoTransfer_TryOnce)
+		end
+	end
+end))
+table.insert(connections, Players.PlayerRemoving:Connect(function(pl)
+	if type(pl.Name) == "string" and transferLiveByName[pl.Name] == pl then
+		transferLiveByName[pl.Name] = nil
+	end
+end))
 
 -- ============================================================
 -- 8. DUCK X UI INTEGRATION
@@ -3372,72 +3399,6 @@ if Window and Window.TabSection and Window.Tab then
 			else
 				AutoState.autoEat = false
 				AutoFarm_Stop("user")
-			end
-		end,
-	})
-
-	local TransferSec = GeneralTab:Section({ Title = "Auto Transfer", Column = 1 })
-
-	local SelectPlayerDD = TransferSec:Dropdown({
-		Title = "Select Player",
-		Values = AutoTransfer_BuildPlayerList(),
-		Value = nil,
-		Clearable = true,
-		AllowNone = true,
-		SearchBar = true,
-		Flag = "AutoTransferPlayer",
-		Callback = function(val)
-			if type(val) == "string" and transferPlayerMap[val] then
-				AutoState.transferTarget = transferPlayerMap[val]
-			else
-				AutoState.transferTarget = nil
-			end
-		end,
-	})
-	transferDropdownRef = SelectPlayerDD
-
-	local function refreshTransferPlayers()
-		local prevLabel = AutoState.transferTarget and AutoState.transferTarget.label
-		local labels = AutoTransfer_BuildPlayerList()
-		if SelectPlayerDD and SelectPlayerDD.Refresh then
-			SelectPlayerDD:Refresh(labels)
-		end
-		if prevLabel and not transferPlayerMap[prevLabel] then
-			AutoState.transferTarget = nil
-			if SelectPlayerDD and SelectPlayerDD.Set then
-				SelectPlayerDD:Set(nil, true)
-			end
-		end
-	end
-
-	table.insert(connections, Players.PlayerAdded:Connect(function()
-		task.defer(refreshTransferPlayers)
-	end))
-	table.insert(connections, Players.PlayerRemoving:Connect(function()
-		task.defer(refreshTransferPlayers)
-	end))
-
-	transferSliderRef = TransferSec:Slider({
-		Title = "Amount Money",
-		Min = 1000,
-		Max = 1000000,
-		Default = 50000,
-		Step = 1000,
-		Unit = "$",
-		Flag = "AutoTransferAmount",
-		Callback = function(val)
-			AutoState.transferAmount = math.floor(tonumber(val) or 0)
-		end,
-	})
-
-	TransferSec:Toggle({
-		Title = "Auto Transfer",
-		Value = false,
-		Flag = "AutoTransferEnabled",
-		Callback = function(on)
-			AutoState.autoTransfer = (on == true)
-			if AutoState.autoTransfer then
-				task.spawn(AutoTransfer_TryOnce)
 			end
 		end,
 	})
@@ -3575,10 +3536,11 @@ task.spawn(function()
 	end
 end)
 
--- Periodic Auto Transfer loop (exact bank check + keep >= 10k)
+-- Periodic Auto Transfer loop (Config-driven, exact username + keep >= 10k)
 task.spawn(function()
 	while running do
-		if AutoState.autoTransfer then
+		local cfg = _duckEnv and _duckEnv.DuckX_CONFIG
+		if type(cfg) == "table" and cfg.Auto_Transfer == true then
 			pcall(AutoTransfer_TryOnce)
 			task.wait(1.5)
 		else
