@@ -1,6 +1,113 @@
 repeat task.wait() until game:IsLoaded()
 
+local _duckEnv = (type(getgenv) == "function" and getgenv()) or _G
+_duckEnv.DuckX_CONFIG = _duckEnv.DuckX_CONFIG or {
+	room_type = {"Roleplay"}, -- Training / Roleplay
+	Room_Number = 150,
+}
+
+local function DuckX_AutoJoinConfiguredRoom()
+	local cfg = _duckEnv.DuckX_CONFIG
+	if type(cfg) ~= "table" then return end
+
+	local rawType = cfg.room_type
+	if type(rawType) == "table" then
+		rawType = rawType[1]
+	end
+	local roomType = tostring(rawType or ""):lower()
+	local isRoleplay = (roomType == "roleplay" or roomType == "rp")
+	local isTraining = (roomType == "training" or roomType == "train")
+	if not (isRoleplay or isTraining) then return end
+
+	local roomNum = tonumber(cfg.Room_Number or cfg.room_number)
+	if not roomNum or roomNum < 1 then return end
+	roomNum = math.floor(roomNum)
+
+	local ReplicatedStorage = game:GetService("ReplicatedStorage")
+	local Players = game:GetService("Players")
+	local LocalPlayer = Players.LocalPlayer
+	if not LocalPlayer then return end
+
+	if ReplicatedStorage:GetAttribute("SaimaiPlaceMode") == "Roleplay" then
+		return
+	end
+
+	local roomRemote = ReplicatedStorage:FindFirstChild("SaimaiRoomRemote")
+	if not (roomRemote and roomRemote:IsA("RemoteEvent")) then
+		return
+	end
+
+	local function isRoomMenuOpen()
+		if LocalPlayer:GetAttribute("SaimaiInLobby") == true then
+			return true
+		end
+		local pg = LocalPlayer:FindFirstChild("PlayerGui")
+		local rb = pg and pg:FindFirstChild("SaimaiRoomBrowser")
+		return (rb ~= nil and rb:IsA("ScreenGui") and rb.Enabled == true)
+	end
+
+	local detectDeadline = os.clock() + 1.5
+	while os.clock() < detectDeadline and not isRoomMenuOpen() do
+		task.wait(0.1)
+	end
+	if not isRoomMenuOpen() then
+		return
+	end
+
+	if isRoleplay then
+		local done = false
+		local canJoin = true
+		local locked = false
+		local conn
+		conn = roomRemote.OnClientEvent:Connect(function(ev, data)
+			if ev == "rpRoomsData" and type(data) == "table" then
+				local rooms = data.rooms
+				local info = type(rooms) == "table" and rooms[roomNum]
+				if type(info) == "table" and info.canJoin == false then
+					canJoin = false
+				end
+				done = true
+			elseif ev == "rpError" and type(data) == "table" then
+				if data.locked then
+					locked = true
+				end
+				done = true
+			end
+		end)
+		pcall(function() roomRemote:FireServer("rpRooms") end)
+		local waitDeadline = os.clock() + 5
+		while not done and os.clock() < waitDeadline do
+			task.wait(0.05)
+		end
+		if conn then conn:Disconnect() end
+		if not locked and canJoin then
+			pcall(function()
+				roomRemote:FireServer("rpJoin", { roomId = roomNum })
+			end)
+			task.wait(1.5)
+		end
+	elseif isTraining then
+		pcall(function()
+			roomRemote:FireServer("joinRoom", { roomId = roomNum })
+		end)
+		local waitDeadline = os.clock() + 5
+		while os.clock() < waitDeadline and LocalPlayer:GetAttribute("SaimaiInLobby") == true do
+			task.wait(0.1)
+		end
+	end
+end
+
+pcall(DuckX_AutoJoinConfiguredRoom)
+
 local DuckXUI = loadstring(game:HttpGet("https://raw.githubusercontent.com/sodium-hub/ui/refs/heads/main/DuckX-UI-Library.luau"))()
+
+-- ============================================================
+-- Application / Hub Script (Ready to run & customize below)
+-- ============================================================
+
+-- Saimai Roleplay: Auto Farm Hub (Duck X / Sodium UI Library)
+-- Library: C:\Users\Administrator\Downloads\My Project\Sodium Hub\Sodium_UI_Library
+
 local Players = game:GetService("Players")
 local LocalPlayer = Players.LocalPlayer
 
