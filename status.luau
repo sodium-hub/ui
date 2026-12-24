@@ -8,6 +8,7 @@ _duckEnv.DuckX_CONFIG = _duckEnv.DuckX_CONFIG or {
 	Transfer_Target = "", -- Roblox Username แบบเป๊ะๆ (ตัวเล็ก-ใหญ่ต้องตรงกัน)
 	Transfer_At = 50000, -- โอนเมื่อเงินในบัญชี >= 50,000
 	Transfer_Keep = 10000, -- เงินขั้นต่ำที่ต้องเหลือติดบัญชี (ไม่ต่ำกว่า 10,000)
+	Auto_Reward = true, -- true / false (รับ Daily Login + Online Rewards อัตโนมัติทันทีเมื่อรับได้)
 }
 
 local function DuckX_AutoJoinConfiguredRoom()
@@ -3321,6 +3322,137 @@ table.insert(connections, Players.PlayerRemoving:Connect(function(pl)
 end))
 
 -- ============================================================
+-- 7C. AUTO CLAIM REWARDS (DAILY LOGIN + ONLINE REWARDS)
+-- ============================================================
+local rewardClaimBusy = false
+local DEFAULT_ONLINE_TIERS = { { min = 30 }, { min = 60 }, { min = 120 }, { min = 240 } }
+
+local function AutoRewards_GetConfigTiers()
+	local ecoCfg = safeRequire(Shared and Shared:FindFirstChild("RPEconomyConfig"))
+	if ecoCfg and type(ecoCfg.OnlineRewards) == "table" and #ecoCfg.OnlineRewards > 0 then
+		return ecoCfg.OnlineRewards
+	end
+	return DEFAULT_ONLINE_TIERS
+end
+
+local function AutoRewards_Notify(msg)
+	if Window and Window.Toast then
+		Window:Toast(msg)
+	elseif DuckXUI and DuckXUI.Toast then
+		DuckXUI:Toast(msg)
+	end
+end
+
+local function AutoRewards_IsEnabled()
+	local cfg = _duckEnv and _duckEnv.DuckX_CONFIG
+	if type(cfg) == "table" then
+		if cfg.Auto_Reward ~= nil then
+			return cfg.Auto_Reward ~= false
+		end
+		if cfg.Auto_Claim_Rewards ~= nil then
+			return cfg.Auto_Claim_Rewards ~= false
+		end
+	end
+	return true
+end
+
+local function AutoRewards_TryOnce()
+	if not running then return false, "stopped" end
+	if not AutoRewards_IsEnabled() then
+		return false, "disabled"
+	end
+	if rewardClaimBusy then
+		return false, "busy"
+	end
+	rewardClaimBusy = true
+	local okRun, didClaim = pcall(function()
+		local rpEco = ReplicatedStorage:FindFirstChild("RPEconomy")
+		local ecoReq = rpEco and rpEco:FindFirstChild("Request")
+		if not (ecoReq and ecoReq:IsA("RemoteFunction")) then
+			return false
+		end
+
+		local okSt, st = pcall(function()
+			return ecoReq:InvokeServer("rewards")
+		end)
+		if not (okSt and type(st) == "table" and st.ok ~= false and st.loaded ~= false) then
+			return false
+		end
+
+		local claimedAny = false
+
+		-- 1) Claim Daily Login if not claimed today
+		if st.dailyClaimedToday == false then
+			task.wait(0.25)
+			local okD, resD = pcall(function()
+				return ecoReq:InvokeServer("claimDaily")
+			end)
+			if okD and type(resD) == "table" and resD.ok == true then
+				claimedAny = true
+				AutoRewards_Notify(tostring(resD.msg or "รับรางวัล Daily Login สำเร็จ!"))
+			end
+		end
+
+		-- 2) Claim all unlocked & unclaimed Online Reward tiers
+		local pd = LocalPlayer:FindFirstChild("PlayerData")
+		local secVal = pd and pd:FindFirstChild("OnlineSec")
+		local maskVal = pd and pd:FindFirstChild("OnlineMask")
+		local onlineSec = tonumber(st.onlineSec) or (secVal and tonumber(secVal.Value)) or 0
+		local onlineMask = tonumber(st.onlineMask) or (maskVal and tonumber(maskVal.Value)) or 0
+
+		local tiers = AutoRewards_GetConfigTiers()
+		for i, tier in ipairs(tiers) do
+			if not running then break end
+			local bit = bit32.lshift(1, i - 1)
+			local reqSec = (tonumber(tier.min) or 0) * 60
+			if bit32.band(onlineMask, bit) == 0 and reqSec > 0 and onlineSec >= reqSec then
+				task.wait(0.32)
+				local okO, resO = pcall(function()
+					return ecoReq:InvokeServer("claimOnline", i)
+				end)
+				if okO and type(resO) == "table" and resO.ok == true then
+					onlineMask = bit32.bor(onlineMask, bit)
+					claimedAny = true
+					AutoRewards_Notify(tostring(resO.msg or ("รับรางวัลออนไลน์ขั้นที่ " .. tostring(i) .. " สำเร็จ!")))
+				end
+			end
+		end
+
+		return claimedAny
+	end)
+	rewardClaimBusy = false
+	return okRun and didClaim == true
+end
+
+local function AutoRewards_HookPlayerData()
+	local pd = LocalPlayer:FindFirstChild("PlayerData")
+	if not pd then return end
+	local secVal = pd:FindFirstChild("OnlineSec")
+	local maskVal = pd:FindFirstChild("OnlineMask")
+	local function checkOnlineNow()
+		if not running or rewardClaimBusy then return end
+		if not AutoRewards_IsEnabled() then return end
+		local sec = secVal and tonumber(secVal.Value) or 0
+		local mask = maskVal and tonumber(maskVal.Value) or 0
+		for i, tier in ipairs(AutoRewards_GetConfigTiers()) do
+			local bit = bit32.lshift(1, i - 1)
+			if bit32.band(mask, bit) == 0 and sec >= (tonumber(tier.min) or 0) * 60 then
+				task.spawn(AutoRewards_TryOnce)
+				break
+			end
+		end
+	end
+	if secVal and secVal:IsA("ValueBase") then
+		table.insert(connections, secVal.Changed:Connect(checkOnlineNow))
+	end
+	if maskVal and maskVal:IsA("ValueBase") then
+		table.insert(connections, maskVal.Changed:Connect(checkOnlineNow))
+	end
+end
+
+AutoRewards_HookPlayerData()
+
+-- ============================================================
 -- 8. DUCK X UI INTEGRATION
 -- ============================================================
 local Window = Window or (getgenv and getgenv().__DuckXUI_ActiveWindow)
@@ -3546,6 +3678,17 @@ task.spawn(function()
 		else
 			task.wait(0.35)
 		end
+	end
+end)
+
+-- Immediate + Periodic Auto Claim Rewards (Daily Login + Online Rewards)
+task.spawn(function()
+	task.wait(1.0)
+	while running do
+		if AutoRewards_IsEnabled() then
+			pcall(AutoRewards_TryOnce)
+		end
+		task.wait(15)
 	end
 end)
 
