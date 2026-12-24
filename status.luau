@@ -1660,6 +1660,34 @@ local function AutoFarm_ProcessOnce()
 	return AutoState.processDone
 end
 
+local function FarmSell_InvokeWithConfirm(action, arg1, arg2)
+	local ok, res
+	for _ = 1, 3 do
+		task.wait(0.35)
+		ok, res = pcall(function()
+			return FarmSellRemote:InvokeServer(action, arg1, arg2)
+		end)
+		if ok and type(res) == "table" and (res.ok == true or type(res.quote) == "table") then
+			break
+		end
+		if not (ok and type(res) == "table" and tostring(res.msg or ""):find("ช้าลง")) then
+			break
+		end
+		task.wait(0.2)
+	end
+	for _ = 1, 3 do
+		if not (ok and type(res) == "table" and type(res.quote) == "table" and type(res.quote.token) == "string") then
+			break
+		end
+		local token = res.quote.token
+		task.wait(0.35)
+		ok, res = pcall(function()
+			return FarmSellRemote:InvokeServer(action, arg1, arg2, token)
+		end)
+	end
+	return ok, res
+end
+
 local function AutoFarm_SellOres()
 	if not AutoFarm_WaitReady(10) then
 		return false
@@ -1704,34 +1732,26 @@ local function AutoFarm_SellOres()
 				end
 
 				if sellAmt > 0 then
-					pcall(function()
-						FarmSellRemote:InvokeServer("sell", id, sellAmt)
-					end)
+					FarmSell_InvokeWithConfirm("sell", id, sellAmt)
 					task.wait(0.05)
 				end
 			end
 		end
 	else
-		local okAll, sellAllRes = pcall(function()
-			return FarmSellRemote:InvokeServer("sellAll", "ore")
-		end)
+		local okAll, sellAllRes = FarmSell_InvokeWithConfirm("sellAll", "ore")
 
 		-- Fallback: sell any remaining ore items individually
 		if okAll and type(sellAllRes) == "table" and sellAllRes.state and type(sellAllRes.state.items) == "table" then
 			for _, item in ipairs(sellAllRes.state.items) do
 				if item.cat == "ore" and (tonumber(item.owned) or 0) > 0 then
-					pcall(function()
-						FarmSellRemote:InvokeServer("sell", item.id, "all")
-					end)
+					FarmSell_InvokeWithConfirm("sell", item.id, "all")
 					task.wait(0.05)
 				end
 			end
 		elseif not (okAll and type(sellAllRes) == "table" and sellAllRes.ok) then
 			for _, id in ipairs(ORE_IDS) do
 				if AutoFarm_Count(id) > 0 then
-					pcall(function()
-						FarmSellRemote:InvokeServer("sell", id, "all")
-					end)
+					FarmSell_InvokeWithConfirm("sell", id, "all")
 					task.wait(0.05)
 				end
 			end
@@ -2502,7 +2522,7 @@ local function closeVendingUI(VendingReq)
 	end
 	local vGui = LocalPlayer.PlayerGui:FindFirstChild("SaimaiVendingGui")
 	if vGui then pcall(function() vGui.Enabled = false end) end
-	LocalPlayer:SetAttribute("SaimaiVendingOpen", false)
+	LocalPlayer:SetAttribute("SaimaiVendingOpen", nil)
 	local blur = game:GetService("Lighting"):FindFirstChild("SaimaiVendingBlur")
 	if blur then pcall(function() blur:Destroy() end) end
 end
@@ -2551,10 +2571,12 @@ local function openNearestVending(VendingReq, bypassOpts, minCost)
 
 	local cash = AutoFarm_GetCash()
 	local bank = 0
+	local receipt = false
 	local okSt, vSt = pcall(function() return VendingReq:InvokeServer("state") end)
 	if okSt and type(vSt) == "table" then
 		if type(vSt.cash) == "number" then cash = vSt.cash end
 		if type(vSt.bank) == "number" then bank = vSt.bank end
+		if type(vSt.receipt) == "string" then receipt = vSt.receipt end
 	end
 
 	local req = tonumber(minCost) or 1
@@ -2568,7 +2590,7 @@ local function openNearestVending(VendingReq, bypassOpts, minCost)
 	else
 		account, balance = "cash", cash
 	end
-	return true, account, balance
+	return true, account, balance, receipt
 end
 
 local function AutoFarm_EnsureFishGear()
@@ -2599,7 +2621,7 @@ local function AutoFarm_EnsureFishGear()
 
 	AutoState.phase = "BUY_FISH_GEAR"
 	local minCost = (not hasRod and 500 or 0) + (baitCount <= 0 and 20 or 0)
-	local okOpen, accountOrErr, balance = openNearestVending(VendingReq, { requireEnabled = true }, math.max(20, minCost))
+	local okOpen, accountOrErr, balance, receipt = openNearestVending(VendingReq, { requireEnabled = true }, math.max(20, minCost))
 	if not okOpen then
 		closeVendingUI(VendingReq)
 		return false, tostring(accountOrErr)
@@ -2647,8 +2669,11 @@ local function AutoFarm_EnsureFishGear()
 		end
 		if #cart == 0 then break end
 		local okBuy, resBuy = pcall(function()
-			return VendingReq:InvokeServer("buy", cart, account, false)
+			return VendingReq:InvokeServer("buy", cart, account, receipt)
 		end)
+		if type(resBuy) == "table" and type(resBuy.receipt) == "string" then
+			receipt = resBuy.receipt
+		end
 		if not (okBuy and type(resBuy) == "table" and resBuy.ok) then
 			if firstRound then
 				closeVendingUI(VendingReq)
@@ -2682,10 +2707,10 @@ local function AutoFarm_SellFish()
 		task.wait(0.25)
 	end
 	if not openOk then return false end
-	pcall(function() FarmSellRemote:InvokeServer("sellAll", "fish") end)
+	FarmSell_InvokeWithConfirm("sellAll", "fish")
 	for _, id in ipairs(FISH_IDS) do
 		if AutoFarm_Count(id) > 0 then
-			pcall(function() FarmSellRemote:InvokeServer("sell", id, "all") end)
+			FarmSell_InvokeWithConfirm("sell", id, "all")
 			task.wait(0.05)
 		end
 	end
@@ -2710,7 +2735,7 @@ local function AutoFarm_BuyCokeFromVending()
 	local VendingReq = VendingFolder and VendingFolder:FindFirstChild("Request")
 	if not VendingReq then return false, "no_vending_remote" end
 
-	local okOpen, accountOrErr, balance = openNearestVending(VendingReq, { requireEnabled = true }, COKE_PRICE)
+	local okOpen, accountOrErr, balance, receipt = openNearestVending(VendingReq, { requireEnabled = true }, COKE_PRICE)
 	if not okOpen then
 		closeVendingUI(VendingReq)
 		return false, tostring(accountOrErr)
@@ -2734,7 +2759,7 @@ local function AutoFarm_BuyCokeFromVending()
 	end
 
 	local okBuy, resBuy = pcall(function()
-		return VendingReq:InvokeServer("buy", { { id = "Coke", qty = qty } }, account, false)
+		return VendingReq:InvokeServer("buy", { { id = "Coke", qty = qty } }, account, receipt)
 	end)
 	closeVendingUI(VendingReq)
 	task.wait(0.05)
