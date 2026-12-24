@@ -5,78 +5,11 @@ _duckEnv.DuckX_CONFIG = _duckEnv.DuckX_CONFIG or {
 	room_type = {"Roleplay"}, -- Training / Roleplay
 	Room_Number = 150,
 	Auto_Transfer = false, -- true / false
-	Auto_Transfer_Hop = true, -- ย้ายเซิร์ฟไปค้นหาเป้าหมายอัตโนมัติแล้วโอน จากนั้นกลับ Room_Number เดิม
-	Transfer_Target = "", -- Roblox Username แบบเป๊ะๆ (ตัวเล็ก-ใหญ่ต้องตรงกัน)
+	Transfer_Account = "", -- เลขบัญชีธนาคาร 10 หลัก (ใส่ขีดหรือไม่ใส่ก็ได้ เช่น "924-8-23436-9")
 	Transfer_At = 50000, -- โอนเมื่อเงินในบัญชี >= 50,000
 	Transfer_Keep = 10000, -- เงินขั้นต่ำที่ต้องเหลือติดบัญชี (ไม่ต่ำกว่า 10,000)
 	Auto_Reward = true, -- true / false (รับ Daily Login + Online Rewards อัตโนมัติทันทีเมื่อรับได้)
 }
-
-local DUCKX_HOP_FILE = "DuckX_TransferHop.json"
-local DUCKX_TRAINING_PLACE_ID = 94073499984480
-
-local function DuckX_ReadHopState()
-	if type(readfile) ~= "function" then return nil end
-	local ok, raw = pcall(readfile, DUCKX_HOP_FILE)
-	if not ok or type(raw) ~= "string" or raw == "" then return nil end
-	local okDec, tbl = pcall(function()
-		return game:GetService("HttpService"):JSONDecode(raw)
-	end)
-	if okDec and type(tbl) == "table" then
-		if tbl.startedAt and (os.time() - (tonumber(tbl.startedAt) or 0)) > 180 then
-			return nil
-		end
-		return tbl
-	end
-	return nil
-end
-
-local function DuckX_WriteHopState(tbl)
-	if type(writefile) ~= "function" then return end
-	pcall(function()
-		local json = game:GetService("HttpService"):JSONEncode(tbl or {})
-		writefile(DUCKX_HOP_FILE, json)
-	end)
-end
-
-local function DuckX_SerializeValue(v)
-	local t = type(v)
-	if t == "boolean" or t == "number" then
-		return tostring(v)
-	elseif t == "string" then
-		return string.format("%q", v)
-	elseif t == "table" then
-		local parts = {}
-		local isArr = (#v > 0)
-		if isArr then
-			for i = 1, #v do
-				table.insert(parts, DuckX_SerializeValue(v[i]))
-			end
-		else
-			for k, val in pairs(v) do
-				if type(k) == "string" and (type(val) == "string" or type(val) == "number" or type(val) == "boolean" or type(val) == "table") then
-					table.insert(parts, string.format("[%q] = %s", k, DuckX_SerializeValue(val)))
-				end
-			end
-		end
-		return "{" .. table.concat(parts, ", ") .. "}"
-	end
-	return "nil"
-end
-
-local function DuckX_QueueReexec()
-	if type(queue_on_teleport) ~= "function" then return end
-	local cfgLiteral = DuckX_SerializeValue(_duckEnv.DuckX_CONFIG or {})
-	local payload = "getgenv().DuckX_CONFIG = " .. cfgLiteral .. "\n"
-		.. "if type(readfile) == 'function' then\n"
-		.. "  local ok, src = pcall(readfile, 'Saimai Town.luau')\n"
-		.. "  if ok and type(src) == 'string' and #src > 0 then\n"
-		.. "    local fn = loadstring(src)\n"
-		.. "    if fn then fn() end\n"
-		.. "  end\n"
-		.. "end\n"
-	pcall(queue_on_teleport, payload)
-end
 
 local function DuckX_AutoJoinConfiguredRoom()
 	local cfg = _duckEnv.DuckX_CONFIG
@@ -126,96 +59,6 @@ local function DuckX_AutoJoinConfiguredRoom()
 		return
 	end
 
-	local hop = DuckX_ReadHopState()
-
-	-- Hop Phase: "search" -> query rpSearch for Transfer_Target, join their RP room
-	if hop and hop.phase == "search" and type(hop.target) == "string" and hop.target ~= "" then
-		local targetName = hop.target
-		local rpDone = false
-		local rpRoomsTbl = nil
-		local rpLocked = false
-		local searchDone = false
-		local matchedRoomId = nil
-
-		local conn
-		conn = roomRemote.OnClientEvent:Connect(function(ev, data)
-			if ev == "rpRoomsData" and type(data) == "table" then
-				rpRoomsTbl = data.rooms
-				rpDone = true
-			elseif ev == "rpError" and type(data) == "table" then
-				if data.locked then rpLocked = true end
-				rpDone = true
-			elseif ev == "rpSearchData" and type(data) == "table" then
-				if type(data.matches) == "table" then
-					local exactId, tagId
-					for _, m in ipairs(data.matches) do
-						if type(m) == "table" and m.id and type(m.name) == "string" then
-							if m.name == targetName then
-								exactId = tonumber(m.id)
-								break
-							elseif not tagId and m.name:find("@" .. targetName, 1, true) then
-								tagId = tonumber(m.id)
-							end
-						end
-					end
-					matchedRoomId = exactId or tagId
-				end
-				searchDone = true
-			end
-		end)
-
-		pcall(function() roomRemote:FireServer("rpRooms") end)
-		local dl1 = os.clock() + 5
-		while not rpDone and os.clock() < dl1 do
-			task.wait(0.05)
-		end
-
-		if not rpLocked then
-			pcall(function()
-				roomRemote:FireServer("rpSearch", { query = string.lower(targetName) })
-			end)
-			local dl2 = os.clock() + 5
-			while not searchDone and os.clock() < dl2 do
-				task.wait(0.05)
-			end
-		end
-		if conn then conn:Disconnect() end
-
-		local canJoinTarget = false
-		if matchedRoomId then
-			local info = type(rpRoomsTbl) == "table" and rpRoomsTbl[matchedRoomId]
-			canJoinTarget = (type(info) ~= "table") or (info.canJoin ~= false)
-		end
-
-		if matchedRoomId and canJoinTarget then
-			DuckX_WriteHopState({
-				phase = "transfer",
-				target = targetName,
-				returnRoom = tonumber(hop.returnRoom) or roomNum,
-				startedAt = os.time(),
-				cooldownUntil = os.time() + 45,
-			})
-			DuckX_QueueReexec()
-			pcall(function()
-				roomRemote:FireServer("rpJoin", { roomId = matchedRoomId })
-			end)
-			task.wait(2.5)
-			return
-		else
-			-- Target offline or room full -> cooldown and return to configured Room_Number
-			DuckX_WriteHopState({
-				phase = "none",
-				cooldownUntil = os.time() + 60,
-			})
-			-- Fall through to join configured Room_Number
-		end
-	elseif hop and hop.phase == "return" then
-		DuckX_WriteHopState({
-			phase = "none",
-			cooldownUntil = tonumber(hop.cooldownUntil) or (os.time() + 45),
-		})
-	end
-
 	if isRoleplay then
 		local done = false
 		local canJoin = true
@@ -243,7 +86,6 @@ local function DuckX_AutoJoinConfiguredRoom()
 		end
 		if conn then conn:Disconnect() end
 		if not locked and canJoin then
-			DuckX_QueueReexec()
 			pcall(function()
 				roomRemote:FireServer("rpJoin", { roomId = roomNum })
 			end)
@@ -3305,41 +3147,10 @@ end
 InitCoordListeners()
 
 -- ============================================================
--- 7B. AUTO TRANSFER (CONFIG-DRIVEN, EXACT USERNAME + KEEP >= 10,000)
+-- 7B. AUTO TRANSFER (CONFIG-DRIVEN, BY 10-DIGIT ACCOUNT + KEEP >= 10,000)
 -- ============================================================
 local TRANSFER_MIN_KEEP = 10000
-local transferLiveByName = {}
 local transferBusy = false
-
-local function AutoTransfer_RebuildLivePlayers()
-	local map = {}
-	for _, pl in ipairs(Players:GetPlayers()) do
-		if pl ~= LocalPlayer and type(pl.Name) == "string" then
-			map[pl.Name] = pl
-		end
-	end
-	transferLiveByName = map
-end
-
-local function AutoTransfer_FindExactTarget(targetName)
-	if type(targetName) ~= "string" or targetName == "" then
-		return nil
-	end
-	if targetName == LocalPlayer.Name then
-		return nil
-	end
-	local pl = transferLiveByName[targetName]
-	if pl and pl.Parent == Players and pl.Name == targetName then
-		return pl
-	end
-	for _, candidate in ipairs(Players:GetPlayers()) do
-		if candidate ~= LocalPlayer and candidate.Name == targetName then
-			transferLiveByName[candidate.Name] = candidate
-			return candidate
-		end
-	end
-	return nil
-end
 
 local function AutoTransfer_GetExactBank()
 	local phoneRemotes = ReplicatedStorage:FindFirstChild("PhoneRemotes")
@@ -3356,22 +3167,6 @@ local function AutoTransfer_GetExactBank()
 	return nil, "bank_not_ready"
 end
 
-local function AutoTransfer_StartHopToTraining(nextPhase, targetName, cooldownSec)
-	local cfg = _duckEnv and _duckEnv.DuckX_CONFIG
-	local returnRoom = (type(cfg) == "table" and tonumber(cfg.Room_Number or cfg.room_number)) or 150
-	DuckX_WriteHopState({
-		phase = nextPhase,
-		target = targetName,
-		returnRoom = math.floor(returnRoom),
-		startedAt = os.time(),
-		cooldownUntil = os.time() + (tonumber(cooldownSec) or 45),
-	})
-	DuckX_QueueReexec()
-	pcall(function()
-		game:GetService("TeleportService"):Teleport(DUCKX_TRAINING_PLACE_ID, LocalPlayer)
-	end)
-end
-
 local function AutoTransfer_TryOnce()
 	local cfg = _duckEnv and _duckEnv.DuckX_CONFIG
 	if not (running and type(cfg) == "table" and cfg.Auto_Transfer == true) then
@@ -3382,9 +3177,13 @@ local function AutoTransfer_TryOnce()
 	end
 	transferBusy = true
 	local okRun, resOk, resErr = pcall(function()
-		local targetName = cfg.Transfer_Target
-		if type(targetName) ~= "string" or targetName == "" or targetName == LocalPlayer.Name then
-			return false, "invalid_target"
+		local rawAcct = cfg.Transfer_Account
+		if type(rawAcct) ~= "string" or rawAcct == "" then
+			rawAcct = cfg.Transfer_Target
+		end
+		local acct = tostring(rawAcct or ""):gsub("%D", "")
+		if #acct ~= 10 then
+			return false, "invalid_account_number"
 		end
 
 		local threshold = math.floor(tonumber(cfg.Transfer_At) or 50000)
@@ -3411,19 +3210,6 @@ local function AutoTransfer_TryOnce()
 			return false, "below_threshold_or_10k"
 		end
 
-		local targetPlayer = AutoTransfer_FindExactTarget(targetName)
-		if not targetPlayer then
-			local hop = DuckX_ReadHopState()
-			local hopAllowed = (cfg.Auto_Transfer_Hop ~= false)
-				and (ReplicatedStorage:GetAttribute("SaimaiPlaceMode") == "Roleplay")
-				and (not hop or (tonumber(hop.cooldownUntil) or 0) <= os.time())
-			if hopAllowed then
-				AutoTransfer_StartHopToTraining("search", targetName, 45)
-				return false, "hopping_to_find_target"
-			end
-			return false, "target_not_in_server"
-		end
-
 		local feePct = (bankCfg and tonumber(bankCfg.TransferFeePercent)) or 0
 		local rawExcess = bank - minKeep
 		local amount = (feePct <= 0) and rawExcess or math.floor(rawExcess / (1 + feePct / 100))
@@ -3448,25 +3234,21 @@ local function AutoTransfer_TryOnce()
 		if not (running and type(_duckEnv.DuckX_CONFIG) == "table" and _duckEnv.DuckX_CONFIG.Auto_Transfer == true) then
 			return false, "disabled"
 		end
-		targetPlayer = AutoTransfer_FindExactTarget(targetName)
-		if not targetPlayer then
-			return false, "target_left"
-		end
 
-		local targetUid = targetPlayer.UserId
 		local okLk, lk = pcall(function()
-			return bankReq:InvokeServer("lookup", "user", tostring(targetUid))
+			return bankReq:InvokeServer("lookup", "account", acct)
 		end)
-		if not (okLk and type(lk) == "table" and lk.found == true and lk.token and tonumber(lk.userId) == targetUid) then
-			return false, "lookup_failed"
+		if not (okLk and type(lk) == "table" and lk.found == true and lk.token and lk.userId) then
+			return false, type(lk) == "table" and lk.msg and tostring(lk.msg) or "lookup_failed"
+		end
+		local respAcct = tostring(lk.account or ""):gsub("%D", "")
+		if respAcct ~= "" and respAcct ~= acct then
+			return false, "account_mismatch"
 		end
 
 		task.wait(0.32)
 		if not (running and type(_duckEnv.DuckX_CONFIG) == "table" and _duckEnv.DuckX_CONFIG.Auto_Transfer == true) then
 			return false, "disabled"
-		end
-		if not AutoTransfer_FindExactTarget(targetName) then
-			return false, "target_left"
 		end
 
 		AutoState.lastTransferAt = os.clock()
@@ -3474,10 +3256,11 @@ local function AutoTransfer_TryOnce()
 			return bankReq:InvokeServer("transfer", lk.token, lk.userId, amount, "")
 		end)
 		if okTx and type(tx) == "table" and tx.ok == true then
+			local recLabel = lk.name and ("@" .. tostring(lk.name)) or acct
 			if Window and Window.Toast then
-				Window:Toast(("โอน $%s ให้ @%s สำเร็จ (เหลือ $%s)"):format(AutoFarm_FormatNumber(amount), targetName, AutoFarm_FormatNumber(bank - amount - fee)))
+				Window:Toast(("โอน $%s ให้ %s (%s) สำเร็จ (เหลือ $%s)"):format(AutoFarm_FormatNumber(amount), recLabel, acct, AutoFarm_FormatNumber(bank - amount - fee)))
 			elseif DuckXUI and DuckXUI.Toast then
-				DuckXUI:Toast(("โอน $%s ให้ @%s สำเร็จ (เหลือ $%s)"):format(AutoFarm_FormatNumber(amount), targetName, AutoFarm_FormatNumber(bank - amount - fee)))
+				DuckXUI:Toast(("โอน $%s ให้ %s (%s) สำเร็จ (เหลือ $%s)"):format(AutoFarm_FormatNumber(amount), recLabel, acct, AutoFarm_FormatNumber(bank - amount - fee)))
 			end
 			return true, nil
 		end
@@ -3490,22 +3273,6 @@ local function AutoTransfer_TryOnce()
 	end
 	return resOk, resErr
 end
-
-AutoTransfer_RebuildLivePlayers()
-table.insert(connections, Players.PlayerAdded:Connect(function(pl)
-	if pl ~= LocalPlayer and type(pl.Name) == "string" then
-		transferLiveByName[pl.Name] = pl
-		local cfg = _duckEnv and _duckEnv.DuckX_CONFIG
-		if running and type(cfg) == "table" and cfg.Auto_Transfer == true and pl.Name == cfg.Transfer_Target then
-			task.spawn(AutoTransfer_TryOnce)
-		end
-	end
-end))
-table.insert(connections, Players.PlayerRemoving:Connect(function(pl)
-	if type(pl.Name) == "string" and transferLiveByName[pl.Name] == pl then
-		transferLiveByName[pl.Name] = nil
-	end
-end))
 
 -- ============================================================
 -- 7C. AUTO CLAIM REWARDS (DAILY LOGIN + ONLINE REWARDS)
@@ -3854,26 +3621,8 @@ task.spawn(function()
 	end
 end)
 
--- Periodic Auto Transfer loop (Config-driven, exact username + keep >= 10k + server hop)
+-- Periodic Auto Transfer loop (Config-driven, by 10-digit bank account + keep >= 10k)
 task.spawn(function()
-	local hop = DuckX_ReadHopState()
-	if hop and hop.phase == "transfer" and ReplicatedStorage:GetAttribute("SaimaiPlaceMode") == "Roleplay" then
-		local cfg = _duckEnv and _duckEnv.DuckX_CONFIG
-		local targetName = (type(cfg) == "table" and type(cfg.Transfer_Target) == "string" and cfg.Transfer_Target ~= "") and cfg.Transfer_Target or hop.target
-		local waitDl = os.clock() + 6
-		while running and os.clock() < waitDl and not AutoTransfer_FindExactTarget(targetName) do
-			task.wait(0.25)
-		end
-		if running and type(cfg) == "table" and cfg.Auto_Transfer == true then
-			pcall(AutoTransfer_TryOnce)
-			task.wait(1.0)
-		end
-		if running and type(cfg) == "table" and cfg.Auto_Transfer_Hop ~= false then
-			AutoTransfer_StartHopToTraining("return", targetName, 45)
-			return
-		end
-	end
-
 	while running do
 		local cfg = _duckEnv and _duckEnv.DuckX_CONFIG
 		if type(cfg) == "table" and cfg.Auto_Transfer == true then
