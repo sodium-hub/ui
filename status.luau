@@ -13099,11 +13099,20 @@ local DuckXUI = (function()
 
 			for _, root in ipairs(roots) do
 				if typeof(root) == "Instance" then
-					for _, child in ipairs(root:GetChildren()) do
-						if child:IsA("ScreenGui") and child.Name == guiName then
+					local okCh, children = pcall(function()
+						return root:GetChildren()
+					end)
+					if okCh and type(children) == "table" then
+						for _, child in ipairs(children) do
+							local okHit = false
 							pcall(function()
-								child:Destroy()
+								okHit = child:IsA("ScreenGui") and child.Name == guiName
 							end)
+							if okHit then
+								pcall(function()
+									child:Destroy()
+								end)
+							end
 						end
 					end
 				end
@@ -13313,6 +13322,10 @@ local AutoState = {
 	lastCashGain = 0,
 	webhookUrl = "",
 	autoWebhook = false,
+	autoTransfer = false,
+	transferTarget = nil, -- { userId, name, displayName, label }
+	transferAmount = 50000,
+	lastTransferAt = 0,
 	farmEventState = nil, -- "full" | "stopped"
 	farmEventReason = nil,
 	processDone = false,
@@ -13557,46 +13570,127 @@ local function InitCoordListeners()
 end
 
 -- ============================================================
--- 3. RAGDOLL BYPASS TELEPORT (NO TWEEN)
+-- 3. BYPASS TELEPORT + FAST RECOVERY & TP-SCOPED NO STUN
 -- ============================================================
-local function setCharacterRagdoll(ch, hum, enable)
-	if not (ch and ch.Parent and hum and hum.Parent) then
-		return
-	end
+local RunService = game:GetService("RunService")
 
-	if enable then
-		ch:SetAttribute("SaimaiRagdoll", true)
-		hum.PlatformStand = true
-		hum.AutoRotate = false
-		pcall(function()
-			hum:ChangeState(Enum.HumanoidStateType.Ragdoll)
-		end)
-		for _, desc in ipairs(ch:GetDescendants()) do
-			if desc:IsA("Motor6D") and desc.Name ~= "RootJoint" and desc.Name ~= "Neck" then
-				desc.Enabled = false
-			elseif desc:IsA("BallSocketConstraint") then
-				desc.Enabled = true
+local lastRagdollDiveAt = 0
+local lastRagdollEndAt = 0
+local lastMicroHopAt = 0
+
+local TPBridge = {
+	fallGuardUntil = 0,
+	recoverUntil = 0,
+	camConnFn = nil,
+	applyFn = nil,
+	motorPlayer = nil,
+	camRenderFn = nil,
+	boundChar = nil,
+}
+
+local function refreshSaimaiCamBridge()
+	local CombatRemote = ReplicatedStorage:FindFirstChild("CombatRemote")
+	if CombatRemote and type(getconnections) == "function" then
+		if not TPBridge.camConnFn then
+			for _, conn in ipairs(getconnections(CombatRemote.OnClientEvent)) do
+				local fn = conn.Function
+				local info = fn and type(debug) == "table" and debug.getinfo and debug.getinfo(fn)
+				if info and tostring(info.source):find("SaimaiCamera", 1, true) then
+					TPBridge.camConnFn = fn
+					break
+				end
 			end
 		end
-	else
-		for _, desc in ipairs(ch:GetDescendants()) do
-			if desc:IsA("Motor6D") then
-				desc.Enabled = true
+		if TPBridge.camConnFn and debug.getupvalue then
+			local okA, applyFn = pcall(debug.getupvalue, TPBridge.camConnFn, 24)
+			if okA and type(applyFn) == "function" then
+				TPBridge.applyFn = applyFn
+			end
+			local okM, mp = pcall(debug.getupvalue, TPBridge.camConnFn, 10)
+			if okM and type(mp) == "table" and type(mp.stop) == "function" then
+				TPBridge.motorPlayer = mp
 			end
 		end
-		hum.PlatformStand = false
-		hum.AutoRotate = true
-		ch:SetAttribute("SaimaiRagdoll", false)
+	end
+	if not TPBridge.camRenderFn and type(getgc) == "function" and debug.getinfo and debug.getupvalues then
+		for _, fn in ipairs(getgc(false)) do
+			if type(fn) == "function" then
+				local okI, di = pcall(debug.getinfo, fn)
+				if okI and di and tostring(di.source):find("SaimaiCamera", 1, true) and di.numparams == 1 then
+					local okU, ups = pcall(debug.getupvalues, fn)
+					if okU and type(ups) == "table" and #ups > 60 and type(ups[91]) == "boolean" and type(ups[93]) == "number" then
+						TPBridge.camRenderFn = fn
+						break
+					end
+				end
+			end
+		end
+	end
+end
+
+local function resetSaimaiFallTracker(hrp)
+	refreshSaimaiCamBridge()
+	local rfn = TPBridge.camRenderFn
+	if rfn and debug.getupvalue and debug.setupvalue and hrp and hrp.Parent then
 		pcall(function()
-			hum:ChangeState(Enum.HumanoidStateType.GettingUp)
-		end)
-		task.defer(function()
-			if hum and hum.Parent and hum.Health > 0 then
-				pcall(function()
-					hum:ChangeState(Enum.HumanoidStateType.Running)
-				end)
+			if type(debug.getupvalue(rfn, 91)) == "boolean" then
+				debug.setupvalue(rfn, 91, false) -- u71 (isAirborne)
+			end
+			if type(debug.getupvalue(rfn, 92)) == "boolean" then
+				debug.setupvalue(rfn, 92, false) -- u72 (jumpAir)
+			end
+			if type(debug.getupvalue(rfn, 93)) == "number" then
+				debug.setupvalue(rfn, 93, hrp.Position.Y) -- u75 (peakY)
 			end
 		end)
+	end
+end
+
+local function clearSaimaiCamTPRecoveryLocks(ch, hrp, clearStunTimers)
+	refreshSaimaiCamBridge()
+	local cfn = TPBridge.camConnFn
+	local afn = TPBridge.applyFn
+	if cfn and debug.getupvalue and debug.setupvalue then
+		pcall(function()
+			if type(debug.getupvalue(cfn, 4)) == "boolean" then
+				debug.setupvalue(cfn, 4, false) -- u59 (SaimaiCamera ragdoll lock)
+			end
+			if clearStunTimers then
+				if type(debug.getupvalue(cfn, 11)) == "number" then
+					debug.setupvalue(cfn, 11, 0) -- u96 (getUp / action lock)
+				end
+				if type(debug.getupvalue(cfn, 14)) == "number" then
+					debug.setupvalue(cfn, 14, 0) -- u98 (movement lock)
+				end
+				if type(debug.getupvalue(cfn, 15)) == "number" then
+					debug.setupvalue(cfn, 15, 0) -- u56 (TP/landing stun lock)
+				end
+				if type(debug.getupvalue(cfn, 16)) == "boolean" then
+					debug.setupvalue(cfn, 16, false) -- u57
+				end
+			end
+		end)
+	end
+	if afn and debug.getupvalue and debug.setupvalue then
+		pcall(function()
+			if type(debug.getupvalue(afn, 8)) == "number" then
+				debug.setupvalue(afn, 8, 0) -- u77 (jump cd)
+			end
+			if type(debug.getupvalue(afn, 9)) == "number" then
+				debug.setupvalue(afn, 9, 0) -- u78 (land cd)
+			end
+		end)
+	end
+	resetSaimaiFallTracker(hrp)
+	local mp = TPBridge.motorPlayer
+	if ch and ch.Parent and mp and type(mp.stop) == "function" then
+		pcall(mp.stop, ch, "action", 0)
+		if type(mp.play) == "function" then
+			pcall(mp.play, ch, "loco", "LocoIdle", { loop = true, blendIn = 0.04 })
+		end
+	end
+	if afn then
+		pcall(afn)
 	end
 end
 
@@ -13615,23 +13709,177 @@ local function zeroVelocity(ch, hrp)
 	end
 end
 
-local function findSafeGroundPos(ch, targetPos)
+local function FastRecovery_Apply(ch, hum, hrp, opts)
+	opts = opts or {}
+	if not (ch and ch.Parent) then return end
+	hum = hum or ch:FindFirstChildOfClass("Humanoid")
+	hrp = hrp or ch:FindFirstChild("HumanoidRootPart")
+	if not (hum and hum.Parent) then return end
+
+	local serverRagdoll = (ch:GetAttribute("SaimaiRagdoll") == true)
+	for _, desc in ipairs(ch:GetDescendants()) do
+		if desc:IsA("BallSocketConstraint") then
+			pcall(function() desc.Enabled = false end)
+		elseif desc:IsA("Motor6D") or desc.ClassName == "AnimationConstraint" then
+			pcall(function() desc.Enabled = true end)
+		elseif not serverRagdoll and desc:IsA("WeldConstraint") and desc.Name == "SaimaiRagdollRootWeld" then
+			pcall(function() desc.Enabled = false end)
+		end
+	end
+
+	hum.PlatformStand = false
+	hum.AutoRotate = true
+	if hum.Health > 0 then
+		pcall(function()
+			hum:SetStateEnabled(Enum.HumanoidStateType.Running, true)
+			hum:ChangeState(Enum.HumanoidStateType.Running)
+		end)
+	end
+
+	clearSaimaiCamTPRecoveryLocks(ch, hrp, opts.clearStun ~= false)
+	if hum.WalkSpeed < 1 and opts.clearStun ~= false then
+		local mult = math.clamp(tonumber(LocalPlayer:GetAttribute("SaimaiSpeedMult")) or 1, 1, 4)
+		hum.WalkSpeed = 7.2 * mult
+	end
+	if hrp and hrp.Parent then
+		local mv = hrp:FindFirstChild("SaimaiMoveVel")
+		if mv and mv:IsA("LinearVelocity") then
+			mv.PlaneVelocity = Vector2.zero
+			mv.Enabled = false
+		end
+		zeroVelocity(ch, hrp)
+	end
+end
+
+local function setCharacterRagdoll(ch, hum, enable)
+	if not (ch and ch.Parent and hum and hum.Parent) then
+		return
+	end
+	if enable then
+		ch:SetAttribute("SaimaiRagdoll", true)
+		hum.PlatformStand = true
+		hum.AutoRotate = false
+		pcall(function()
+			hum:ChangeState(Enum.HumanoidStateType.Ragdoll)
+		end)
+	else
+		FastRecovery_Apply(ch, hum, ch:FindFirstChild("HumanoidRootPart"), { clearStun = true })
+	end
+end
+
+-- Scoped listeners for TP cooldown accuracy, post-TP Fast Recovery (GetUp elimination), and zero hardFall damage/stun
+pcall(function() RunService:UnbindFromRenderStep("DuckX_TPFallGuard") end)
+RunService:BindToRenderStep("DuckX_TPFallGuard", Enum.RenderPriority.Camera.Value, function()
+	if os.clock() > TPBridge.fallGuardUntil then
+		return
+	end
+	local ch = LocalPlayer.Character
+	local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
+	if hrp and hrp.Parent then
+		resetSaimaiFallTracker(hrp)
+	end
+end)
+
+local CombatRemoteInit = ReplicatedStorage:FindFirstChild("CombatRemote")
+if CombatRemoteInit and CombatRemoteInit:IsA("RemoteEvent") then
+	table.insert(connections, CombatRemoteInit.OnClientEvent:Connect(function(cmd, data)
+		if cmd == "ragdoll" and type(data) == "table" then
+			if data.active == true then
+				lastRagdollDiveAt = os.clock()
+			else
+				lastRagdollEndAt = os.clock()
+				if os.clock() <= TPBridge.recoverUntil then
+					TPBridge.recoverUntil = 0
+					local ch = LocalPlayer.Character
+					local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+					local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
+					if ch and hum and hum.Health > 0 then
+						FastRecovery_Apply(ch, hum, hrp, { clearStun = true })
+						task.defer(function()
+							if running and ch.Parent and hum.Parent and hum.Health > 0 then
+								FastRecovery_Apply(ch, hum, ch:FindFirstChild("HumanoidRootPart"), { clearStun = true })
+							end
+						end)
+						task.delay(0.04, function()
+							if running and ch.Parent and hum.Parent and hum.Health > 0 then
+								FastRecovery_Apply(ch, hum, ch:FindFirstChild("HumanoidRootPart"), { clearStun = true })
+							end
+						end)
+					end
+				end
+			end
+		elseif cmd == "actionLock" and type(data) == "table" and os.clock() <= TPBridge.recoverUntil then
+			local clip = tostring(data.rmClip or "")
+			if clip == "" or clip:sub(1, 4) == "Land" or clip == "JumpLand" or clip:sub(1, 5) == "GetUp" then
+				local ch = LocalPlayer.Character
+				local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+				local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
+				task.defer(function()
+					if running and ch and ch.Parent and hum and hum.Parent and hum.Health > 0 then
+						FastRecovery_Apply(ch, hum, hrp, { clearStun = true })
+					end
+				end)
+			end
+		end
+	end))
+end
+
+local function buildTPCastParams(ch)
 	local params = RaycastParams.new()
 	params.FilterType = Enum.RaycastFilterType.Exclude
+	params.RespectCanCollide = true
 	local ignore = { ch }
+	for _, pl in ipairs(Players:GetPlayers()) do
+		if pl.Character and pl.Character ~= ch then
+			table.insert(ignore, pl.Character)
+		end
+	end
 	for _, obj in ipairs(Workspace:GetChildren()) do
-		if obj.Name == "FarmRing" or string.sub(obj.Name, 1, 10) == "LocalFarm_" then
+		if obj.Name == "FarmRing" or string.sub(obj.Name, 1, 10) == "LocalFarm_" or obj.Name == "SaimaiBots" or obj.Name == "SaimaiDummies" or obj:GetAttribute("SaimaiPlayerVehicle") == true then
 			table.insert(ignore, obj)
 		end
 	end
+	if Coords.oreNpcModel and Coords.oreNpcModel.Parent then table.insert(ignore, Coords.oreNpcModel) end
+	if Coords.sellerModel and Coords.sellerModel.Parent then table.insert(ignore, Coords.sellerModel) end
 	params.FilterDescendantsInstances = ignore
+	return params
+end
 
-	local origin = Vector3.new(targetPos.X, targetPos.Y + 60, targetPos.Z)
-	local result = Workspace:Raycast(origin, Vector3.new(0, -140, 0), params)
-	if result and result.Position then
-		return Vector3.new(targetPos.X, result.Position.Y + 3.2, targetPos.Z)
+local function raycastGroundForTP(ch, targetPos)
+	local rp = buildTPCastParams(ch)
+	-- Start modestly above targetPos (+16 studs) so cave destinations (e.g. Mine at Y=522) don't hit high roofs
+	local hit = Workspace:Raycast(Vector3.new(targetPos.X, targetPos.Y + 16, targetPos.Z), Vector3.new(0, -85, 0), rp)
+	if hit and (hit.Position.Y - targetPos.Y) > 7 then
+		hit = Workspace:Raycast(Vector3.new(targetPos.X, targetPos.Y + 4, targetPos.Z), Vector3.new(0, -65, 0), rp) or hit
 	end
-	return Vector3.new(targetPos.X, targetPos.Y + 3.2, targetPos.Z)
+	return hit
+end
+
+local function findSafeGroundPos(ch, targetPos)
+	local hit = raycastGroundForTP(ch, targetPos)
+	if hit and hit.Position then
+		return Vector3.new(targetPos.X, hit.Position.Y + 3.0, targetPos.Z)
+	end
+	return Vector3.new(targetPos.X, targetPos.Y + 2.5, targetPos.Z)
+end
+
+local function makeTargetCFrame(pos, opts, fallbackCF)
+	if opts and typeof(opts.targetCFrame) == "CFrame" then
+		return CFrame.new(pos) * (opts.targetCFrame - opts.targetCFrame.Position)
+	end
+	if opts and typeof(opts.lookAt) == "Vector3" then
+		local flat = Vector3.new(opts.lookAt.X - pos.X, 0, opts.lookAt.Z - pos.Z)
+		if flat.Magnitude > 0.1 then
+			return CFrame.lookAt(pos, pos + flat.Unit)
+		end
+	end
+	if typeof(fallbackCF) == "CFrame" then
+		local lv = Vector3.new(fallbackCF.LookVector.X, 0, fallbackCF.LookVector.Z)
+		if lv.Magnitude > 0.1 then
+			return CFrame.lookAt(pos, pos + lv.Unit)
+		end
+	end
+	return CFrame.new(pos)
 end
 
 local function setCharacterNoclip(ch, enable, savedCollide)
@@ -13657,8 +13905,6 @@ local function setCharacterNoclip(ch, enable, savedCollide)
 	end
 end
 
-local lastRagdollDiveAt = 0
-
 local function getNpcStandPos(npcModel, npcPos)
 	if npcModel and npcModel.Parent then
 		local ok, pv = pcall(function() return npcModel:GetPivot() end)
@@ -13669,16 +13915,6 @@ local function getNpcStandPos(npcModel, npcPos)
 	return npcPos
 end
 
-local function raycastGroundForTP(ch, targetPos)
-	local rp = RaycastParams.new()
-	rp.FilterType = Enum.RaycastFilterType.Exclude
-	local ignore = { ch }
-	if Coords.oreNpcModel and Coords.oreNpcModel.Parent then table.insert(ignore, Coords.oreNpcModel) end
-	if Coords.sellerModel and Coords.sellerModel.Parent then table.insert(ignore, Coords.sellerModel) end
-	rp.FilterDescendantsInstances = ignore
-	return Workspace:Raycast(Vector3.new(targetPos.X, targetPos.Y + 6, targetPos.Z), Vector3.new(0, -60, 0), rp)
-end
-
 local function pointInPartBox(part, pos)
 	if not (part and part:IsA("BasePart")) then return false end
 	local rel = part.CFrame:PointToObjectSpace(pos)
@@ -13686,45 +13922,43 @@ local function pointInPartBox(part, pos)
 	return math.abs(rel.X) <= half.X and math.abs(rel.Z) <= half.Z and math.abs(rel.Y) <= half.Y
 end
 
-local function findBlockingZonePart(pos)
-	local sz = Workspace:FindFirstChild("SafeZone")
-	if sz then
-		for _, c in ipairs(sz:GetChildren()) do
-			if c.Name == "SafeZonePart" and pointInPartBox(c, pos) then
-				return c
-			end
-		end
-	end
+-- SafeZone explicitly allows ragdollDive (BampenZoneRules.ragdollDive = true); ONLY BampenZone blocks it
+local function findBampenZonePart(pos)
 	local bf = Workspace:FindFirstChild("BampenFolder")
 	local bz = bf and bf:FindFirstChild("BampenZone")
-	if bz and pointInPartBox(bz, pos) then
+	if bz and bz:IsA("BasePart") and pointInPartBox(bz, pos) then
 		return bz
 	end
 	return nil
 end
 
-local function isInCombatBlockedZone(hrp)
+local function isInBampenBlockedZone(hrp)
 	if not (hrp and hrp.Parent) then return false, nil end
-	local zp = findBlockingZonePart(hrp.Position)
-	if zp then return true, zp end
-	if LocalPlayer:GetAttribute("SaimaiSafeZoneCombatLocked") == true or LocalPlayer:GetAttribute("SaimaiBampenCombatLocked") == true then
+	local bz = findBampenZonePart(hrp.Position)
+	if bz then return true, bz end
+	if LocalPlayer:GetAttribute("SaimaiBampenCombatLocked") == true then
 		return true, nil
 	end
 	return false, nil
 end
 
-local function getZoneDropPoint(hrp, zp)
-	if zp then
-		local rel = zp.CFrame:PointToObjectSpace(hrp.Position)
-		local half = zp.Size * 0.5
-		return zp.CFrame:PointToWorldSpace(Vector3.new(rel.X, -half.Y - 4.5, rel.Z))
+local function getBampenExitPoint(hrp, bz)
+	if bz then
+		local rel = bz.CFrame:PointToObjectSpace(hrp.Position)
+		local half = bz.Size * 0.5
+		local dx = (half.X + 3.0) - math.abs(rel.X)
+		local dz = (half.Z + 3.0) - math.abs(rel.Z)
+		if dx <= dz then
+			return bz.CFrame:PointToWorldSpace(Vector3.new(rel.X >= 0 and (half.X + 3.0) or -(half.X + 3.0), rel.Y, rel.Z))
+		else
+			return bz.CFrame:PointToWorldSpace(Vector3.new(rel.X, rel.Y, rel.Z >= 0 and (half.Z + 3.0) or -(half.Z + 3.0)))
+		end
 	end
-	return Vector3.new(hrp.Position.X, hrp.Position.Y - 14, hrp.Position.Z)
+	return hrp.Position + Vector3.new(0, 14, 0)
 end
 
 local function BypassTP(targetPos, opts)
 	opts = opts or {}
-	local RunService = game:GetService("RunService")
 	local CombatRemote = ReplicatedStorage:FindFirstChild("CombatRemote")
 	local ch = LocalPlayer.Character
 	local hum = ch and ch:FindFirstChildOfClass("Humanoid")
@@ -13738,27 +13972,82 @@ local function BypassTP(targetPos, opts)
 
 	if hum.SeatPart ~= nil then
 		hum.Sit = false
-		task.wait(0.12)
+		task.wait(0.08)
 	end
 
-	if (hrp.Position - targetPos).Magnitude <= 6.5 or (opts.stopCheck and opts.stopCheck(hrp.Position)) then
+	local goalPos = (typeof(opts.targetCFrame) == "CFrame") and opts.targetCFrame.Position or targetPos
+	local arriveR = opts.arriveRadius or 6.5
+	if (hrp.Position - goalPos).Magnitude <= arriveR or (opts.stopCheck and opts.stopCheck(hrp.Position)) then
+		if opts.lookAt or opts.targetCFrame then
+			local snapCF = makeTargetCFrame(hrp.Position, opts, hrp.CFrame)
+			ch:PivotTo(snapCF)
+			zeroVelocity(ch, hrp)
+		end
 		RefreshAllCoords()
 		return true
 	end
 
-	-- Stream destination asynchronously so ground loads during cooldown/ragdoll
+	-- Pre-stream destination immediately & engage TP-scoped fall-stun guard
 	task.spawn(function()
 		pcall(function()
-			LocalPlayer:RequestStreamAroundAsync(targetPos, 4)
+			LocalPlayer:RequestStreamAroundAsync(goalPos, 4)
 		end)
 	end)
+	TPBridge.fallGuardUntil = math.max(TPBridge.fallGuardUntil, os.clock() + 8.0)
 
-	-- Respect ~3.1s ragdollDive server cooldown so we jump cleanly only once
-	local cdLeft = (lastRagdollDiveAt + 3.1) - os.clock()
-	if cdLeft > 0 then
+	-- Tier 1: Zero-cooldown instant ground Micro-Hop (for adjustments <= 20 studs) with rubberband fallback
+	local directDist = (hrp.Position - goalPos).Magnitude
+	if not opts.forceRagdoll and directDist <= 20 and ch:GetAttribute("SaimaiRagdoll") ~= true and (os.clock() - lastMicroHopAt) >= 1.8 then
+		local groundHit = raycastGroundForTP(ch, goalPos)
+		local hopPos = groundHit and Vector3.new(goalPos.X, groundHit.Position.Y + 3.0, goalPos.Z) or (goalPos + Vector3.new(0, 2.5, 0))
+		local hopCF = makeTargetCFrame(hopPos, opts, hrp.CFrame)
+		local hopSaved = setCharacterNoclip(ch, true)
+		ch:PivotTo(hopCF)
+		zeroVelocity(ch, hrp)
+		resetSaimaiFallTracker(hrp)
+		setCharacterNoclip(ch, false, hopSaved)
+		local checkEnd = os.clock() + 0.16
+		while running and os.clock() < checkEnd do
+			if opts.requireEnabled and not AutoState.enabled then
+				return false, "disabled"
+			end
+			RunService.Heartbeat:Wait()
+		end
+		if ch.Parent and hrp.Parent and hum.Health > 0 then
+			local errXZ = (Vector2.new(hrp.Position.X - goalPos.X, hrp.Position.Z - goalPos.Z)).Magnitude
+			local err3D = (hrp.Position - hopPos).Magnitude
+			if (errXZ <= 5.5 and err3D <= 8.5) or (opts.stopCheck and opts.stopCheck(hrp.Position)) then
+				lastMicroHopAt = os.clock()
+				zeroVelocity(ch, hrp)
+				resetSaimaiFallTracker(hrp)
+				RefreshAllCoords()
+				return true
+			end
+		end
+	end
+
+	-- Only reuse an active ragdoll if freshly entered (< 0.9s old); otherwise wait for clean cycle
+	if ch:GetAttribute("SaimaiRagdoll") == true and (os.clock() - lastRagdollDiveAt) >= 0.9 then
+		AutoState.isGliding = true
+		AutoState.travelInfo = "⚡ รอจังหวะรี Ragdoll..."
+		local waitOld = os.clock() + 3.5
+		while running and ch.Parent and hrp.Parent and hum.Health > 0 and ch:GetAttribute("SaimaiRagdoll") == true and os.clock() < waitOld do
+			if opts.requireEnabled and not AutoState.enabled then
+				AutoState.isGliding = false
+				AutoState.travelInfo = ""
+				return false, "disabled"
+			end
+			RunService.Heartbeat:Wait()
+		end
+	end
+
+	-- Tier 2: Grounded RagdollDive BypassTP (exact ~4.48s server cooldown, 0 jump, works inside SafeZone)
+	local cdLeft = (lastRagdollDiveAt + 4.40) - os.clock()
+	if cdLeft > 0 and ch:GetAttribute("SaimaiRagdoll") ~= true then
 		AutoState.isGliding = true
 		local cdEnd = os.clock() + cdLeft
 		while running and os.clock() < cdEnd do
+			if ch:GetAttribute("SaimaiRagdoll") == true then break end
 			if opts.requireEnabled and not AutoState.enabled then
 				AutoState.isGliding = false
 				AutoState.travelInfo = ""
@@ -13769,90 +14058,98 @@ local function BypassTP(targetPos, opts)
 				AutoState.travelInfo = ""
 				return false, "dead"
 			end
-			AutoState.travelInfo = string.format("⏳ รอคูลดาวน์ Ragdoll (%.1fวิ)", math.max(0, cdEnd - os.clock()))
+			AutoState.travelInfo = string.format("⏳ รอคูลดาวน์ TP (%.1fวิ)", math.max(0, cdEnd - os.clock()))
 			task.wait(0.05)
 		end
 	end
 
 	AutoState.isGliding = true
-	AutoState.travelInfo = "⚡ กำลังเปิด Ragdoll TP..."
+	AutoState.travelInfo = "⚡ BypassTP..."
 
-	local ragOk = false
+	local ragOk = (ch:GetAttribute("SaimaiRagdoll") == true and (os.clock() - lastRagdollDiveAt) < 0.9)
 	local preSavedCollide = nil
 	local origPos = hrp.Position
 
-	for attempt = 1, 3 do
-		if not (running and ch.Parent and hrp.Parent and hum.Health > 0) or LocalPlayer:GetAttribute("SaimaiDead") == true then
-			break
-		end
-		if opts.requireEnabled and not AutoState.enabled then
-			break
-		end
-		if ch:GetAttribute("SaimaiRagdoll") == true then
-			ragOk = true
-			break
-		end
-
-		local inBlocked, zp = isInCombatBlockedZone(hrp)
-		if inBlocked then
-			-- Instant SafeZone/BampenZone bypass: noclip drop just below zone bottom Y (~0.12s), then fire ragdollDive
-			if not preSavedCollide then
-				preSavedCollide = setCharacterNoclip(ch, true)
+	if not ragOk then
+		-- Trigger directly from standing (~55-75ms); only escape horizontally if inside BampenZone
+		for attempt = 1, 3 do
+			if not (running and ch.Parent and hrp.Parent and hum.Health > 0) or LocalPlayer:GetAttribute("SaimaiDead") == true then
+				break
 			end
-			local dropPoint = getZoneDropPoint(hrp, zp)
-			local dropConn = RunService.Stepped:Connect(function()
-				if type(preSavedCollide) == "table" then
-					for p in pairs(preSavedCollide) do
-						if p and p.Parent then p.CanCollide = false end
+			if opts.requireEnabled and not AutoState.enabled then
+				break
+			end
+			if ch:GetAttribute("SaimaiRagdoll") == true then
+				ragOk = true
+				break
+			end
+
+			local inBampen, bz = isInBampenBlockedZone(hrp)
+			if inBampen then
+				if not preSavedCollide then
+					preSavedCollide = setCharacterNoclip(ch, true)
+				end
+				local exitPt = getBampenExitPoint(hrp, bz)
+				local exitConn = RunService.Stepped:Connect(function()
+					if type(preSavedCollide) == "table" then
+						for p in pairs(preSavedCollide) do
+							if p and p.Parent then p.CanCollide = false end
+						end
+					end
+					if hrp and hrp.Parent and ch:GetAttribute("SaimaiRagdoll") ~= true then
+						ch:PivotTo(CFrame.new(exitPt))
+						zeroVelocity(ch, hrp)
+					end
+				end)
+				for i = 1, 18 do
+					if not (running and ch.Parent and hrp.Parent and hum.Health > 0) or LocalPlayer:GetAttribute("SaimaiDead") == true then
+						break
+					end
+					if i == 1 or i % 3 == 0 then
+						if not findBampenZonePart(hrp.Position) then
+							pcall(function() CombatRemote:FireServer("ragdollDive", {}) end)
+						end
+					end
+					RunService.Heartbeat:Wait()
+					if ch:GetAttribute("SaimaiRagdoll") == true then
+						ragOk = true
+						lastRagdollDiveAt = os.clock()
+						break
 					end
 				end
-				if hrp and hrp.Parent and ch:GetAttribute("SaimaiRagdoll") ~= true then
-					ch:PivotTo(CFrame.new(dropPoint))
-					hrp.AssemblyLinearVelocity = Vector3.new(0, -10, 0)
-					hrp.AssemblyAngularVelocity = Vector3.zero
+				exitConn:Disconnect()
+				if ragOk then break end
+				if ch.Parent and hrp.Parent then
+					ch:PivotTo(CFrame.new(origPos))
+					zeroVelocity(ch, hrp)
 				end
-			end)
-			for _ = 1, 18 do
-				if not (running and ch.Parent and hrp.Parent and hum.Health > 0) or LocalPlayer:GetAttribute("SaimaiDead") == true then
-					break
-				end
-				task.wait(0.04)
-				if not findBlockingZonePart(hrp.Position) then
-					pcall(function() CombatRemote:FireServer("ragdollDive", {}) end)
+			else
+				-- Poll ragdollDive every ~0.08s up to 0.56s cleanly without jumping or draining stamina
+				local fireTryAt = 0
+				local tryDeadline = os.clock() + 0.58
+				while running and ch.Parent and hrp.Parent and hum.Health > 0 and os.clock() < tryDeadline do
+					if LocalPlayer:GetAttribute("SaimaiDead") == true or (opts.requireEnabled and not AutoState.enabled) then
+						break
+					end
+					if ch:GetAttribute("SaimaiRagdoll") == true then
+						ragOk = true
+						lastRagdollDiveAt = os.clock()
+						break
+					end
+					if (os.clock() - fireTryAt) >= 0.09 then
+						fireTryAt = os.clock()
+						pcall(function() CombatRemote:FireServer("ragdollDive", {}) end)
+					end
+					RunService.Heartbeat:Wait()
 				end
 				if ch:GetAttribute("SaimaiRagdoll") == true then
 					ragOk = true
 					lastRagdollDiveAt = os.clock()
-					break
 				end
+				if ragOk then break end
 			end
-			dropConn:Disconnect()
-			if ragOk then break end
-			-- Restore position if this attempt missed
-			if ch.Parent and hrp.Parent then
-				ch:PivotTo(CFrame.new(origPos))
-				zeroVelocity(ch, hrp)
-			end
-		else
-			pcall(function()
-				hum:ChangeState(Enum.HumanoidStateType.Jumping)
-				hrp.AssemblyLinearVelocity = Vector3.new(0, 48, 0)
-			end)
-			task.wait(0.16)
-			pcall(function()
-				CombatRemote:FireServer("ragdollDive", {})
-			end)
-			for _ = 1, 15 do
-				if ch:GetAttribute("SaimaiRagdoll") == true then
-					ragOk = true
-					lastRagdollDiveAt = os.clock()
-					break
-				end
-				task.wait(0.04)
-			end
-			if ragOk then break end
+			task.wait(0.08)
 		end
-		task.wait(0.45)
 	end
 
 	if not ragOk then
@@ -13868,11 +14165,24 @@ local function BypassTP(targetPos, opts)
 		return false, "ragdoll_dive_failed"
 	end
 
+	TPBridge.recoverUntil = os.clock() + 4.8
+	TPBridge.fallGuardUntil = os.clock() + 5.5
+
 	local savedCollide = preSavedCollide or setCharacterNoclip(ch, true)
 	local stepConn
 	local ok, err = pcall(function()
-		local initHit = raycastGroundForTP(ch, targetPos)
-		local tpPoint = initHit and Vector3.new(targetPos.X, initHit.Position.Y + 2.5, targetPos.Z) or (targetPos + Vector3.new(0, 2.5, 0))
+		-- Wait briefly (<= 0.65s) if destination ground collision is still streaming in
+		local streamDeadline = os.clock() + 0.65
+		local gHit = raycastGroundForTP(ch, goalPos)
+		while not gHit and os.clock() < streamDeadline do
+			ch:PivotTo(CFrame.new(goalPos + Vector3.new(0, 3, 0)))
+			zeroVelocity(ch, hrp)
+			RunService.Heartbeat:Wait()
+			gHit = raycastGroundForTP(ch, goalPos)
+		end
+
+		local tpPos = findSafeGroundPos(ch, goalPos)
+		local tpCF = makeTargetCFrame(tpPos, opts, hrp.CFrame)
 
 		stepConn = RunService.Stepped:Connect(function()
 			if type(savedCollide) == "table" then
@@ -13880,52 +14190,63 @@ local function BypassTP(targetPos, opts)
 					if p and p.Parent then p.CanCollide = false end
 				end
 			end
-			if hrp and hrp.Parent then
-				hrp.AssemblyLinearVelocity = Vector3.zero
-				hrp.AssemblyAngularVelocity = Vector3.zero
-				if (hrp.Position - tpPoint).Magnitude > 3 then
-					ch:PivotTo(CFrame.new(tpPoint))
-				end
+			if ch and ch.Parent and hrp and hrp.Parent then
+				zeroVelocity(ch, hrp)
+				ch:PivotTo(tpCF)
 			end
 		end)
 
-		ch:PivotTo(CFrame.new(tpPoint))
-		hrp.AssemblyLinearVelocity = Vector3.zero
-		hrp.AssemblyAngularVelocity = Vector3.zero
+		ch:PivotTo(tpCF)
+		zeroVelocity(ch, hrp)
 
-		AutoState.travelInfo = "⚡ วาร์ปแล้ว (FastRecovery)..."
-		local waitEnd = os.clock() + 4.0
-		while running and ch.Parent and hrp.Parent and hum.Health > 0 and os.clock() < waitEnd do
-			if ch:GetAttribute("SaimaiRagdoll") ~= true then
-				break
-			end
-			pcall(function() CombatRemote:FireServer("stunRecover", {}) end)
+		-- Hold PivotTo cleanly for ~0.46s so server reliably replicates destination with 0% rubberband
+		local syncEnd = os.clock() + 0.46
+		while running and ch.Parent and hrp.Parent and hum.Health > 0 and os.clock() < syncEnd do
+			if opts.requireEnabled and not AutoState.enabled then break end
+			zeroVelocity(ch, hrp)
 			RunService.Heartbeat:Wait()
 		end
 
 		if stepConn then stepConn:Disconnect(); stepConn = nil end
 		setCharacterNoclip(ch, false, savedCollide)
+		savedCollide = nil
 
-		-- Instant FastRecovery: restore Humanoid state & snap cleanly onto streamed ground
-		if ch.Parent and hrp.Parent then
-			local gHit = raycastGroundForTP(ch, targetPos)
-			if gHit then
-				ch:PivotTo(CFrame.new(Vector3.new(targetPos.X, gHit.Position.Y + 3.0, targetPos.Z)))
-			else
-				ch:PivotTo(CFrame.new(tpPoint))
+		-- Clear client ragdoll constraints + SaimaiCamera lock so character settles upright & ends ragdoll sooner (~1.77s)
+		FastRecovery_Apply(ch, hum, hrp, { clearStun = true })
+		local finalPos = findSafeGroundPos(ch, goalPos)
+		local finalCF = makeTargetCFrame(finalPos, opts, tpCF)
+		ch:PivotTo(finalCF)
+		zeroVelocity(ch, hrp)
+
+		if opts.fastAction ~= true then
+			AutoState.travelInfo = "⚡ FastRecovery..."
+			local waitEnd = os.clock() + 3.6
+			while running and ch.Parent and hrp.Parent and hum.Health > 0 and os.clock() < waitEnd do
+				if opts.requireEnabled and not AutoState.enabled then break end
+				if ch:GetAttribute("SaimaiRagdoll") ~= true then
+					break
+				end
+				RunService.Heartbeat:Wait()
 			end
-			pcall(function()
-				hum.PlatformStand = false
-				hum.Sit = false
-				hum:ChangeState(Enum.HumanoidStateType.Running)
-			end)
-			zeroVelocity(ch, hrp)
+			if ch.Parent and hrp.Parent and hum.Health > 0 then
+				FastRecovery_Apply(ch, hum, hrp, { clearStun = true })
+				local settlePos = findSafeGroundPos(ch, goalPos)
+				ch:PivotTo(makeTargetCFrame(settlePos, opts, finalCF))
+				zeroVelocity(ch, hrp)
+				task.defer(function()
+					if running and ch.Parent and hum.Parent and hum.Health > 0 then
+						FastRecovery_Apply(ch, hum, ch:FindFirstChild("HumanoidRootPart"), { clearStun = true })
+					end
+				end)
+			end
+			TPBridge.recoverUntil = 0
 		end
 	end)
 
 	if stepConn then pcall(function() stepConn:Disconnect() end) end
-	setCharacterNoclip(ch, false, savedCollide)
+	if savedCollide then setCharacterNoclip(ch, false, savedCollide) end
 	zeroVelocity(ch, hrp)
+	resetSaimaiFallTracker(hrp)
 	AutoState.isGliding = false
 	AutoState.travelInfo = ""
 
@@ -14200,13 +14521,9 @@ local function AutoFarm_FarmUntilFull(zone)
 			hum.Sit = false
 			task.wait(0.08)
 		end
-		if ch:GetAttribute("SaimaiRagdoll") == true then
-			setCharacterRagdoll(ch, hum, false)
-			task.wait(0.08)
-		end
 		if not AutoFarm_InStoneZone(zone, hrp.Position, 0) then
 			AutoState.lastError = "หลุดออกนอกเขตเหมือง กำลังกลับเข้าเขต..."
-			BypassTP(Coords.minePos, { requireEnabled = true, stopCheck = isInsideMineEnough })
+			BypassTP(Coords.minePos, { requireEnabled = true, stopCheck = isInsideMineEnough, fastAction = true })
 			if not AutoFarm_IsAlive() then return false end
 			hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
 			if not (hrp and AutoFarm_InStoneZone(zone, hrp.Position, 0)) then
@@ -14295,7 +14612,7 @@ local function AutoFarm_FarmUntilFull(zone)
 			AutoState.farmEventState = nil
 			AutoState.lastError = "ฟามหยุดชั่วคราว (" .. tostring(reason or "unknown") .. ") กำลังเริ่มใหม่..."
 			if reason == "left" then
-				BypassTP(Coords.minePos, { requireEnabled = true, stopCheck = isInsideMineEnough })
+				BypassTP(Coords.minePos, { requireEnabled = true, stopCheck = isInsideMineEnough, fastAction = true })
 			else
 				task.wait(0.15)
 			end
@@ -14327,13 +14644,6 @@ local function AutoFarm_ProcessOnce()
 	local rockCount = AutoFarm_Count("Rock")
 	if rockCount < 3 then
 		return true
-	end
-
-	local ch0 = LocalPlayer.Character
-	local hum0 = ch0 and ch0:FindFirstChildOfClass("Humanoid")
-	if ch0 and hum0 and ch0:GetAttribute("SaimaiRagdoll") == true then
-		setCharacterRagdoll(ch0, hum0, false)
-		task.wait(0.08)
 	end
 
 	local okOpen, openState
@@ -14561,8 +14871,8 @@ local function AutoFarm_Stop(reason)
 	end
 	local ch = LocalPlayer.Character
 	local hum = ch and ch:FindFirstChildOfClass("Humanoid")
-	if ch and hum and ch:GetAttribute("SaimaiRagdoll") == true then
-		setCharacterRagdoll(ch, hum, false)
+	if ch and hum then
+		FastRecovery_Apply(ch, hum, ch:FindFirstChild("HumanoidRootPart"), { clearStun = true })
 	end
 	AutoState.phase = "IDLE"
 end
@@ -14634,21 +14944,6 @@ local function AutoFarm_HandleDeath()
 	AutoState.travelInfo = ""
 end
 
-local function AutoFarm_Tick()
-	if not AutoFarm_IsAlive() then
-		AutoFarm_HandleDeath()
-		return
-	end
-	if AutoFarm_CheckAndEat() then return end
-
-	local ch = LocalPlayer.Character
-	local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
-	if not hrp then return end
-
-	if AutoState.phase == "IDLE" or AutoState.phase == "PREP" then
-		AutoState.phase = "PREP"
-		if not AutoFarm_WaitReady(15, true) then return end
-		if not AutoState.enabled then return end
 local VAULT_KEY_RECIPE = { Iron = 30, Gold = 20, Diamond = 5 }
 
 local function AutoFarm_HasVaultKey()
@@ -14679,29 +14974,49 @@ local function AutoFarm_HasUnselectedOre()
 	return false
 end
 
-local function AutoFarm_GetNextOreActionPhase()
-	if AutoState.autoVaultOre then
-		if not AutoFarm_HasVaultKey() then
-			if AutoFarm_CanCraftVaultKey() then
-				return "TP_TO_CRAFT_KEY"
-			end
-			if AutoFarm_IsOreFull() then
-				return "TP_TO_SELLER"
-			end
-		else
-			if AutoFarm_IsOreFull() then
-				if AutoFarm_HasSelectedVaultOre() then
-					return "TP_TO_VAULT"
-				elseif AutoFarm_HasUnselectedOre() then
-					return "TP_TO_SELLER"
-				end
-			end
-		end
-	else
+local function AutoFarm_GetNextOreActionPhase(context)
+	if not AutoState.autoVaultOre then
 		if AutoFarm_IsOreFull() then
 			return "TP_TO_SELLER"
 		end
+		if AutoFarm_Count("Rock") >= AutoFarm_GetLimit("Rock") then
+			return "TP_TO_PROCESS"
+		end
+		return "TP_TO_MINE"
 	end
+
+	if not AutoFarm_HasVaultKey() then
+		if AutoFarm_CanCraftVaultKey() then
+			return "TP_TO_CRAFT_KEY"
+		end
+		if AutoFarm_IsOreFull() then
+			return "TP_TO_SELLER"
+		end
+		if AutoFarm_Count("Rock") >= AutoFarm_GetLimit("Rock") then
+			return "TP_TO_PROCESS"
+		end
+		return (context == "AFTER_FARM") and "TP_TO_PROCESS" or "TP_TO_MINE"
+	end
+
+	-- Has Key >= 1
+	if context == "PREP" or context == "AFTER_PROCESS" then
+		if AutoFarm_HasSelectedVaultOre() then
+			return "TP_TO_VAULT"
+		end
+		if AutoFarm_HasUnselectedOre() then
+			return "TP_TO_SELLER"
+		end
+	elseif context == "AFTER_FARM" then
+		if AutoFarm_IsOreFull() then
+			if AutoFarm_HasSelectedVaultOre() then
+				return "TP_TO_VAULT"
+			elseif AutoFarm_HasUnselectedOre() then
+				return "TP_TO_SELLER"
+			end
+		end
+		return "TP_TO_PROCESS"
+	end
+
 	if AutoFarm_Count("Rock") >= AutoFarm_GetLimit("Rock") then
 		return "TP_TO_PROCESS"
 	end
@@ -14888,8 +15203,23 @@ local function AutoFarm_StoreOresInVault(vaultEntry)
 	return storedAny or (not AutoFarm_HasSelectedVaultOre()), vaultFull
 end
 
+local function AutoFarm_Tick()
+	if not AutoFarm_IsAlive() then
+		AutoFarm_HandleDeath()
+		return
+	end
+	if AutoFarm_CheckAndEat() then return end
+
+	local ch = LocalPlayer.Character
+	local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
+	if not hrp then return end
+
+	if AutoState.phase == "IDLE" or AutoState.phase == "PREP" then
+		AutoState.phase = "PREP"
+		if not AutoFarm_WaitReady(15, true) then return end
+		if not AutoState.enabled then return end
 		RefreshAllCoords()
-		AutoState.phase = AutoFarm_GetNextOreActionPhase()
+		AutoState.phase = AutoFarm_GetNextOreActionPhase("PREP")
 
 	elseif AutoState.phase == "TP_TO_MINE" then
 		RefreshAllCoords()
@@ -14902,7 +15232,7 @@ end
 				AutoState.phase = "WAIT_ZONE"
 			end
 		else
-			local ok, err = BypassTP(Coords.minePos, { requireEnabled = true })
+			local ok, err = BypassTP(Coords.minePos, { requireEnabled = true, fastAction = true })
 			if not AutoState.enabled then return end
 			if ok then
 				local z2 = Coords.mineZonePart or AutoFarm_FindStoneZone(2)
@@ -14929,7 +15259,7 @@ end
 				AutoState.zone = zone
 				AutoState.phase = "FARM_ROCK"
 			else
-				BypassTP(Coords.minePos, { requireEnabled = true })
+				BypassTP(Coords.minePos, { requireEnabled = true, fastAction = true })
 			end
 		else
 			AutoState.lastError = "ไม่พบ SaimaiFarmZone (Stone)"
@@ -14940,8 +15270,7 @@ end
 		local full = AutoFarm_FarmUntilFull(AutoState.zone)
 		if not AutoState.enabled then return end
 		if full then
-			local nextPhase = AutoFarm_GetNextOreActionPhase()
-			AutoState.phase = (nextPhase == "TP_TO_MINE") and "TP_TO_PROCESS" or nextPhase
+			AutoState.phase = AutoFarm_GetNextOreActionPhase("AFTER_FARM")
 		else
 			AutoState.phase = "PREP"
 		end
@@ -14953,13 +15282,13 @@ end
 		if dist <= 8.5 then
 			AutoState.phase = "PROCESS"
 		else
-			local ok, err = BypassTP(standPos, { requireEnabled = true })
+			local ok, err = BypassTP(standPos, { requireEnabled = true, lookAt = Coords.oreNpcPos, fastAction = true })
 			if not AutoState.enabled then return end
 			if ok then
 				RefreshAllCoords()
 				local hrp2 = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
 				if hrp2 and (hrp2.Position - Coords.oreNpcPos).Magnitude > 9.0 then
-					BypassTP(getNpcStandPos(Coords.oreNpcModel, Coords.oreNpcPos), { requireEnabled = true })
+					BypassTP(getNpcStandPos(Coords.oreNpcModel, Coords.oreNpcPos), { requireEnabled = true, lookAt = Coords.oreNpcPos, fastAction = true })
 				end
 				local hrp3 = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
 				if hrp3 and (hrp3.Position - Coords.oreNpcPos).Magnitude <= 10.0 then
@@ -14977,7 +15306,7 @@ end
 	elseif AutoState.phase == "PROCESS" then
 		local okProc = AutoFarm_ProcessOnce()
 		if not AutoState.enabled then return end
-		local nextPhase = AutoFarm_GetNextOreActionPhase()
+		local nextPhase = AutoFarm_GetNextOreActionPhase("AFTER_PROCESS")
 		if nextPhase ~= "TP_TO_MINE" and nextPhase ~= "TP_TO_PROCESS" then
 			AutoState.phase = nextPhase
 		elseif AutoFarm_Count("Rock") >= AutoFarm_GetLimit("Rock") then
@@ -14990,7 +15319,7 @@ end
 		end
 
 	elseif AutoState.phase == "CHECK_FULL" then
-		AutoState.phase = AutoFarm_GetNextOreActionPhase()
+		AutoState.phase = AutoFarm_GetNextOreActionPhase("PREP")
 
 	elseif AutoState.phase == "TP_TO_CRAFT_KEY" then
 		local benchPos = AutoFarm_FindCraftBenchPos(hrp.Position)
@@ -15073,13 +15402,13 @@ end
 		if dist <= 8.5 then
 			AutoState.phase = "SELL"
 		else
-			local ok, err = BypassTP(standPos, { requireEnabled = true })
+			local ok, err = BypassTP(standPos, { requireEnabled = true, lookAt = Coords.sellerPos, fastAction = true })
 			if not AutoState.enabled then return end
 			if ok then
 				RefreshAllCoords()
 				local hrp2 = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
 				if hrp2 and (hrp2.Position - Coords.sellerPos).Magnitude > 9.0 then
-					BypassTP(getNpcStandPos(Coords.sellerModel, Coords.sellerPos), { requireEnabled = true })
+					BypassTP(getNpcStandPos(Coords.sellerModel, Coords.sellerPos), { requireEnabled = true, lookAt = Coords.sellerPos, fastAction = true })
 				end
 				local hrp3 = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
 				if hrp3 and (hrp3.Position - Coords.sellerPos).Magnitude <= 10.0 then
@@ -15443,7 +15772,7 @@ local function AutoFarm_SellFish()
 	local ch = LocalPlayer.Character
 	local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
 	if hrp and (hrp.Position - Coords.sellerPos).Magnitude > 8.5 then
-		local okTP = BypassTP(standPos, { requireEnabled = true })
+		local okTP = BypassTP(standPos, { requireEnabled = true, lookAt = Coords.sellerPos, fastAction = true })
 		if not okTP or not AutoState.enabled then return false end
 	end
 	local cashBefore = AutoFarm_GetCash()
@@ -15647,7 +15976,7 @@ local function AutoFarm_FishingTick()
 			FishState.lastSpotPos = sPos
 		end
 		local targetStand = sPos or KNOWN_FISHING_SPOTS[1].stand
-		local okTP = BypassTP(targetStand, { requireEnabled = true })
+		local okTP = BypassTP(targetStand, { requireEnabled = true, lookAt = wPos or KNOWN_FISHING_SPOTS[1].water, fastAction = true })
 		if not okTP or not AutoState.enabled then return end
 
 		-- Wait briefly for SaimaiFishingZone to stream in at destination; do NOT re-roll and re-TP
@@ -15724,7 +16053,7 @@ local function AutoFarm_FishingTick()
 				if sPos then
 					FishState.currentSpot = { stand = sPos, water = wPos }
 					FishState.lastSpotPos = sPos
-					BypassTP(sPos, { requireEnabled = true })
+					BypassTP(sPos, { requireEnabled = true, lookAt = wPos, fastAction = true })
 				end
 			end
 		end
@@ -15889,6 +16218,157 @@ end
 InitCoordListeners()
 
 -- ============================================================
+-- 7B. AUTO TRANSFER (EXACT BANK CHECK + KEEP >= 10,000)
+-- ============================================================
+local TRANSFER_MIN_KEEP = 10000
+local transferPlayerMap = {}
+local transferBusy = false
+local transferSliderRef = nil
+local transferDropdownRef = nil
+
+local function AutoTransfer_BuildPlayerList()
+	local labels = {}
+	local map = {}
+	for _, pl in ipairs(Players:GetPlayers()) do
+		if pl ~= LocalPlayer then
+			local label = string.format("%s (@%s)", pl.DisplayName, pl.Name)
+			map[label] = {
+				userId = pl.UserId,
+				name = pl.Name,
+				displayName = pl.DisplayName,
+				label = label,
+			}
+			table.insert(labels, label)
+		end
+	end
+	table.sort(labels)
+	transferPlayerMap = map
+	return labels
+end
+
+local function AutoTransfer_GetExactBank()
+	local phoneRemotes = ReplicatedStorage:FindFirstChild("PhoneRemotes")
+	local bankReq = phoneRemotes and phoneRemotes:FindFirstChild("BankRequest")
+	if not (bankReq and bankReq:IsA("RemoteFunction")) then
+		return nil, "no_bank_remote"
+	end
+	local ok, res = pcall(function()
+		return bankReq:InvokeServer("init")
+	end)
+	if ok and type(res) == "table" and res.ready == true and type(res.bank) == "number" then
+		return math.floor(res.bank), nil
+	end
+	return nil, "bank_not_ready"
+end
+
+local function AutoTransfer_TryOnce()
+	if not (AutoState.autoTransfer and running) then
+		return false, "disabled"
+	end
+	if transferBusy then
+		return false, "busy"
+	end
+	transferBusy = true
+	local okRun, resOk, resErr = pcall(function()
+		if transferDropdownRef and transferDropdownRef.Get then
+			local liveLbl = transferDropdownRef:Get()
+			if type(liveLbl) == "string" and transferPlayerMap[liveLbl] then
+				AutoState.transferTarget = transferPlayerMap[liveLbl]
+			end
+		end
+		if transferSliderRef and transferSliderRef.Get then
+			local liveAmt = tonumber(transferSliderRef:Get())
+			if liveAmt then
+				AutoState.transferAmount = math.floor(liveAmt)
+			end
+		end
+
+		local target = AutoState.transferTarget
+		if type(target) ~= "table" or not target.userId then
+			return false, "no_target"
+		end
+		if not Players:GetPlayerByUserId(target.userId) then
+			return false, "target_left"
+		end
+
+		local threshold = math.floor(tonumber(AutoState.transferAmount) or 0)
+		if threshold < 0 then
+			return false, "invalid_threshold"
+		end
+
+		local phoneCfg = safeRequire(Shared and Shared:FindFirstChild("Phone") and Shared.Phone:FindFirstChild("PhoneConfig"))
+		local bankCfg = phoneCfg and phoneCfg.Bank
+		local cooldown = (bankCfg and tonumber(bankCfg.TransferCooldown)) or 3
+		local maxPerTx = (bankCfg and tonumber(bankCfg.MaxPerTransaction)) or 1000000
+		if (os.clock() - (AutoState.lastTransferAt or 0)) < (cooldown + 0.35) then
+			return false, "cooldown"
+		end
+
+		local bank, bankErr = AutoTransfer_GetExactBank()
+		if not bank then
+			return false, bankErr
+		end
+
+		-- Trigger only when bank > slider threshold, then transfer all excess keeping exactly 10,000 in bank
+		if bank <= threshold or bank <= TRANSFER_MIN_KEEP then
+			return false, "below_threshold_or_10k"
+		end
+
+		local feePct = (bankCfg and tonumber(bankCfg.TransferFeePercent)) or 0
+		local rawExcess = bank - TRANSFER_MIN_KEEP
+		local amount = (feePct <= 0) and rawExcess or math.floor(rawExcess / (1 + feePct / 100))
+		amount = math.min(amount, maxPerTx)
+		local fee = feePct <= 0 and 0 or math.ceil(amount * feePct / 100)
+		if amount < 1 or (bank - amount - fee) < TRANSFER_MIN_KEEP then
+			return false, "insufficient_keep_10k"
+		end
+
+		local phoneRemotes = ReplicatedStorage:FindFirstChild("PhoneRemotes")
+		local bankReq = phoneRemotes and phoneRemotes:FindFirstChild("BankRequest")
+		if not (bankReq and bankReq:IsA("RemoteFunction")) then
+			return false, "no_bank_remote"
+		end
+
+		-- Respect PhoneConfig.RemoteCallMinInterval (0.25s) between BankRequest calls
+		task.wait(0.32)
+		if not (AutoState.autoTransfer and running) then
+			return false, "disabled"
+		end
+
+		local okLk, lk = pcall(function()
+			return bankReq:InvokeServer("lookup", "user", tostring(target.userId))
+		end)
+		if not (okLk and type(lk) == "table" and lk.found == true and lk.token and lk.userId) then
+			return false, "lookup_failed"
+		end
+
+		task.wait(0.32)
+		if not (AutoState.autoTransfer and running) then
+			return false, "disabled"
+		end
+
+		AutoState.lastTransferAt = os.clock()
+		local okTx, tx = pcall(function()
+			return bankReq:InvokeServer("transfer", lk.token, lk.userId, amount, "")
+		end)
+		if okTx and type(tx) == "table" and tx.ok == true then
+			local win = getgenv and getgenv().__DuckXUI_ActiveWindow
+			if win and win.Toast then
+				win:Toast(("โอน $%s ให้ @%s สำเร็จ"):format(AutoFarm_FormatNumber(amount), tostring(target.name)))
+			end
+			return true, nil
+		end
+		local msg = type(tx) == "table" and tx.msg and tostring(tx.msg) or "transfer_failed"
+		return false, msg
+	end)
+	transferBusy = false
+	if not okRun then
+		return false, tostring(resOk)
+	end
+	return resOk, resErr
+end
+
+-- ============================================================
 -- 8. DUCK X UI INTEGRATION
 -- ============================================================
 local Window = getgenv and getgenv().__DuckXUI_ActiveWindow
@@ -15967,6 +16447,72 @@ if Window and Window.TabSection and Window.Tab then
 			else
 				AutoState.autoEat = false
 				AutoFarm_Stop("user")
+			end
+		end,
+	})
+
+	local TransferSec = GeneralTab:Section({ Title = "Auto Transfer", Icon = "send", Column = 1 })
+
+	local SelectPlayerDD = TransferSec:Dropdown({
+		Title = "Select Player",
+		Values = AutoTransfer_BuildPlayerList(),
+		Value = nil,
+		Clearable = true,
+		AllowNone = true,
+		SearchBarEnabled = true,
+		Flag = "AutoTransferPlayer",
+		Callback = function(val)
+			if type(val) == "string" and transferPlayerMap[val] then
+				AutoState.transferTarget = transferPlayerMap[val]
+			else
+				AutoState.transferTarget = nil
+			end
+		end,
+	})
+	transferDropdownRef = SelectPlayerDD
+
+	local function refreshTransferPlayers()
+		local prevLabel = AutoState.transferTarget and AutoState.transferTarget.label
+		local labels = AutoTransfer_BuildPlayerList()
+		if SelectPlayerDD and SelectPlayerDD.Refresh then
+			SelectPlayerDD:Refresh(labels)
+		end
+		if prevLabel and not transferPlayerMap[prevLabel] then
+			AutoState.transferTarget = nil
+			if SelectPlayerDD and SelectPlayerDD.Set then
+				SelectPlayerDD:Set(nil, true)
+			end
+		end
+	end
+
+	table.insert(connections, Players.PlayerAdded:Connect(function()
+		task.defer(refreshTransferPlayers)
+	end))
+	table.insert(connections, Players.PlayerRemoving:Connect(function()
+		task.defer(refreshTransferPlayers)
+	end))
+
+	transferSliderRef = TransferSec:Slider({
+		Title = "Amount Money",
+		Min = 1000,
+		Max = 1000000,
+		Default = 50000,
+		Step = 1000,
+		Unit = "$",
+		Flag = "AutoTransferAmount",
+		Callback = function(val)
+			AutoState.transferAmount = math.floor(tonumber(val) or 0)
+		end,
+	})
+
+	TransferSec:Toggle({
+		Title = "Auto Transfer",
+		Value = false,
+		Flag = "AutoTransferEnabled",
+		Callback = function(on)
+			AutoState.autoTransfer = (on == true)
+			if AutoState.autoTransfer then
+				task.spawn(AutoTransfer_TryOnce)
 			end
 		end,
 	})
@@ -16102,6 +16648,18 @@ task.spawn(function()
 	end
 end)
 
+-- Periodic Auto Transfer loop (exact bank check + keep >= 10k)
+task.spawn(function()
+	while running do
+		if AutoState.autoTransfer then
+			pcall(AutoTransfer_TryOnce)
+			task.wait(1.5)
+		else
+			task.wait(0.35)
+		end
+	end
+end)
+
 -- Periodic coordinate refresh
 task.spawn(function()
 	while running do
@@ -16115,6 +16673,7 @@ if getgenv then
 		Start = AutoFarm_Start,
 		Stop = AutoFarm_Stop,
 		BypassTP = BypassTP,
+		FastRecovery = FastRecovery_Apply,
 		RefreshCoords = RefreshAllCoords,
 		GetCoords = function() return Coords end,
 		GetState = function() return AutoState end,
@@ -16122,6 +16681,7 @@ if getgenv then
 
 	getgenv()._SaimaiFarmOreCleanup = function()
 		running = false
+		pcall(function() RunService:UnbindFromRenderStep("DuckX_TPFallGuard") end)
 		AutoFarm_Stop("cleanup")
 		for _, conn in ipairs(connections) do
 			pcall(function() conn:Disconnect() end)
