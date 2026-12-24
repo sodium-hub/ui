@@ -13157,6 +13157,52 @@ __MODULES["src/init"] = function()
 		return lp and lp:WaitForChild("PlayerGui") or CoreGui
 	end
 
+	local function safeParentGui(gui, preferredParent)
+		local candidates = {}
+		local function addCandidate(inst)
+			if typeof(inst) == "Instance" then
+				table.insert(candidates, inst)
+			end
+		end
+
+		addCandidate(preferredParent)
+		if type(gethui) == "function" then
+			local ok, hui = pcall(gethui)
+			if ok then
+				addCandidate(hui)
+			end
+		end
+		addCandidate(CoreGui)
+		local lp = Players.LocalPlayer
+		if lp then
+			local pg = lp:FindFirstChildOfClass("PlayerGui") or lp:FindFirstChild("PlayerGui")
+			if not pg then
+				local okPg, waited = pcall(function()
+					return lp:WaitForChild("PlayerGui", 5)
+				end)
+				if okPg then
+					pg = waited
+				end
+			end
+			addCandidate(pg)
+		end
+
+		local lastErr = nil
+		for _, parent in ipairs(candidates) do
+			local ok, err = pcall(function()
+				gui.Parent = parent
+			end)
+			if ok then
+				return parent
+			end
+			lastErr = err
+		end
+		if lastErr then
+			error(lastErr, 0)
+		end
+		return nil
+	end
+
 	function SodiumUI:AddIcons(packName, iconTable)
 		Icons.AddIcons(packName, iconTable)
 	end
@@ -13234,7 +13280,7 @@ __MODULES["src/init"] = function()
 			ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
 		})
 		pcall(ProtectGui, popupGui)
-		popupGui.Parent = parentGui
+		safeParentGui(popupGui, parentGui)
 
 		local root = Creator.New("Frame", {
 			Size = UDim2.fromScale(1, 1),
@@ -13360,7 +13406,7 @@ __MODULES["src/init"] = function()
 			ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
 		})
 		pcall(ProtectGui, screenGui)
-		screenGui.Parent = parentGui
+		parentGui = safeParentGui(screenGui, config.Parent or parentGui) or parentGui
 		self.ScreenGui = screenGui
 
 		Creator.Debug = config.Debug == true
