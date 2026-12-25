@@ -918,7 +918,7 @@ local function BypassTP(targetPos, opts)
 
 	local goalPos = (typeof(opts.targetCFrame) == "CFrame") and opts.targetCFrame.Position or targetPos
 	local arriveR = opts.arriveRadius or 6.5
-	if (hrp.Position - goalPos).Magnitude <= arriveR or (opts.stopCheck and opts.stopCheck(hrp.Position)) then
+	if not opts.forceRagdoll and ((hrp.Position - goalPos).Magnitude <= arriveR or (opts.stopCheck and opts.stopCheck(hrp.Position))) then
 		if opts.lookAt or opts.targetCFrame then
 			local snapCF = makeTargetCFrame(hrp.Position, opts, hrp.CFrame)
 			ch:PivotTo(snapCF)
@@ -936,9 +936,9 @@ local function BypassTP(targetPos, opts)
 	end)
 	TPBridge.fallGuardUntil = math.max(TPBridge.fallGuardUntil, os.clock() + 3.0)
 
-	-- Tier 1: Zero-cooldown instant ground Micro-Hop (for adjustments <= 20 studs) with rubberband fallback
+	-- Tier 1: Zero-cooldown instant ground Micro-Hop ONLY for tiny nudges <= 2.2 studs (server rubberbands >= ~3.5 studs at ~0.35-0.45s)
 	local directDist = (hrp.Position - goalPos).Magnitude
-	if not opts.forceRagdoll and directDist <= 20 and ch:GetAttribute("SaimaiRagdoll") ~= true and (os.clock() - lastMicroHopAt) >= 1.8 then
+	if not opts.forceRagdoll and directDist <= 2.2 and ch:GetAttribute("SaimaiRagdoll") ~= true and (os.clock() - lastMicroHopAt) >= 1.2 then
 		local groundHit = raycastGroundForTP(ch, goalPos)
 		local hopPos = groundHit and Vector3.new(goalPos.X, groundHit.Position.Y + 3.0, goalPos.Z) or (goalPos + Vector3.new(0, 2.5, 0))
 		local hopCF = makeTargetCFrame(hopPos, opts, hrp.CFrame)
@@ -947,7 +947,7 @@ local function BypassTP(targetPos, opts)
 		zeroVelocity(ch, hrp)
 		resetSaimaiFallTracker(hrp)
 		setCharacterNoclip(ch, false, hopSaved)
-		local checkEnd = os.clock() + 0.16
+		local checkEnd = os.clock() + 0.48
 		while running and os.clock() < checkEnd do
 			if opts.requireEnabled and not AutoState.enabled then
 				return false, "disabled"
@@ -957,7 +957,8 @@ local function BypassTP(targetPos, opts)
 		if ch.Parent and hrp.Parent and hum.Health > 0 then
 			local errXZ = (Vector2.new(hrp.Position.X - goalPos.X, hrp.Position.Z - goalPos.Z)).Magnitude
 			local err3D = (hrp.Position - hopPos).Magnitude
-			if (errXZ <= 5.5 and err3D <= 8.5) or (opts.stopCheck and opts.stopCheck(hrp.Position)) then
+			local maxHopXZ = math.min(2.0, arriveR + 0.45)
+			if (errXZ <= maxHopXZ and err3D <= 3.5) or (opts.stopCheck and opts.stopCheck(hrp.Position)) then
 				lastMicroHopAt = os.clock()
 				zeroVelocity(ch, hrp)
 				resetSaimaiFallTracker(hrp)
@@ -999,7 +1000,7 @@ local function BypassTP(targetPos, opts)
 			return false, "disabled"
 		end
 
-		if (hrp.Position - goalPos).Magnitude <= arriveR or (opts.stopCheck and opts.stopCheck(hrp.Position)) then
+		if (not opts.forceRagdoll or tpAttempt > 1) and ((hrp.Position - goalPos).Magnitude <= arriveR or (opts.stopCheck and opts.stopCheck(hrp.Position))) then
 			if opts.lookAt or opts.targetCFrame then
 				ch:PivotTo(makeTargetCFrame(hrp.Position, opts, hrp.CFrame))
 				zeroVelocity(ch, hrp)
@@ -1211,7 +1212,7 @@ local function BypassTP(targetPos, opts)
 				zeroVelocity(ch, hrp)
 
 				if opts.fastAction == true then
-					-- Fast-action callers (e.g. Mining) only need ~0.55s sync hold
+					-- Fast-action callers (e.g. Mining / OreNPC / Seller) hold ~0.55s sync, recover, and verify
 					local syncEnd = os.clock() + 0.55
 					while running and ch.Parent and hrp.Parent and hum.Health > 0 and os.clock() < syncEnd do
 						if opts.requireEnabled and not AutoState.enabled then break end
@@ -1226,15 +1227,20 @@ local function BypassTP(targetPos, opts)
 					local finalPos = findSafeGroundPos(ch, goalPos)
 					ch:PivotTo(makeTargetCFrame(finalPos, opts, tpCF))
 					zeroVelocity(ch, hrp)
-				else
-					-- Keep noclip + PivotTo locked for the ENTIRE SaimaiRagdoll duration so newly streamed parts (e.g. WoodBox) never push character off-spot
-					AutoState.travelInfo = "⚡ BypassTP..."
-					local ragWaitEnd = os.clock() + 3.8
-					while running and ch.Parent and hrp.Parent and hum.Health > 0 and os.clock() < ragWaitEnd do
-						if opts.requireEnabled and not AutoState.enabled then break end
-						if ch:GetAttribute("SaimaiRagdoll") ~= true then
-							break
+					if not opts.skipVerify then
+						local verifyFast = os.clock() + 0.40
+						while running and ch.Parent and hrp.Parent and hum.Health > 0 and os.clock() < verifyFast do
+							if opts.requireEnabled and not AutoState.enabled then break end
+							RunService.Heartbeat:Wait()
 						end
+					end
+				else
+					-- Hold noclip + PivotTo for 1.95s (~1.25s before ragdoll ends so server settles character cleanly on dock/floor with 100% acceptance)
+					AutoState.travelInfo = "⚡ BypassTP..."
+					local holdEnd = os.clock() + (opts.holdSeconds or 1.95)
+					while running and ch.Parent and hrp.Parent and hum.Health > 0 and os.clock() < holdEnd do
+						if opts.requireEnabled and not AutoState.enabled then break end
+						if ch:GetAttribute("SaimaiRagdoll") ~= true then break end
 						RunService.Heartbeat:Wait()
 					end
 
@@ -1244,11 +1250,21 @@ local function BypassTP(targetPos, opts)
 					disableWoodBoxesIfNeeded()
 
 					if ch.Parent and hrp.Parent and hum.Health > 0 then
-						FastRecovery_Apply(ch, hum, hrp, { clearStun = true })
-						local settlePos = findSafeGroundPos(ch, goalPos)
-						local settleCF = makeTargetCFrame(settlePos, opts, tpCF)
-						ch:PivotTo(settleCF)
+						ch:PivotTo(tpCF)
 						zeroVelocity(ch, hrp)
+					end
+
+					local ragWaitEnd = os.clock() + 2.4
+					while running and ch.Parent and hrp.Parent and hum.Health > 0 and os.clock() < ragWaitEnd do
+						if opts.requireEnabled and not AutoState.enabled then break end
+						if nearWoodBox then disableWoodBoxesIfNeeded() end
+						if ch:GetAttribute("SaimaiRagdoll") ~= true then break end
+						RunService.Heartbeat:Wait()
+					end
+
+					if ch.Parent and hrp.Parent and hum.Health > 0 then
+						disableWoodBoxesIfNeeded()
+						FastRecovery_Apply(ch, hum, hrp, { clearStun = true })
 						task.defer(function()
 							if running and ch.Parent and hum.Parent and hum.Health > 0 then
 								disableWoodBoxesIfNeeded()
@@ -1258,11 +1274,36 @@ local function BypassTP(targetPos, opts)
 					end
 					TPBridge.recoverUntil = 0
 
-					-- Post-recovery settle check (0.60s) to detect any delayed server rubberband immediately
-					local verifyEnd = os.clock() + 0.60
+					-- Post-recovery settle verify (0.55s) to catch any delayed server rubberband immediately
+					local verifyEnd = os.clock() + 0.55
 					while running and ch.Parent and hrp.Parent and hum.Health > 0 and os.clock() < verifyEnd do
 						if opts.requireEnabled and not AutoState.enabled then break end
+						if nearWoodBox then disableWoodBoxesIfNeeded() end
 						RunService.Heartbeat:Wait()
+					end
+
+					-- Optional dead-center micro-step (<= 2.1 studs/step, e.g. Box2 center) once cleanly settled inside target radius
+					if opts.exactCenter and running and ch.Parent and hrp.Parent and hum.Health > 0 and (not opts.requireEnabled or AutoState.enabled) then
+						local dXZ = (Vector2.new(hrp.Position.X - tpPos.X, hrp.Position.Z - tpPos.Z)).Magnitude
+						if dXZ > 0.35 and dXZ <= 3.5 and math.abs(hrp.Position.Y - tpPos.Y) <= 4.0 then
+							disableWoodBoxesIfNeeded()
+							local steps = math.max(1, math.ceil(dXZ / 2.1))
+							local fromP = hrp.Position
+							for si = 1, steps do
+								if not (running and ch.Parent and hrp.Parent and hum.Health > 0) then break end
+								if opts.requireEnabled and not AutoState.enabled then break end
+								disableWoodBoxesIfNeeded()
+								local a = si / steps
+								local stepP = Vector3.new(fromP.X, hrp.Position.Y, fromP.Z):Lerp(Vector3.new(tpPos.X, hrp.Position.Y, tpPos.Z), a)
+								ch:PivotTo(makeTargetCFrame(stepP, opts, tpCF))
+								zeroVelocity(ch, hrp)
+								local waitT = os.clock() + (si < steps and 0.25 or 0.40)
+								while running and ch.Parent and hrp.Parent and hum.Health > 0 and os.clock() < waitT do
+									if opts.requireEnabled and not AutoState.enabled then break end
+									RunService.Heartbeat:Wait()
+								end
+							end
+						end
 					end
 				end
 			end)
@@ -1273,8 +1314,10 @@ local function BypassTP(targetPos, opts)
 			resetSaimaiFallTracker(hrp)
 
 			if ok and ch.Parent and hrp.Parent and hum.Health > 0 then
+				local groundRefY = findSafeGroundPos(ch, goalPos).Y
 				local postDistXZ = (Vector2.new(hrp.Position.X - goalPos.X, hrp.Position.Z - goalPos.Z)).Magnitude
-				if postDistXZ <= math.max(8.0, arriveR + 2.0) or (opts.stopCheck and opts.stopCheck(hrp.Position)) then
+				local acceptXZ = opts.arriveRadius and math.max(opts.arriveRadius + 0.75, 1.8) or 8.0
+				if (postDistXZ <= acceptXZ and math.abs(hrp.Position.Y - groundRefY) <= 5.0) or (opts.stopCheck and opts.stopCheck(hrp.Position)) then
 					AutoState.isGliding = false
 					AutoState.travelInfo = ""
 					RefreshAllCoords()
@@ -1917,6 +1960,56 @@ end
 -- ============================================================
 -- 6. LIFECYCLE & STATE MACHINE TICK
 -- ============================================================
+local FishState = {
+	casting = false,
+	inGame = false,
+	activeToken = nil,
+	consecutiveMisses = 0,
+	lastCatchAt = 0,
+	lastCastAt = 0,
+	currentSpot = nil, -- { stand = Vector3, water = Vector3 }
+	lastSpotPos = nil, -- previous trip's spot so next trip never repeats it
+	shoreSpots = {}, -- cached valid shoreline spots
+	shoreSpotsAt = 0,
+}
+
+local function setFishWoodBoxesCollide(enabled)
+	for _, d in ipairs(Workspace:GetChildren()) do
+		if d.Name == "DP_CSS_WoodBox_1" and d:IsA("BasePart") then
+			pcall(function() d.CanCollide = enabled end)
+		end
+	end
+end
+
+table.insert(connections, Workspace.ChildAdded:Connect(function(child)
+	if running and AutoState.enabled and AutoState.farmMode == "Fishing" and child.Name == "DP_CSS_WoodBox_1" and child:IsA("BasePart") then
+		pcall(function() child.CanCollide = false end)
+	end
+end))
+
+local function restoreFishWoodBoxesWhenClear()
+	local ch = LocalPlayer.Character
+	local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
+	local boxPos = Vector3.new(7247.827, 636.72, -166.886)
+	if not hrp or (hrp.Position - boxPos).Magnitude > 12 then
+		setFishWoodBoxesCollide(true)
+		return
+	end
+	-- Wait asynchronously until player walks/TPs out of Box2 before restoring CanCollide (prevents crate-roof pop)
+	task.spawn(function()
+		local deadline = os.clock() + 20
+		while os.clock() < deadline and not (AutoState.enabled and AutoState.farmMode == "Fishing") do
+			local c = LocalPlayer.Character
+			local h = c and c:FindFirstChild("HumanoidRootPart")
+			if not h or (h.Position - boxPos).Magnitude > 12 then
+				setFishWoodBoxesCollide(true)
+				return
+			end
+			task.wait(0.25)
+		end
+	end)
+end
+
 local function AutoFarm_Stop(reason)
 	AutoState.enabled = false
 	AutoState.isGliding = false
@@ -1924,6 +2017,13 @@ local function AutoFarm_Stop(reason)
 	if AutoState.phase == "FARM_ROCK" and FarmRemote then
 		pcall(function() FarmRemote:InvokeServer("stop") end)
 	end
+	if (FishState.casting or FishState.inGame) and RPSet2Request then
+		pcall(function() RPSet2Request:InvokeServer("fishStop") end)
+	end
+	FishState.casting = false
+	FishState.inGame = false
+	FishState.activeToken = nil
+	restoreFishWoodBoxesWhenClear()
 	local ch = LocalPlayer.Character
 	local hum = ch and ch:FindFirstChildOfClass("Humanoid")
 	if ch and hum then
@@ -1941,6 +2041,13 @@ local function AutoFarm_Start()
 	end
 	AutoState.lastError = ""
 	AutoState.zone = nil
+	FishState.casting = false
+	FishState.inGame = false
+	FishState.activeToken = nil
+	FishState.currentSpot = nil
+	FishState.consecutiveMisses = 0
+	FishState.lastCastAt = 0
+	FishState.lastCatchAt = 0
 	AutoState.phase = "PREP"
 	AutoState.enabled = true
 	RefreshAllCoords()
@@ -2501,16 +2608,6 @@ end
 -- 6B. AUTO FARM FISHING
 -- ============================================================
 local FISH_IDS = { "Fish", "Mackerel", "Squid", "Salmon", "Crab", "Tuna", "Shark", "Treasure" }
-local FishState = {
-	casting = false,
-	inGame = false,
-	lastCatchAt = 0,
-	lastCastAt = 0,
-	currentSpot = nil, -- { stand = Vector3, water = Vector3 }
-	lastSpotPos = nil, -- previous trip's spot so next trip never repeats it
-	shoreSpots = {}, -- cached valid shoreline spots
-	shoreSpotsAt = 0,
-}
 
 local function AutoFarm_IsFishFull()
 	for _, id in ipairs(FISH_IDS) do
@@ -2598,14 +2695,6 @@ local function pickNonRepeatingSpot(pool, excludePos)
 		end
 	end
 	return bestSpot.stand, bestSpot.water, bestSpot.isWoodBox == true
-end
-
-local function setFishWoodBoxesCollide(enabled)
-	for _, d in ipairs(Workspace:GetChildren()) do
-		if d.Name == "DP_CSS_WoodBox_1" and d:IsA("BasePart") then
-			pcall(function() d.CanCollide = enabled end)
-		end
-	end
 end
 
 local ENCLOSED_FISHING_CANDIDATES = {
@@ -2832,7 +2921,7 @@ local function openNearestVending(VendingReq, bypassOpts, minCost)
 	local vendPos, vendDist, vendPP = findNearestVendingStandPos(hrp.Position)
 	if not vendPos then return false, "no_vending_machine" end
 
-	if vendDist > 9 then
+	if vendDist > 6.0 then
 		local okTP, errTP = BypassTP(vendPos, bypassOpts or {})
 		if not okTP then return false, tostring(errTP) end
 	end
@@ -3005,6 +3094,13 @@ local function AutoFarm_SellFish()
 	if hrp and (hrp.Position - Coords.sellerPos).Magnitude > 8.5 then
 		local okTP = BypassTP(standPos, { requireEnabled = true, lookAt = Coords.sellerPos })
 		if not okTP or not AutoState.enabled then return false end
+		RefreshAllCoords()
+		ch = LocalPlayer.Character
+		hrp = ch and ch:FindFirstChild("HumanoidRootPart")
+		if not hrp or (hrp.Position - Coords.sellerPos).Magnitude > 10.5 then
+			local okTP2 = BypassTP(getNpcStandPos(Coords.sellerModel, Coords.sellerPos), { requireEnabled = true, lookAt = Coords.sellerPos })
+			if not okTP2 or not AutoState.enabled then return false end
+		end
 	end
 	local cashBefore = AutoFarm_GetCash()
 	local openOk = false
@@ -3149,12 +3245,12 @@ local function AutoFarm_FishingTick()
 			FishState.activeToken = nil
 			task.wait(0.5)
 		end
-		setFishWoodBoxesCollide(true)
 		if FishState.currentSpot then
 			FishState.lastSpotPos = FishState.currentSpot.stand
 			FishState.currentSpot = nil
 		end
 		AutoFarm_SellFish()
+		restoreFishWoodBoxesWhenClear()
 		return
 	end
 
@@ -3171,7 +3267,7 @@ local function AutoFarm_FishingTick()
 		local fz = Workspace:FindFirstChild("SaimaiFishingZone")
 		local inWater = (not hum) or (hum:GetState() == Enum.HumanoidStateType.Swimming) or (ch:GetAttribute("SaimaiInWater") == true)
 		local outOfZone = (not hrp) or (not (fz and fz:IsA("BasePart"))) or (not (RPSet2Config and RPSet2Config.inFishingZone(hrp.Position))) or inWater
-		local drifted = hrp and FishState.currentSpot and FishState.currentSpot.stand and ((hrp.Position - FishState.currentSpot.stand).Magnitude > 5.0)
+		local drifted = hrp and FishState.currentSpot and FishState.currentSpot.stand and ((hrp.Position - FishState.currentSpot.stand).Magnitude > 3.5)
 		-- Do not abort an active cast/minigame on Balt <= 0 because casting the final bait consumes it immediately
 		local missingGear = (AutoFarm_Count("RodLv1") < 1)
 		if outOfZone or drifted or missingGear then
@@ -3215,16 +3311,23 @@ local function AutoFarm_FishingTick()
 			FishState.currentSpot = nil
 		end
 		local sPos, wPos, isWoodBox = findFishingSpotAndLookDir(FishState.lastSpotPos)
-		if sPos and wPos then
-			FishState.currentSpot = { stand = sPos, water = wPos, isWoodBox = isWoodBox == true }
-			FishState.lastSpotPos = sPos
-		end
-		setFishWoodBoxesCollide(not (isWoodBox == true))
-		local targetStand = sPos or KNOWN_FISHING_SPOTS[1].stand
-		local okTP = BypassTP(targetStand, { requireEnabled = true, lookAt = wPos or KNOWN_WOODBOX_SPOT.water, arriveRadius = 0.5 })
-		setFishWoodBoxesCollide(false)
+		FishState.currentSpot = {
+			stand = sPos or KNOWN_WOODBOX_SPOT.stand,
+			water = wPos or KNOWN_WOODBOX_SPOT.water,
+			isWoodBox = isWoodBox ~= false,
+		}
+		FishState.lastSpotPos = FishState.currentSpot.stand
+		setFishWoodBoxesCollide(not (FishState.currentSpot.isWoodBox == true))
+		local okTP = BypassTP(FishState.currentSpot.stand, {
+			requireEnabled = true,
+			lookAt = FishState.currentSpot.water,
+			arriveRadius = 0.5,
+			exactCenter = true,
+			forceRagdoll = true,
+		})
+		setFishWoodBoxesCollide(not (FishState.currentSpot.isWoodBox == true))
 		if not okTP or not AutoState.enabled then
-			setFishWoodBoxesCollide(true)
+			restoreFishWoodBoxesWhenClear()
 			return
 		end
 
@@ -3241,41 +3344,49 @@ local function AutoFarm_FishingTick()
 		if not (hrp and hum) then return end
 	end
 
-	-- If already inside SaimaiFishingZone with no spot yet, pick a spot (WoodBox/hidden first) and TP there if needed
+	-- Ensure Box2 spot is locked & TP directly inside Box2 if off-spot (no staging)
 	if not FishState.currentSpot or not FishState.currentSpot.water then
 		local sPos, wPos, isWoodBox = findFishingSpotAndLookDir(FishState.lastSpotPos)
-		if sPos and wPos then
-			FishState.currentSpot = { stand = sPos, water = wPos, isWoodBox = isWoodBox == true }
-			FishState.lastSpotPos = sPos
-			setFishWoodBoxesCollide(not (isWoodBox == true))
-			local distXZ = (Vector2.new(hrp.Position.X - sPos.X, hrp.Position.Z - sPos.Z)).Magnitude
-			if distXZ > 0.25 then
-				local okTP = BypassTP(sPos, { requireEnabled = true, lookAt = wPos, arriveRadius = 0.25 })
-				if not okTP or not AutoState.enabled then
-					setFishWoodBoxesCollide(true)
-					return
-				end
-				ch = LocalPlayer.Character
-				hrp = ch and ch:FindFirstChild("HumanoidRootPart")
-				hum = ch and ch:FindFirstChildOfClass("Humanoid")
-				if not (hrp and hum) then return end
-			end
-		else
-			FishState.currentSpot = { stand = hrp.Position, water = KNOWN_FISHING_SPOTS[1].water }
-			FishState.lastSpotPos = hrp.Position
-		end
+		FishState.currentSpot = {
+			stand = sPos or KNOWN_WOODBOX_SPOT.stand,
+			water = wPos or KNOWN_WOODBOX_SPOT.water,
+			isWoodBox = isWoodBox ~= false,
+		}
+		FishState.lastSpotPos = FishState.currentSpot.stand
 	end
 
+	setFishWoodBoxesCollide(not (FishState.currentSpot.isWoodBox == true))
 	local standPos = FishState.currentSpot and FishState.currentSpot.stand
 	local waterPos = FishState.currentSpot and FishState.currentSpot.water
 	if standPos and waterPos then
+		local horizDrift = (Vector2.new(hrp.Position.X - standPos.X, hrp.Position.Z - standPos.Z)).Magnitude
+		if horizDrift > 1.8 then
+			AutoState.phase = "TP_TO_FISH"
+			local okTP = BypassTP(standPos, {
+				requireEnabled = true,
+				lookAt = waterPos,
+				arriveRadius = 0.5,
+				exactCenter = true,
+				forceRagdoll = (horizDrift > 2.2),
+			})
+			setFishWoodBoxesCollide(not (FishState.currentSpot.isWoodBox == true))
+			if not okTP or not AutoState.enabled then
+				restoreFishWoodBoxesWhenClear()
+				return
+			end
+			ch = LocalPlayer.Character
+			hrp = ch and ch:FindFirstChild("HumanoidRootPart")
+			hum = ch and ch:FindFirstChildOfClass("Humanoid")
+			if not (hrp and hum) then return end
+			horizDrift = (Vector2.new(hrp.Position.X - standPos.X, hrp.Position.Z - standPos.Z)).Magnitude
+		end
+
 		local flatStand = Vector3.new(standPos.X, hrp.Position.Y, standPos.Z)
 		local lookTarget = Vector3.new(waterPos.X, hrp.Position.Y, waterPos.Z)
 		local dir = lookTarget - flatStand
-		local horizDrift = (Vector2.new(hrp.Position.X - standPos.X, hrp.Position.Z - standPos.Z)).Magnitude
 		local needRotate = dir.Magnitude > 0.1 and hrp.CFrame.LookVector:Dot(dir.Unit) < 0.98
-		if horizDrift > 0.08 or needRotate then
-			local targetPos = (horizDrift > 0.08 and horizDrift <= 6.5) and flatStand or hrp.Position
+		if (horizDrift > 0.35 and horizDrift <= 1.8) or needRotate then
+			local targetPos = (horizDrift > 0.35 and horizDrift <= 1.8) and flatStand or hrp.Position
 			if dir.Magnitude > 0.1 then
 				local u = dir.Unit
 				hrp.CFrame = CFrame.lookAt(targetPos, targetPos + u)
@@ -3288,6 +3399,9 @@ local function AutoFarm_FishingTick()
 			end
 			hum:Move(Vector3.zero)
 			zeroVelocity(ch, hrp)
+			if horizDrift > 0.35 then
+				task.wait(0.35)
+			end
 		end
 	end
 
@@ -3305,13 +3419,18 @@ local function AutoFarm_FishingTick()
 				local sPos, wPos, isWoodBox = findFishingSpotAndLookDir(hrp.Position)
 				local distXZ = sPos and (Vector2.new(hrp.Position.X - sPos.X, hrp.Position.Z - sPos.Z)).Magnitude or 999
 				setFishWoodBoxesCollide(not (isWoodBox == true))
-				if sPos and distXZ > 3.5 then
+				if sPos and distXZ > 1.25 then
 					FishState.currentSpot = { stand = sPos, water = wPos, isWoodBox = isWoodBox == true }
 					FishState.lastSpotPos = sPos
-					BypassTP(sPos, { requireEnabled = true, lookAt = wPos, arriveRadius = 0.5 })
+					BypassTP(sPos, {
+						requireEnabled = true,
+						lookAt = wPos,
+						arriveRadius = 0.5,
+						exactCenter = true,
+						forceRagdoll = (distXZ > 2.2),
+					})
 					setFishWoodBoxesCollide(not (isWoodBox == true))
 				else
-					-- Already at Box2: just re-orient cleanly toward water and wait briefly without re-TPing
 					task.wait(0.45)
 				end
 			else
@@ -3453,6 +3572,10 @@ if RPSet2Push then
 					end
 				end)
 			end
+		elseif kind == "fishStop" then
+			FishState.inGame = false
+			FishState.casting = false
+			FishState.activeToken = nil
 		elseif kind == "fishGameEnd" or kind == "fishCatch" then
 			FishState.inGame = false
 			FishState.casting = false
