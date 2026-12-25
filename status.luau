@@ -3,13 +3,12 @@ repeat task.wait() until game:IsLoaded()
 local _duckEnv = (type(getgenv) == "function" and getgenv()) or _G
 _duckEnv.DuckX_CONFIG = _duckEnv.DuckX_CONFIG or {
 	room_type = {"Roleplay"}, -- Training / Roleplay
-	Room_Number = 150,
-	Auto_Transfer = false, -- true / false
-	Transfer_Account = "", -- เลขบัญชีธนาคาร 10 หลัก (ใส่ขีดหรือไม่ใส่ก็ได้ เช่น "924-8-23436-9")
-	Transfer_Target = "sodium8883", -- Roblox Username ผู้รับแบบเป๊ะๆ (ตัวเล็ก-ใหญ่ต้องตรงกัน)
-	Transfer_At = 50000, -- โอนเมื่อเงินในบัญชี >= 50,000
-	Transfer_Keep = 10000, -- เงินขั้นต่ำที่ต้องเหลือติดบัญชี (ไม่ต่ำกว่า 10,000)
-	Auto_Reward = true, -- true / false (รับ Daily Login + Online Rewards อัตโนมัติทันทีเมื่อรับได้)
+	Auto_Transfer = true,
+	Transfer_ID_Bank = "924-8-23436-9",
+	Transfer_username = "sodium8883",
+	Transfer_At = 25000,
+	Transfer_Keep = 5000,
+	Auto_Reward = true, -- true / false
 }
 
 local function DuckX_AutoJoinConfiguredRoom()
@@ -24,10 +23,6 @@ local function DuckX_AutoJoinConfiguredRoom()
 	local isRoleplay = (roomType == "roleplay" or roomType == "rp")
 	local isTraining = (roomType == "training" or roomType == "train")
 	if not (isRoleplay or isTraining) then return end
-
-	local roomNum = tonumber(cfg.Room_Number or cfg.room_number)
-	if not roomNum or roomNum < 1 then return end
-	roomNum = math.floor(roomNum)
 
 	local ReplicatedStorage = game:GetService("ReplicatedStorage")
 	local Players = game:GetService("Players")
@@ -62,21 +57,27 @@ local function DuckX_AutoJoinConfiguredRoom()
 
 	if isRoleplay then
 		local done = false
-		local canJoin = true
-		local locked = false
+		local bestRoomId = nil
+		local bestCount = math.huge
 		local conn
 		conn = roomRemote.OnClientEvent:Connect(function(ev, data)
 			if ev == "rpRoomsData" and type(data) == "table" then
 				local rooms = data.rooms
-				local info = type(rooms) == "table" and rooms[roomNum]
-				if type(info) == "table" and info.canJoin == false then
-					canJoin = false
+				if type(rooms) == "table" then
+					for roomId = 100, 150 do
+						local info = rooms[roomId] or rooms[tostring(roomId)]
+						if type(info) == "table" and info.canJoin ~= false and info.locked ~= true then
+							local cnt = tonumber(info.players) or tonumber(info.count) or tonumber(info.playerCount) or tonumber(info.current) or (type(info.members) == "table" and #info.members) or 0
+							local maxP = tonumber(info.maxPlayers) or tonumber(info.max) or math.huge
+							if cnt < maxP and cnt < bestCount then
+								bestCount = cnt
+								bestRoomId = roomId
+							end
+						end
+					end
 				end
 				done = true
-			elseif ev == "rpError" and type(data) == "table" then
-				if data.locked then
-					locked = true
-				end
+			elseif ev == "rpError" then
 				done = true
 			end
 		end)
@@ -86,15 +87,15 @@ local function DuckX_AutoJoinConfiguredRoom()
 			task.wait(0.05)
 		end
 		if conn then conn:Disconnect() end
-		if not locked and canJoin then
+		if bestRoomId then
 			pcall(function()
-				roomRemote:FireServer("rpJoin", { roomId = roomNum })
+				roomRemote:FireServer("rpJoin", { roomId = bestRoomId })
 			end)
 			task.wait(1.5)
 		end
 	elseif isTraining then
 		pcall(function()
-			roomRemote:FireServer("joinRoom", { roomId = roomNum })
+			roomRemote:FireServer("joinRoom", { roomId = 100 })
 		end)
 		local waitDeadline = os.clock() + 5
 		while os.clock() < waitDeadline and LocalPlayer:GetAttribute("SaimaiInLobby") == true do
@@ -490,6 +491,7 @@ local TPBridge = {
 	applyFn = nil,
 	motorPlayer = nil,
 	camRenderFn = nil,
+	camRenderScannedAt = 0,
 	boundChar = nil,
 }
 
@@ -517,7 +519,8 @@ local function refreshSaimaiCamBridge()
 			end
 		end
 	end
-	if not TPBridge.camRenderFn and type(getgc) == "function" and debug.getinfo and debug.getupvalues then
+	if not TPBridge.camRenderFn and (os.clock() - TPBridge.camRenderScannedAt) >= 60 and type(getgc) == "function" and debug.getinfo and debug.getupvalues then
+		TPBridge.camRenderScannedAt = os.clock()
 		for _, fn in ipairs(getgc(false)) do
 			if type(fn) == "function" then
 				local okI, di = pcall(debug.getinfo, fn)
@@ -533,8 +536,10 @@ local function refreshSaimaiCamBridge()
 	end
 end
 
-local function resetSaimaiFallTracker(hrp)
-	refreshSaimaiCamBridge()
+local function resetSaimaiFallTracker(hrp, skipBridgeScan)
+	if not skipBridgeScan then
+		refreshSaimaiCamBridge()
+	end
 	local rfn = TPBridge.camRenderFn
 	if rfn and debug.getupvalue and debug.setupvalue and hrp and hrp.Parent then
 		pcall(function()
@@ -681,7 +686,7 @@ RunService:BindToRenderStep("DuckX_TPFallGuard", Enum.RenderPriority.Camera.Valu
 	local ch = LocalPlayer.Character
 	local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
 	if hrp and hrp.Parent then
-		resetSaimaiFallTracker(hrp)
+		resetSaimaiFallTracker(hrp, true)
 	end
 end)
 
@@ -898,7 +903,7 @@ local function BypassTP(targetPos, opts)
 			LocalPlayer:RequestStreamAroundAsync(goalPos, 4)
 		end)
 	end)
-	TPBridge.fallGuardUntil = math.max(TPBridge.fallGuardUntil, os.clock() + 8.0)
+	TPBridge.fallGuardUntil = math.max(TPBridge.fallGuardUntil, os.clock() + 3.0)
 
 	-- Tier 1: Zero-cooldown instant ground Micro-Hop (for adjustments <= 20 studs) with rubberband fallback
 	local directDist = (hrp.Position - goalPos).Magnitude
@@ -964,7 +969,11 @@ local function BypassTP(targetPos, opts)
 				return false, "dead"
 			end
 			AutoState.travelInfo = string.format("⏳ รอคูลดาวน์ TP (%.1fวิ)", math.max(0, cdEnd - os.clock()))
-			task.wait(0.05)
+			if (cdEnd - os.clock()) <= 0.15 then
+				RunService.Heartbeat:Wait()
+			else
+				task.wait(0.05)
+			end
 		end
 	end
 
@@ -1088,6 +1097,12 @@ local function BypassTP(targetPos, opts)
 
 		local tpPos = findSafeGroundPos(ch, goalPos)
 		local tpCF = makeTargetCFrame(tpPos, opts, hrp.CFrame)
+		local chParts = {}
+		for _, part in ipairs(ch:GetDescendants()) do
+			if part:IsA("BasePart") then
+				table.insert(chParts, part)
+			end
+		end
 
 		stepConn = RunService.Stepped:Connect(function()
 			if type(savedCollide) == "table" then
@@ -1096,7 +1111,12 @@ local function BypassTP(targetPos, opts)
 				end
 			end
 			if ch and ch.Parent and hrp and hrp.Parent then
-				zeroVelocity(ch, hrp)
+				for _, part in ipairs(chParts) do
+					if part.Parent then
+						part.AssemblyLinearVelocity = Vector3.zero
+						part.AssemblyAngularVelocity = Vector3.zero
+					end
+				end
 				ch:PivotTo(tpCF)
 			end
 		end)
@@ -1108,7 +1128,6 @@ local function BypassTP(targetPos, opts)
 		local syncEnd = os.clock() + 0.46
 		while running and ch.Parent and hrp.Parent and hum.Health > 0 and os.clock() < syncEnd do
 			if opts.requireEnabled and not AutoState.enabled then break end
-			zeroVelocity(ch, hrp)
 			RunService.Heartbeat:Wait()
 		end
 
@@ -2378,6 +2397,8 @@ local FishState = {
 	lastCastAt = 0,
 	currentSpot = nil, -- { stand = Vector3, water = Vector3 }
 	lastSpotPos = nil, -- previous trip's spot so next trip never repeats it
+	shoreSpots = {}, -- cached valid shoreline spots
+	shoreSpotsAt = 0,
 }
 
 local function AutoFarm_IsFishFull()
@@ -2389,83 +2410,236 @@ local function AutoFarm_IsFishFull()
 	return false
 end
 
-local KNOWN_FISHING_SPOTS = {
-	{ stand = Vector3.new(7317.1, 636.7, -133.5), water = Vector3.new(7324.1, 621.9, -133.5) },
-	{ stand = Vector3.new(7259.9, 636.7, -166.5), water = Vector3.new(7266.9, 620.0, -166.5) },
-	{ stand = Vector3.new(7220.9, 636.7, -98.9),  water = Vector3.new(7220.9, 622.0, -91.9) },
-	{ stand = Vector3.new(7265.1, 636.7, -163.5), water = Vector3.new(7272.1, 620.0, -163.5) },
-	{ stand = Vector3.new(7226.1, 636.7, -95.9),  water = Vector3.new(7226.1, 622.0, -88.9) },
-	{ stand = Vector3.new(7275.5, 636.7, -157.5), water = Vector3.new(7282.5, 621.0, -157.5) },
-	{ stand = Vector3.new(7236.5, 636.7, -89.9),  water = Vector3.new(7236.5, 622.0, -82.9) },
-	{ stand = Vector3.new(7285.9, 636.7, -151.5), water = Vector3.new(7292.9, 621.9, -151.5) },
-	{ stand = Vector3.new(7246.9, 636.7, -83.9),  water = Vector3.new(7246.9, 622.0, -76.9) },
-	{ stand = Vector3.new(7296.3, 636.7, -145.5), water = Vector3.new(7296.3, 621.9, -152.5) },
+local FISH_SHORE_ANCHORS = {
+	Vector3.new(7234.1103515625, 626.2360229492188, -155.94375610351562),
+	Vector3.new(7232.10205078125, 622.6728515625, -149.4287872314453),
+	Vector3.new(7222.9697265625, 625.8848266601562, -139.8782196044922),
+	Vector3.new(7218.8427734375, 629.4483642578125, -135.60333251953125),
+	Vector3.new(7219.48291015625, 628.4207763671875, -131.78372192382812),
+	Vector3.new(7219.26220703125, 628.46240234375, -125.9926528930664),
+	Vector3.new(7218.30224609375, 628.8978271484375, -121.9511489868164),
+	Vector3.new(7210.8818359375, 627.8084716796875, -114.73738098144531),
+	Vector3.new(7212.455078125, 621.7794189453125, -106.39588165283203),
+	Vector3.new(7212.24951171875, 623.7465209960938, -109.62387084960938),
 }
+
+local FISH_SHORE_MIN_Y, FISH_SHORE_MAX_Y = math.huge, -math.huge
+for _, p in ipairs(FISH_SHORE_ANCHORS) do
+	if p.Y < FISH_SHORE_MIN_Y then FISH_SHORE_MIN_Y = p.Y end
+	if p.Y > FISH_SHORE_MAX_Y then FISH_SHORE_MAX_Y = p.Y end
+end
+
+local KNOWN_FISHING_SPOTS = {
+	{ stand = FISH_SHORE_ANCHORS[1],  water = FISH_SHORE_ANCHORS[1] + Vector3.new(8, -6, 0) },
+	{ stand = FISH_SHORE_ANCHORS[3],  water = FISH_SHORE_ANCHORS[3] + Vector3.new(6, -5, 0) },
+	{ stand = FISH_SHORE_ANCHORS[4],  water = FISH_SHORE_ANCHORS[4] + Vector3.new(6, -8, 0) },
+	{ stand = FISH_SHORE_ANCHORS[5],  water = FISH_SHORE_ANCHORS[5] + Vector3.new(6, -7, 0) },
+	{ stand = FISH_SHORE_ANCHORS[6],  water = FISH_SHORE_ANCHORS[6] + Vector3.new(6, -7, 0) },
+	{ stand = FISH_SHORE_ANCHORS[7],  water = FISH_SHORE_ANCHORS[7] + Vector3.new(6, -7, 0) },
+	{ stand = FISH_SHORE_ANCHORS[8],  water = FISH_SHORE_ANCHORS[8] + Vector3.new(6, -7, 0) },
+	{ stand = FISH_SHORE_ANCHORS[10], water = FISH_SHORE_ANCHORS[10] + Vector3.new(6, -4, 0) },
+}
+
+local function minPlayerDistance(pos)
+	local minD = math.huge
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if plr ~= LocalPlayer then
+			local ch = plr.Character
+			local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
+			local pPos = hrp and hrp.Position or (ch and ch:GetPivot().Position)
+			if pPos then
+				local d = (pPos - pos).Magnitude
+				if d < minD then minD = d end
+			end
+		end
+	end
+	return minD
+end
+
+local function isSpotClearOfPlayers(pos, minDist)
+	return minPlayerDistance(pos) >= (minDist or 5.5)
+end
 
 local function pickNonRepeatingSpot(pool, excludePos)
 	if #pool == 0 then return nil, nil end
-	if excludePos and #pool > 1 then
-		local filtered = {}
-		for _, s in ipairs(pool) do
-			if (s.stand - excludePos).Magnitude >= 10 then
-				table.insert(filtered, s)
+	local clearNonRepeat = {}
+	local clearAny = {}
+	for _, s in ipairs(pool) do
+		if isSpotClearOfPlayers(s.stand, 5.5) then
+			table.insert(clearAny, s)
+			if not excludePos or (s.stand - excludePos).Magnitude >= 8 then
+				table.insert(clearNonRepeat, s)
 			end
 		end
-		if #filtered > 0 then
-			pool = filtered
+	end
+	local chosenPool = (#clearNonRepeat > 0 and clearNonRepeat) or (#clearAny > 0 and clearAny) or nil
+	if chosenPool then
+		local pick = chosenPool[math.random(1, #chosenPool)]
+		return pick.stand, pick.water, pick.isWoodBox == true
+	end
+	-- All spots have nearby players: pick the spot furthest from any player
+	local bestSpot, bestDist = pool[1], -1
+	for _, s in ipairs(pool) do
+		local d = minPlayerDistance(s.stand)
+		if d > bestDist then
+			bestDist = d
+			bestSpot = s
 		end
 	end
-	local pick = pool[math.random(1, #pool)]
-	return pick.stand, pick.water
+	return bestSpot.stand, bestSpot.water, bestSpot.isWoodBox == true
 end
 
-local function findFishingSpotAndLookDir(excludePos)
-	local fz = Workspace:FindFirstChild("SaimaiFishingZone")
-	if not (fz and fz:IsA("BasePart")) then
-		return pickNonRepeatingSpot(KNOWN_FISHING_SPOTS, excludePos)
+local function setFishWoodBoxesCollide(enabled)
+	for _, d in ipairs(Workspace:GetChildren()) do
+		if d.Name == "DP_CSS_WoodBox_1" and d:IsA("BasePart") then
+			pcall(function() d.CanCollide = enabled end)
+		end
 	end
+end
+
+local ENCLOSED_FISHING_CANDIDATES = {
+	-- Enclosed under-pier corners (fallback when DP_CSS_WoodBox_1 is unavailable or occupied)
+	{ pos = Vector3.new(7202.5, 629.8, -104.5), lookDir = Vector3.new(1, 0, 0), isWoodBox = false },
+	{ pos = Vector3.new(7230.5, 629.8, -172.5), lookDir = Vector3.new(-0.707, 0, -0.707), isWoodBox = false },
+	{ pos = Vector3.new(7242.5, 627.8, -176.5), lookDir = Vector3.new(-0.707, 0, -0.707), isWoodBox = false },
+}
+
+local function buildHiddenFishingSpots()
+	local ch = LocalPlayer.Character
+	local fz = Workspace:FindFirstChild("SaimaiFishingZone")
+	local boxes = {}
+	for _, d in ipairs(Workspace:GetChildren()) do
+		if d.Name == "DP_CSS_WoodBox_1" and d:IsA("BasePart") then
+			table.insert(boxes, d)
+		end
+	end
+	local rp = RaycastParams.new()
+	rp.FilterType = Enum.RaycastFilterType.Exclude
+	local excl = {}
+	if ch then table.insert(excl, ch) end
+	if fz then table.insert(excl, fz) end
+	for _, b in ipairs(boxes) do table.insert(excl, b) end
+	rp.FilterDescendantsInstances = excl
+	rp.IgnoreWater = false
+
+	local hidden = {}
+	-- Priority 1: Exact geometric center of lower DP_CSS_WoodBox_1 crates (not edges)
+	if #boxes > 0 then
+		table.sort(boxes, function(a, b) return a.Position.Y < b.Position.Y end)
+		local baseY = boxes[1].Position.Y
+		for _, b in ipairs(boxes) do
+			if math.abs(b.Position.Y - baseY) < 2.0 then
+				local p = b.Position
+				if not RPSet2Config or RPSet2Config.inFishingZone(p) then
+					local g = Workspace:Raycast(Vector3.new(p.X, p.Y + 2, p.Z), Vector3.new(0, -12, 0), rp)
+					if g and g.Material ~= Enum.Material.Water then
+						local standPos = Vector3.new(p.X, g.Position.Y + 3.0, p.Z)
+						local bestWater, bestDist = nil, math.huge
+						for deg = 0, 355, 5 do
+							local rad = math.rad(deg)
+							local dir = Vector3.new(math.cos(rad), 0, math.sin(rad))
+							for d = 4, 16, 1 do
+								local w = Workspace:Raycast(standPos + dir * d + Vector3.new(0, 3, 0), Vector3.new(0, -36, 0), rp)
+								if w and w.Material == Enum.Material.Water and (standPos.Y - w.Position.Y) <= 30 then
+									if d < bestDist then
+										bestDist = d
+										bestWater = w.Position
+									end
+									break
+								end
+							end
+						end
+						if bestWater then
+							table.insert(hidden, { stand = standPos, water = bestWater, isWoodBox = true })
+						end
+					end
+				end
+			end
+		end
+	end
+	if #hidden > 0 then
+		return hidden
+	end
+
+	-- Priority 2: Enclosed under-pier corners
+	for _, cand in ipairs(ENCLOSED_FISHING_CANDIDATES) do
+		local p = cand.pos
+		if not RPSet2Config or RPSet2Config.inFishingZone(p) then
+			local g = Workspace:Raycast(p + Vector3.new(0, 2, 0), Vector3.new(0, -8, 0), rp)
+			if g and g.Material ~= Enum.Material.Water then
+				local standPos = Vector3.new(p.X, g.Position.Y + 3.0, p.Z)
+				local waterPos = nil
+				for d = 4, 16, 2 do
+					local w = Workspace:Raycast(standPos + cand.lookDir * d + Vector3.new(0, 3, 0), Vector3.new(0, -36, 0), rp)
+					if w and w.Material == Enum.Material.Water and (standPos.Y - w.Position.Y) <= 30 then
+						waterPos = w.Position
+						break
+					end
+				end
+				if waterPos then
+					table.insert(hidden, { stand = standPos, water = waterPos, isWoodBox = false })
+				end
+			end
+		end
+	end
+	return hidden
+end
+
+local function buildShoreFishingSpots()
 	local ch = LocalPlayer.Character
 	local rp = RaycastParams.new()
 	rp.FilterType = Enum.RaycastFilterType.Exclude
 	rp.FilterDescendantsInstances = ch and { ch } or {}
 	rp.IgnoreWater = false
 
-	local halfX = math.max(2, fz.Size.X * 0.5 - 5)
-	local halfZ = math.max(2, fz.Size.Z * 0.5 - 5)
-	local step = 6
-	local dockSpots = {}
-	local anySpots = {}
-	for dx = -halfX, halfX, step do
-		for dz = -halfZ, halfZ, step do
-			local worldXZ = (fz.CFrame * CFrame.new(dx, 0, dz)).Position
-			-- Raycast from just above pier deck (Y=650) to avoid high roofs/awnings
-			local gHit = Workspace:Raycast(Vector3.new(worldXZ.X, 650, worldXZ.Z), Vector3.new(0, -40, 0), rp)
-			if gHit and gHit.Material ~= Enum.Material.Water and gHit.Normal.Y >= 0.92 then
-				local standPos = Vector3.new(worldXZ.X, gHit.Position.Y + 3.0, worldXZ.Z)
-				if not RPSet2Config or RPSet2Config.inFishingZone(standPos) then
-					-- Ensure 2-stud body clearance around standPos (not inside boxes/posts)
-					local blocked = false
-					for _, off in ipairs({ Vector3.new(2, 0, 0), Vector3.new(-2, 0, 0), Vector3.new(0, 0, 2), Vector3.new(0, 0, -2) }) do
-						if Workspace:Raycast(standPos, off, rp) then
-							blocked = true
-							break
-						end
-					end
-					if not blocked then
-						for a = 0, 7 do
-							local rad = a * (math.pi * 0.25)
-							local dir = Vector3.new(math.cos(rad), 0, math.sin(rad))
-							-- Ensure clear line of sight toward the water (no railings/walls)
-							if not Workspace:Raycast(standPos + Vector3.new(0, 1, 0), dir * 5, rp) then
-								local w1 = Workspace:Raycast(standPos + dir * 7 + Vector3.new(0, 3, 0), Vector3.new(0, -34, 0), rp)
-								local w2 = Workspace:Raycast(standPos + dir * 10 + Vector3.new(0, 3, 0), Vector3.new(0, -34, 0), rp)
-								if w1 and w1.Material == Enum.Material.Water and w2 and w2.Material == Enum.Material.Water and (gHit.Position.Y - w1.Position.Y) <= 25 then
-									local spot = { stand = standPos, water = w1.Position }
-									table.insert(anySpots, spot)
-									if gHit.Position.Y >= 633 then
-										table.insert(dockSpots, spot)
+	local seenXZ = {}
+	local valid = {}
+	for i = 1, #FISH_SHORE_ANCHORS - 1 do
+		local a, b = FISH_SHORE_ANCHORS[i], FISH_SHORE_ANCHORS[i + 1]
+		local steps = math.max(1, math.floor((a - b).Magnitude / 3))
+		for s = 0, steps do
+			local base = a:Lerp(b, s / steps)
+			for _, dx in ipairs({ -2, 0, 2 }) do
+				local rx = math.floor((base.X + dx) * 2 + 0.5) / 2
+				local rz = math.floor(base.Z * 2 + 0.5) / 2
+				local key = tostring(rx) .. "," .. tostring(rz)
+				if not seenXZ[key] then
+					seenXZ[key] = true
+					-- Raycast from below the pier underside (maxY + 1.2) so we never hit the pier deck above
+					local gHit = Workspace:Raycast(Vector3.new(base.X + dx, FISH_SHORE_MAX_Y + 1.2, base.Z), Vector3.new(0, -14, 0), rp)
+					if gHit and gHit.Material ~= Enum.Material.Water and gHit.Normal.Y >= 0.50 then
+						local standPos = Vector3.new(base.X + dx, gHit.Position.Y + 3.0, base.Z)
+						if standPos.Y >= FISH_SHORE_MIN_Y and standPos.Y <= (FISH_SHORE_MAX_Y + 0.5) then
+							if not RPSet2Config or RPSet2Config.inFishingZone(standPos) then
+								local headClear = not Workspace:Raycast(gHit.Position + Vector3.new(0, 0.5, 0), Vector3.new(0, 4.8, 0), rp)
+								if headClear then
+									local blocked = false
+									for _, off in ipairs({ Vector3.new(1.8, 0, 0), Vector3.new(-1.8, 0, 0), Vector3.new(0, 0, 1.8), Vector3.new(0, 0, -1.8) }) do
+										if Workspace:Raycast(standPos, off, rp) then
+											blocked = true
+											break
+										end
 									end
-									break
+									if not blocked then
+										local waterPos = nil
+										for _, angDeg in ipairs({ 0, 22.5, -22.5, 45, -45 }) do
+											local rad = math.rad(angDeg)
+											local dir = Vector3.new(math.cos(rad), 0, math.sin(rad))
+											if not Workspace:Raycast(standPos + Vector3.new(0, 1, 0), dir * 4.5, rp) then
+												for d = 6, 16, 4 do
+													local w = Workspace:Raycast(standPos + dir * d + Vector3.new(0, 2, 0), Vector3.new(0, -14, 0), rp)
+													if w and w.Material == Enum.Material.Water then
+														waterPos = w.Position
+														break
+													end
+												end
+												if waterPos then break end
+											end
+										end
+										if waterPos then
+											table.insert(valid, { stand = standPos, water = waterPos })
+										end
+									end
 								end
 							end
 						end
@@ -2474,12 +2648,43 @@ local function findFishingSpotAndLookDir(excludePos)
 			end
 		end
 	end
+	return valid
+end
 
-	local pool = (#dockSpots > 0) and dockSpots or anySpots
-	if #pool == 0 then
-		return pickNonRepeatingSpot(KNOWN_FISHING_SPOTS, excludePos)
+local KNOWN_WOODBOX_SPOT = {
+	stand = Vector3.new(7247.827, 636.72, -166.886),
+	water = Vector3.new(7262.60, 624.50, -169.50),
+	isWoodBox = true,
+}
+
+local function findFishingSpotAndLookDir(excludePos)
+	local fz = Workspace:FindFirstChild("SaimaiFishingZone")
+	if not (fz and fz:IsA("BasePart")) then
+		return KNOWN_WOODBOX_SPOT.stand, KNOWN_WOODBOX_SPOT.water, true
 	end
-	return pickNonRepeatingSpot(pool, excludePos)
+	local hasWoodBox = false
+	if FishState.hiddenSpots then
+		for _, s in ipairs(FishState.hiddenSpots) do
+			if s.isWoodBox then hasWoodBox = true; break end
+		end
+	end
+	if not FishState.hiddenSpots or #FishState.hiddenSpots == 0 or (not hasWoodBox and (os.clock() - (FishState.hiddenSpotsAt or 0)) > 2) or (os.clock() - (FishState.hiddenSpotsAt or 0)) > 120 then
+		local hBuilt = buildHiddenFishingSpots()
+		if #hBuilt > 0 then
+			FishState.hiddenSpots = hBuilt
+			FishState.hiddenSpotsAt = os.clock()
+		end
+	end
+	if FishState.hiddenSpots and #FishState.hiddenSpots > 0 then
+		-- Lock 100% onto DP_CSS_WoodBox_1 center whenever available
+		for _, s in ipairs(FishState.hiddenSpots) do
+			if s.isWoodBox then
+				return s.stand, s.water, true
+			end
+		end
+	end
+	-- Even if DP_CSS_WoodBox_1 has not streamed in yet (e.g. teleporting from Seller), lock onto known Box2 center
+	return KNOWN_WOODBOX_SPOT.stand, KNOWN_WOODBOX_SPOT.water, true
 end
 
 local KNOWN_VENDING_POS = {
@@ -2688,39 +2893,53 @@ local function AutoFarm_EnsureFishGear()
 			break
 		end
 		firstRound = false
-		task.wait(0.08)
+		task.wait(0.55)
 	end
 
 	closeVendingUI(VendingReq)
-	task.wait(0.05)
+	task.wait(0.5)
 	return true
 end
 
+local function AutoFarm_HasAnyFish()
+	for _, id in ipairs(FISH_IDS) do
+		if AutoFarm_Count(id) > 0 then
+			return true
+		end
+	end
+	return false
+end
+
 local function AutoFarm_SellFish()
+	if not AutoFarm_HasAnyFish() then return true end
 	if not AutoFarm_WaitReady(10) then return false end
 	local standPos = getNpcStandPos(Coords.sellerModel, Coords.sellerPos)
 	local ch = LocalPlayer.Character
 	local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
 	if hrp and (hrp.Position - Coords.sellerPos).Magnitude > 8.5 then
-		local okTP = BypassTP(standPos, { requireEnabled = true, lookAt = Coords.sellerPos, fastAction = true })
+		local okTP = BypassTP(standPos, { requireEnabled = true, lookAt = Coords.sellerPos })
 		if not okTP or not AutoState.enabled then return false end
 	end
 	local cashBefore = AutoFarm_GetCash()
 	local openOk = false
-	for _ = 1, 3 do
+	for attempt = 1, 3 do
 		local ok, res = pcall(function() return FarmSellRemote:InvokeServer("open") end)
 		if ok and type(res) == "table" and res.ok then openOk = true; break end
-		task.wait(0.25)
+		if attempt < 3 then task.wait(0.6) end
 	end
 	if not openOk then return false end
+
+	-- Single sellAll call, then wait 0.6s and verify before retrying remaining fish
 	FarmSell_InvokeWithConfirm("sellAll", "fish")
-	for _, id in ipairs(FISH_IDS) do
-		if AutoFarm_Count(id) > 0 then
-			FarmSell_InvokeWithConfirm("sell", id, "all")
-			task.wait(0.05)
+	task.wait(0.6)
+	if AutoFarm_HasAnyFish() then
+		for _, id in ipairs(FISH_IDS) do
+			if AutoFarm_Count(id) > 0 then
+				FarmSell_InvokeWithConfirm("sell", id, "all")
+				task.wait(0.55)
+			end
 		end
 	end
-	task.wait(0.08)
 	AutoState.lastCashGain = math.max(0, AutoFarm_GetCash() - cashBefore)
 	AutoState.cycles = AutoState.cycles + 1
 	if AutoState.autoWebhook then
@@ -2837,6 +3056,14 @@ local function AutoFarm_FishingTick()
 
 	if AutoFarm_IsFishFull() then
 		AutoState.phase = "FISH_SELL"
+		if FishState.casting or FishState.inGame then
+			pcall(function() RPSet2Request:InvokeServer("fishStop") end)
+			FishState.casting = false
+			FishState.inGame = false
+			FishState.activeToken = nil
+			task.wait(0.5)
+		end
+		setFishWoodBoxesCollide(true)
 		if FishState.currentSpot then
 			FishState.lastSpotPos = FishState.currentSpot.stand
 			FishState.currentSpot = nil
@@ -2856,7 +3083,7 @@ local function AutoFarm_FishingTick()
 		end
 		-- Continuously verify fishing conditions; break immediately if player left zone, entered water, drifted, or ran out of bait/rod
 		local fz = Workspace:FindFirstChild("SaimaiFishingZone")
-		local inWater = (not hum) or (hum:GetState() == Enum.HumanoidStateType.Swimming) or (ch:GetAttribute("SaimaiInWater") == true) or (hrp and hrp.Position.Y < 632)
+		local inWater = (not hum) or (hum:GetState() == Enum.HumanoidStateType.Swimming) or (ch:GetAttribute("SaimaiInWater") == true)
 		local outOfZone = (not hrp) or (not (fz and fz:IsA("BasePart"))) or (not (RPSet2Config and RPSet2Config.inFishingZone(hrp.Position))) or inWater
 		local drifted = hrp and FishState.currentSpot and FishState.currentSpot.stand and ((hrp.Position - FishState.currentSpot.stand).Magnitude > 3.8)
 		local missingGear = (AutoFarm_Count("RodLv1") < 1) or (AutoFarm_Count("Balt") <= 0)
@@ -2891,7 +3118,7 @@ local function AutoFarm_FishingTick()
 	if not (hrp and hum) then return end
 
 	local fz = Workspace:FindFirstChild("SaimaiFishingZone")
-	local inWater = (hum:GetState() == Enum.HumanoidStateType.Swimming) or (ch:GetAttribute("SaimaiInWater") == true) or (hrp.Position.Y < 632)
+	local inWater = (hum:GetState() == Enum.HumanoidStateType.Swimming) or (ch:GetAttribute("SaimaiInWater") == true)
 	local insideZone = (fz and fz:IsA("BasePart")) and (not RPSet2Config or RPSet2Config.inFishingZone(hrp.Position)) and (not inWater)
 
 	if not insideZone then
@@ -2900,14 +3127,18 @@ local function AutoFarm_FishingTick()
 			FishState.lastSpotPos = FishState.currentSpot.stand
 			FishState.currentSpot = nil
 		end
-		local sPos, wPos = findFishingSpotAndLookDir(FishState.lastSpotPos)
+		local sPos, wPos, isWoodBox = findFishingSpotAndLookDir(FishState.lastSpotPos)
 		if sPos and wPos then
-			FishState.currentSpot = { stand = sPos, water = wPos }
+			FishState.currentSpot = { stand = sPos, water = wPos, isWoodBox = isWoodBox == true }
 			FishState.lastSpotPos = sPos
 		end
+		setFishWoodBoxesCollide(not (isWoodBox == true))
 		local targetStand = sPos or KNOWN_FISHING_SPOTS[1].stand
-		local okTP = BypassTP(targetStand, { requireEnabled = true, lookAt = wPos or KNOWN_FISHING_SPOTS[1].water, fastAction = true })
-		if not okTP or not AutoState.enabled then return end
+		local okTP = BypassTP(targetStand, { requireEnabled = true, lookAt = wPos or KNOWN_WOODBOX_SPOT.water, arriveRadius = 0.25 })
+		if not okTP or not AutoState.enabled then
+			setFishWoodBoxesCollide(true)
+			return
+		end
 
 		-- Wait briefly for SaimaiFishingZone to stream in at destination; do NOT re-roll and re-TP
 		local streamEnd = os.clock() + 0.8
@@ -2922,24 +3153,29 @@ local function AutoFarm_FishingTick()
 		if not (hrp and hum) then return end
 	end
 
-	-- If already inside SaimaiFishingZone with no water target yet, find nearest water from current position without re-TPing
+	-- If already inside SaimaiFishingZone with no spot yet, pick a spot (WoodBox/hidden first) and TP there if needed
 	if not FishState.currentSpot or not FishState.currentSpot.water then
-		local bestWater = nil
-		local rp = RaycastParams.new()
-		rp.FilterType = Enum.RaycastFilterType.Exclude
-		rp.FilterDescendantsInstances = { ch }
-		rp.IgnoreWater = false
-		for a = 0, 7 do
-			local rad = a * (math.pi * 0.25)
-			local dir = Vector3.new(math.cos(rad), 0, math.sin(rad))
-			local w1 = Workspace:Raycast(hrp.Position + dir * 8 + Vector3.new(0, 3, 0), Vector3.new(0, -34, 0), rp)
-			if w1 and w1.Material == Enum.Material.Water then
-				bestWater = w1.Position
-				break
+		local sPos, wPos, isWoodBox = findFishingSpotAndLookDir(FishState.lastSpotPos)
+		if sPos and wPos then
+			FishState.currentSpot = { stand = sPos, water = wPos, isWoodBox = isWoodBox == true }
+			FishState.lastSpotPos = sPos
+			setFishWoodBoxesCollide(not (isWoodBox == true))
+			local distXZ = (Vector2.new(hrp.Position.X - sPos.X, hrp.Position.Z - sPos.Z)).Magnitude
+			if distXZ > 0.25 then
+				local okTP = BypassTP(sPos, { requireEnabled = true, lookAt = wPos, arriveRadius = 0.25 })
+				if not okTP or not AutoState.enabled then
+					setFishWoodBoxesCollide(true)
+					return
+				end
+				ch = LocalPlayer.Character
+				hrp = ch and ch:FindFirstChild("HumanoidRootPart")
+				hum = ch and ch:FindFirstChildOfClass("Humanoid")
+				if not (hrp and hum) then return end
 			end
+		else
+			FishState.currentSpot = { stand = hrp.Position, water = KNOWN_FISHING_SPOTS[1].water }
+			FishState.lastSpotPos = hrp.Position
 		end
-		FishState.currentSpot = { stand = hrp.Position, water = bestWater or KNOWN_FISHING_SPOTS[1].water }
-		FishState.lastSpotPos = hrp.Position
 	end
 
 	local standPos = FishState.currentSpot and FishState.currentSpot.stand
@@ -2950,8 +3186,8 @@ local function AutoFarm_FishingTick()
 		local dir = lookTarget - flatStand
 		local horizDrift = (Vector2.new(hrp.Position.X - standPos.X, hrp.Position.Z - standPos.Z)).Magnitude
 		local needRotate = dir.Magnitude > 0.1 and hrp.CFrame.LookVector:Dot(dir.Unit) < 0.98
-		if horizDrift > 0.8 or needRotate then
-			local targetPos = (horizDrift > 0.8 and horizDrift <= 6.5) and flatStand or hrp.Position
+		if horizDrift > 0.08 or needRotate then
+			local targetPos = (horizDrift > 0.08 and horizDrift <= 6.5) and flatStand or hrp.Position
 			if dir.Magnitude > 0.1 then
 				local u = dir.Unit
 				hrp.CFrame = CFrame.lookAt(targetPos, targetPos + u)
@@ -2967,7 +3203,7 @@ local function AutoFarm_FishingTick()
 		end
 	end
 
-	if (os.clock() - FishState.lastCastAt) > 0.15 and (os.clock() - FishState.lastCatchAt) > 0.08 then
+	if ch:GetAttribute("SaimaiRagdoll") ~= true and (os.clock() - FishState.lastCastAt) > 0.65 and (os.clock() - FishState.lastCatchAt) > 0.25 then
 		AutoState.phase = "FISHING"
 		FishState.lastCastAt = os.clock()
 		local okCast, res = pcall(function() return RPSet2Request:InvokeServer("fishCast") end)
@@ -2979,12 +3215,15 @@ local function AutoFarm_FishingTick()
 			local m = tostring(res.msg)
 			if m:find("ริมน้ำ", 1, true) or m:find("ศาลาริมน้ำ", 1, true) then
 				FishState.currentSpot = nil
-				local sPos, wPos = findFishingSpotAndLookDir(hrp.Position)
+				local sPos, wPos, isWoodBox = findFishingSpotAndLookDir(hrp.Position)
 				if sPos then
-					FishState.currentSpot = { stand = sPos, water = wPos }
+					FishState.currentSpot = { stand = sPos, water = wPos, isWoodBox = isWoodBox == true }
 					FishState.lastSpotPos = sPos
-					BypassTP(sPos, { requireEnabled = true, lookAt = wPos, fastAction = true })
+					setFishWoodBoxesCollide(not (isWoodBox == true))
+					BypassTP(sPos, { requireEnabled = true, lookAt = wPos, arriveRadius = 0.25 })
 				end
+			else
+				task.wait(0.6)
 			end
 		end
 	end
@@ -3148,9 +3387,8 @@ end
 InitCoordListeners()
 
 -- ============================================================
--- 7B. AUTO TRANSFER (CONFIG-DRIVEN, BY 10-DIGIT ACCOUNT + KEEP >= 10,000)
+-- 7B. AUTO TRANSFER (CONFIG-DRIVEN, DUAL CHECK: ID_BANK + EXACT USERNAME)
 -- ============================================================
-local TRANSFER_MIN_KEEP = 10000
 local transferBusy = false
 
 local function AutoTransfer_GetExactBank()
@@ -3178,17 +3416,17 @@ local function AutoTransfer_TryOnce()
 	end
 	transferBusy = true
 	local okRun, resOk, resErr = pcall(function()
-		local acct = tostring(cfg.Transfer_Account or ""):gsub("%D", "")
+		local acct = tostring(cfg.Transfer_ID_Bank or ""):gsub("%D", "")
 		if #acct ~= 10 then
-			return false, "invalid_account_number"
+			return false, "invalid_id_bank"
 		end
-		local expectedName = cfg.Transfer_Target
+		local expectedName = cfg.Transfer_username
 		if type(expectedName) ~= "string" or expectedName == "" then
-			return false, "invalid_target_username"
+			return false, "invalid_transfer_username"
 		end
 
-		local threshold = math.floor(tonumber(cfg.Transfer_At) or 50000)
-		local minKeep = math.max(TRANSFER_MIN_KEEP, math.floor(tonumber(cfg.Transfer_Keep) or TRANSFER_MIN_KEEP))
+		local threshold = math.floor(tonumber(cfg.Transfer_At) or 25000)
+		local minKeep = math.max(0, math.floor(tonumber(cfg.Transfer_Keep) or 5000))
 		if threshold < minKeep then
 			threshold = minKeep
 		end
@@ -3206,9 +3444,9 @@ local function AutoTransfer_TryOnce()
 			return false, bankErr
 		end
 
-		-- Trigger when bank >= threshold (e.g. 50,000), keeping at least 10,000 in bank
+		-- Trigger only when bank >= Transfer_At and strictly > Transfer_Keep
 		if bank < threshold or bank <= minKeep then
-			return false, "below_threshold_or_10k"
+			return false, "below_threshold_or_keep"
 		end
 
 		local feePct = (bankCfg and tonumber(bankCfg.TransferFeePercent)) or 0
@@ -3220,8 +3458,8 @@ local function AutoTransfer_TryOnce()
 			amount = amount - 1
 			fee = (feePct <= 0) and 0 or math.ceil(amount * feePct / 100)
 		end
-		if amount < 1 or (bank - amount - fee) < TRANSFER_MIN_KEEP then
-			return false, "insufficient_keep_10k"
+		if amount < 1 or (bank - amount - fee) < minKeep then
+			return false, "insufficient_keep"
 		end
 
 		local phoneRemotes = ReplicatedStorage:FindFirstChild("PhoneRemotes")
@@ -3236,6 +3474,7 @@ local function AutoTransfer_TryOnce()
 			return false, "disabled"
 		end
 
+		-- Dual verification: 1) lookup account == Transfer_ID_Bank, 2) lk.name == Transfer_username
 		local okLk, lk = pcall(function()
 			return bankReq:InvokeServer("lookup", "account", acct)
 		end)
@@ -3243,8 +3482,8 @@ local function AutoTransfer_TryOnce()
 			return false, type(lk) == "table" and lk.msg and tostring(lk.msg) or "lookup_failed"
 		end
 		local respAcct = tostring(lk.account or ""):gsub("%D", "")
-		if respAcct ~= "" and respAcct ~= acct then
-			return false, "account_mismatch"
+		if respAcct ~= acct then
+			return false, "id_bank_mismatch"
 		end
 		if tostring(lk.name or "") ~= expectedName then
 			return false, "username_mismatch"
@@ -3625,7 +3864,7 @@ task.spawn(function()
 	end
 end)
 
--- Periodic Auto Transfer loop (Config-driven, by 10-digit bank account + keep >= 10k)
+-- Periodic Auto Transfer loop (Config-driven, dual verification + Transfer_Keep)
 task.spawn(function()
 	while running do
 		local cfg = _duckEnv and _duckEnv.DuckX_CONFIG
@@ -3637,6 +3876,146 @@ task.spawn(function()
 		end
 	end
 end)
+
+-- Hard-Enabled Panic Guard + Auto Server Hop (Admin / Staff / Owner Detection)
+local TeleportService = game:GetService("TeleportService")
+local HttpService = game:GetService("HttpService")
+local panicTriggered = false
+local STAFF_GROUP_ID = 917165002
+local STAFF_ATTRS = { "SM_A_Rank", "SaimaiAdminRank", "SaimaiDutyRankAccess", "SaimaiAdminUniform", "SaimaiAdminFrozen" }
+
+local function Panic_IsStaffPlayer(player)
+	if not player or player == LocalPlayer then return false, nil end
+	if (tonumber(player:GetAttribute("SM_A_Rank")) or 0) > 0 then
+		return true, "SM_A_Rank"
+	end
+	if tostring(player:GetAttribute("SaimaiAdminRank") or "") ~= "" then
+		return true, "SaimaiAdminRank"
+	end
+	if player:GetAttribute("SaimaiDutyRankAccess") == true then
+		return true, "SaimaiDutyRankAccess"
+	end
+	if player:GetAttribute("SaimaiAdminUniform") == true then
+		return true, "SaimaiAdminUniform"
+	end
+	if player:GetAttribute("SaimaiAdminFrozen") == true then
+		return true, "SaimaiAdminFrozen"
+	end
+	local okRole, role = pcall(function() return player:GetRoleInGroup(STAFF_GROUP_ID) end)
+	if okRole and type(role) == "string" and role ~= "" then
+		local rl = role:lower()
+		if rl:find("admin", 1, true) or rl:find("staff", 1, true) or rl:find("owner", 1, true)
+			or rl:find("mod", 1, true) or rl:find("dev", 1, true) or rl:find("founder", 1, true)
+			or rl:find("support", 1, true) or rl:find("manager", 1, true) then
+			return true, "GroupRole:" .. role
+		end
+	end
+	return false, nil
+end
+
+local function Panic_ServerHop()
+	local function fetchServers(pid)
+		local list = {}
+		local okApi, raw = pcall(function()
+			return game:HttpGet(("https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=Asc&limit=100"):format(pid))
+		end)
+		if okApi and type(raw) == "string" and raw ~= "" then
+			local okDec, data = pcall(function() return HttpService:JSONDecode(raw) end)
+			if okDec and type(data) == "table" and type(data.data) == "table" then
+				for _, srv in ipairs(data.data) do
+					if type(srv) == "table" and type(srv.id) == "string" and srv.id ~= game.JobId then
+						local playing = tonumber(srv.playing) or 0
+						local maxP = tonumber(srv.maxPlayers) or 0
+						if maxP > 0 and playing < maxP then
+							table.insert(list, srv.id)
+						end
+					end
+				end
+			end
+		end
+		return list
+	end
+
+	local targetPlaceId = game.PlaceId
+	local servers = fetchServers(targetPlaceId)
+	if #servers == 0 then
+		-- Reserved sub-places (e.g. Roleplay) have no public server list; resolve rootPlaceId
+		local rootId = 94073499984480
+		local okUni, rawUni = pcall(function()
+			return game:HttpGet("https://games.roblox.com/v1/games?universeIds=" .. tostring(game.GameId))
+		end)
+		if okUni and type(rawUni) == "string" then
+			local okDec, d = pcall(function() return HttpService:JSONDecode(rawUni) end)
+			local parsed = okDec and type(d) == "table" and type(d.data) == "table" and d.data[1] and tonumber(d.data[1].rootPlaceId)
+			if parsed and parsed > 0 then
+				rootId = parsed
+			end
+		end
+		targetPlaceId = rootId
+		servers = fetchServers(targetPlaceId)
+	end
+
+	if #servers > 0 then
+		local chosen = servers[math.random(1, #servers)]
+		local okTp = pcall(function()
+			TeleportService:TeleportToPlaceInstance(targetPlaceId, chosen, LocalPlayer)
+		end)
+		if okTp then return end
+	end
+	pcall(function()
+		TeleportService:Teleport(targetPlaceId, LocalPlayer)
+	end)
+end
+
+local function Panic_Trigger(player, reason)
+	if panicTriggered then return end
+	panicTriggered = true
+	running = false
+	AutoState.enabled = false
+	AutoState.autoEat = false
+	AutoState.phase = "PANIC_HOP"
+	AutoState.lastError = "Staff detected: " .. tostring(player and player.Name or "?") .. " (" .. tostring(reason) .. ")"
+	pcall(setFishWoodBoxesCollide, true)
+	pcall(function()
+		if RPSet2Request and (FishState.casting or FishState.inGame) then
+			RPSet2Request:InvokeServer("fishStop")
+		end
+	end)
+	pcall(function()
+		if FarmRemote then
+			FarmRemote:InvokeServer("stop")
+		end
+	end)
+	task.spawn(Panic_ServerHop)
+end
+
+local function Panic_WatchPlayer(player)
+	if not player or player == LocalPlayer then return end
+	local hit, reason = Panic_IsStaffPlayer(player)
+	if hit then
+		Panic_Trigger(player, reason)
+		return
+	end
+	for _, attrName in ipairs(STAFF_ATTRS) do
+		table.insert(connections, player:GetAttributeChangedSignal(attrName):Connect(function()
+			if not panicTriggered and running then
+				local isStaff, r = Panic_IsStaffPlayer(player)
+				if isStaff then
+					Panic_Trigger(player, r)
+				end
+			end
+		end))
+	end
+end
+
+for _, p in ipairs(Players:GetPlayers()) do
+	Panic_WatchPlayer(p)
+end
+table.insert(connections, Players.PlayerAdded:Connect(function(p)
+	if not panicTriggered and running then
+		Panic_WatchPlayer(p)
+	end
+end))
 
 -- Immediate + Periodic Auto Claim Rewards (Daily Login + Online Rewards)
 task.spawn(function()
