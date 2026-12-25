@@ -33,7 +33,7 @@ local function DuckX_AutoJoinConfiguredRoom()
 		return
 	end
 
-	local roomRemote = ReplicatedStorage:FindFirstChild("SaimaiRoomRemote")
+	local roomRemote = ReplicatedStorage:WaitForChild("SaimaiRoomRemote", 8)
 	if not (roomRemote and roomRemote:IsA("RemoteEvent")) then
 		return
 	end
@@ -47,59 +47,90 @@ local function DuckX_AutoJoinConfiguredRoom()
 		return (rb ~= nil and rb:IsA("ScreenGui") and rb.Enabled == true)
 	end
 
-	local detectDeadline = os.clock() + 1.5
+	local detectDeadline = os.clock() + 8.0
 	while os.clock() < detectDeadline and not isRoomMenuOpen() do
-		task.wait(0.1)
+		if ReplicatedStorage:GetAttribute("SaimaiPlaceMode") == "Roleplay" then
+			return
+		end
+		task.wait(0.15)
 	end
 	if not isRoomMenuOpen() then
 		return
 	end
 
 	if isRoleplay then
-		local done = false
-		local bestRoomId = nil
-		local bestCount = math.huge
-		local conn
-		conn = roomRemote.OnClientEvent:Connect(function(ev, data)
-			if ev == "rpRoomsData" and type(data) == "table" then
-				local rooms = data.rooms
-				if type(rooms) == "table" then
+		local excludedIds = {}
+		for attempt = 1, 3 do
+			if ReplicatedStorage:GetAttribute("SaimaiPlaceMode") == "Roleplay" then
+				return
+			end
+			local done = false
+			local candidates = {}
+			local joinErr = false
+			local conn
+			conn = roomRemote.OnClientEvent:Connect(function(ev, data)
+				if ev == "rpRoomsData" and type(data) == "table" and type(data.rooms) == "table" then
 					for roomId = 100, 150 do
-						local info = rooms[roomId] or rooms[tostring(roomId)]
-						if type(info) == "table" and info.canJoin ~= false and info.locked ~= true then
-							local cnt = tonumber(info.players) or tonumber(info.count) or tonumber(info.playerCount) or tonumber(info.current) or (type(info.members) == "table" and #info.members) or 0
-							local maxP = tonumber(info.maxPlayers) or tonumber(info.max) or math.huge
-							if cnt < maxP and cnt < bestCount then
-								bestCount = cnt
-								bestRoomId = roomId
+						if not excludedIds[roomId] then
+							local info = data.rooms[roomId] or data.rooms[tostring(roomId)]
+							if type(info) == "table"
+								and info.canJoin == true
+								and info.locked ~= true
+								and info.online ~= false
+								and info.adminSlot ~= true
+								and info.agencySlot ~= true
+								and info.story ~= true
+								and info.darkWork ~= true then
+								local cnt = tonumber(info.actual) or tonumber(info.count) or tonumber(info.players) or tonumber(info.playerCount) or 0
+								local maxP = tonumber(info.max) or tonumber(info.maxPlayers) or 90
+								if cnt < maxP then
+									table.insert(candidates, { id = roomId, count = cnt })
+								end
 							end
 						end
 					end
+					done = true
+				elseif ev == "rpError" then
+					joinErr = true
+					done = true
 				end
-				done = true
-			elseif ev == "rpError" then
-				done = true
-			end
-		end)
-		pcall(function() roomRemote:FireServer("rpRooms") end)
-		local waitDeadline = os.clock() + 5
-		while not done and os.clock() < waitDeadline do
-			task.wait(0.05)
-		end
-		if conn then conn:Disconnect() end
-		if bestRoomId then
-			pcall(function()
-				roomRemote:FireServer("rpJoin", { roomId = bestRoomId })
 			end)
-			task.wait(1.5)
+
+			pcall(function() roomRemote:FireServer("rpRooms") end)
+			local waitDeadline = os.clock() + 5.0
+			while not done and os.clock() < waitDeadline do
+				task.wait(0.05)
+			end
+			if conn then conn:Disconnect() end
+
+			if #candidates > 0 then
+				table.sort(candidates, function(a, b)
+					if a.count ~= b.count then return a.count < b.count end
+					return a.id < b.id
+				end)
+				local picked = candidates[1].id
+				excludedIds[picked] = true
+				pcall(function()
+					roomRemote:FireServer("rpJoin", { roomId = picked })
+				end)
+				local joinDeadline = os.clock() + 6.0
+				while os.clock() < joinDeadline do
+					if ReplicatedStorage:GetAttribute("SaimaiPlaceMode") == "Roleplay" or LocalPlayer:GetAttribute("SaimaiInLobby") ~= true then
+						return
+					end
+					task.wait(0.2)
+				end
+			elseif attempt < 3 then
+				task.wait(0.6)
+			end
 		end
 	elseif isTraining then
 		pcall(function()
 			roomRemote:FireServer("joinRoom", { roomId = 100 })
 		end)
-		local waitDeadline = os.clock() + 5
+		local waitDeadline = os.clock() + 6.0
 		while os.clock() < waitDeadline and LocalPlayer:GetAttribute("SaimaiInLobby") == true do
-			task.wait(0.1)
+			task.wait(0.15)
 		end
 	end
 end
@@ -745,7 +776,7 @@ local function buildTPCastParams(ch)
 		end
 	end
 	for _, obj in ipairs(Workspace:GetChildren()) do
-		if obj.Name == "FarmRing" or string.sub(obj.Name, 1, 10) == "LocalFarm_" or obj.Name == "SaimaiBots" or obj.Name == "SaimaiDummies" or obj:GetAttribute("SaimaiPlayerVehicle") == true then
+		if obj.Name == "FarmRing" or string.sub(obj.Name, 1, 10) == "LocalFarm_" or obj.Name == "SaimaiBots" or obj.Name == "SaimaiDummies" or obj.Name == "DP_CSS_WoodBox_1" or obj:GetAttribute("SaimaiPlayerVehicle") == true then
 			table.insert(ignore, obj)
 		end
 	end
@@ -757,10 +788,10 @@ end
 
 local function raycastGroundForTP(ch, targetPos)
 	local rp = buildTPCastParams(ch)
-	-- Start modestly above targetPos (+16 studs) so cave destinations (e.g. Mine at Y=522) don't hit high roofs
-	local hit = Workspace:Raycast(Vector3.new(targetPos.X, targetPos.Y + 16, targetPos.Z), Vector3.new(0, -85, 0), rp)
-	if hit and (hit.Position.Y - targetPos.Y) > 7 then
-		hit = Workspace:Raycast(Vector3.new(targetPos.X, targetPos.Y + 4, targetPos.Z), Vector3.new(0, -65, 0), rp) or hit
+	-- Start just above targetPos (+5 studs) so canopies/roofs/upper crates don't intercept; fall back to +16 if needed
+	local hit = Workspace:Raycast(Vector3.new(targetPos.X, targetPos.Y + 5, targetPos.Z), Vector3.new(0, -65, 0), rp)
+	if not hit then
+		hit = Workspace:Raycast(Vector3.new(targetPos.X, targetPos.Y + 16, targetPos.Z), Vector3.new(0, -85, 0), rp)
 	end
 	return hit
 end
@@ -951,235 +982,315 @@ local function BypassTP(targetPos, opts)
 		end
 	end
 
-	-- Tier 2: Grounded RagdollDive BypassTP (exact ~4.48s server cooldown, 0 jump, works inside SafeZone)
-	local cdLeft = (lastRagdollDiveAt + 4.40) - os.clock()
-	if cdLeft > 0 and ch:GetAttribute("SaimaiRagdoll") ~= true then
-		AutoState.isGliding = true
-		local cdEnd = os.clock() + cdLeft
-		while running and os.clock() < cdEnd do
-			if ch:GetAttribute("SaimaiRagdoll") == true then break end
-			if opts.requireEnabled and not AutoState.enabled then
-				AutoState.isGliding = false
-				AutoState.travelInfo = ""
-				return false, "disabled"
+	-- Tier 2: Grounded RagdollDive BypassTP (exact cooldown, 1.15s sync hold, post-recovery verify & auto-retry)
+	local maxAttempts = opts.maxRetries or 3
+	for tpAttempt = 1, maxAttempts do
+		ch = LocalPlayer.Character
+		hum = ch and ch:FindFirstChildOfClass("Humanoid")
+		hrp = ch and ch:FindFirstChild("HumanoidRootPart")
+		if not (running and ch and ch.Parent and hrp and hrp.Parent and hum and hum.Health > 0) or LocalPlayer:GetAttribute("SaimaiDead") == true then
+			AutoState.isGliding = false
+			AutoState.travelInfo = ""
+			return false, "dead"
+		end
+		if opts.requireEnabled and not AutoState.enabled then
+			AutoState.isGliding = false
+			AutoState.travelInfo = ""
+			return false, "disabled"
+		end
+
+		if (hrp.Position - goalPos).Magnitude <= arriveR or (opts.stopCheck and opts.stopCheck(hrp.Position)) then
+			if opts.lookAt or opts.targetCFrame then
+				ch:PivotTo(makeTargetCFrame(hrp.Position, opts, hrp.CFrame))
+				zeroVelocity(ch, hrp)
 			end
-			if not (ch.Parent and hrp.Parent and hum.Health > 0) or LocalPlayer:GetAttribute("SaimaiDead") == true then
-				AutoState.isGliding = false
-				AutoState.travelInfo = ""
-				return false, "dead"
-			end
-			AutoState.travelInfo = string.format("⏳ รอคูลดาวน์ TP (%.1fวิ)", math.max(0, cdEnd - os.clock()))
-			if (cdEnd - os.clock()) <= 0.15 then
+			AutoState.isGliding = false
+			AutoState.travelInfo = ""
+			RefreshAllCoords()
+			return true
+		end
+
+		-- Only reuse an active ragdoll if freshly entered (< 0.7s old); otherwise wait for clean cycle
+		if ch:GetAttribute("SaimaiRagdoll") == true and (os.clock() - lastRagdollDiveAt) >= 0.7 then
+			AutoState.isGliding = true
+			AutoState.travelInfo = "⚡ รอจังหวะรี Ragdoll..."
+			local waitOld = os.clock() + 3.6
+			while running and ch.Parent and hrp.Parent and hum.Health > 0 and ch:GetAttribute("SaimaiRagdoll") == true and os.clock() < waitOld do
+				if opts.requireEnabled and not AutoState.enabled then
+					AutoState.isGliding = false
+					AutoState.travelInfo = ""
+					return false, "disabled"
+				end
 				RunService.Heartbeat:Wait()
-			else
-				task.wait(0.05)
 			end
 		end
-	end
 
-	AutoState.isGliding = true
-	AutoState.travelInfo = "⚡ BypassTP..."
-
-	local ragOk = (ch:GetAttribute("SaimaiRagdoll") == true and (os.clock() - lastRagdollDiveAt) < 0.9)
-	local preSavedCollide = nil
-	local origPos = hrp.Position
-
-	if not ragOk then
-		-- Trigger directly from standing (~55-75ms); only escape horizontally if inside BampenZone
-		for attempt = 1, 3 do
-			if not (running and ch.Parent and hrp.Parent and hum.Health > 0) or LocalPlayer:GetAttribute("SaimaiDead") == true then
-				break
-			end
-			if opts.requireEnabled and not AutoState.enabled then
-				break
-			end
-			if ch:GetAttribute("SaimaiRagdoll") == true then
-				ragOk = true
-				break
-			end
-
-			local inBampen, bz = isInBampenBlockedZone(hrp)
-			if inBampen then
-				if not preSavedCollide then
-					preSavedCollide = setCharacterNoclip(ch, true)
+		local endWait = (lastRagdollEndAt + 0.30) - os.clock()
+		local cdLeft = math.max(endWait, (lastRagdollDiveAt + 4.65) - os.clock())
+		if cdLeft > 0 and ch:GetAttribute("SaimaiRagdoll") ~= true then
+			AutoState.isGliding = true
+			local cdEnd = os.clock() + cdLeft
+			while running and os.clock() < cdEnd do
+				if ch:GetAttribute("SaimaiRagdoll") == true then break end
+				if opts.requireEnabled and not AutoState.enabled then
+					AutoState.isGliding = false
+					AutoState.travelInfo = ""
+					return false, "disabled"
 				end
-				local exitPt = getBampenExitPoint(hrp, bz)
-				local exitConn = RunService.Stepped:Connect(function()
-					if type(preSavedCollide) == "table" then
-						for p in pairs(preSavedCollide) do
-							if p and p.Parent then p.CanCollide = false end
+				if not (ch.Parent and hrp.Parent and hum.Health > 0) or LocalPlayer:GetAttribute("SaimaiDead") == true then
+					AutoState.isGliding = false
+					AutoState.travelInfo = ""
+					return false, "dead"
+				end
+				AutoState.travelInfo = string.format("⏳ รอคูลดาวน์ TP (%.1fวิ)", math.max(0, cdEnd - os.clock()))
+				if (cdEnd - os.clock()) <= 0.15 then
+					RunService.Heartbeat:Wait()
+				else
+					task.wait(0.05)
+				end
+			end
+		end
+
+		AutoState.isGliding = true
+		AutoState.travelInfo = "⚡ BypassTP..."
+
+		local ragOk = (ch:GetAttribute("SaimaiRagdoll") == true and (os.clock() - lastRagdollDiveAt) < 0.7)
+		local preSavedCollide = nil
+		local origPos = hrp.Position
+
+		if not ragOk then
+			for attempt = 1, 3 do
+				if not (running and ch.Parent and hrp.Parent and hum.Health > 0) or LocalPlayer:GetAttribute("SaimaiDead") == true then
+					break
+				end
+				if opts.requireEnabled and not AutoState.enabled then
+					break
+				end
+				if ch:GetAttribute("SaimaiRagdoll") == true then
+					ragOk = true
+					break
+				end
+
+				local inBampen, bz = isInBampenBlockedZone(hrp)
+				if inBampen then
+					if not preSavedCollide then
+						preSavedCollide = setCharacterNoclip(ch, true)
+					end
+					local exitPt = getBampenExitPoint(hrp, bz)
+					local exitConn = RunService.Stepped:Connect(function()
+						if type(preSavedCollide) == "table" then
+							for p in pairs(preSavedCollide) do
+								if p and p.Parent then p.CanCollide = false end
+							end
+						end
+						if hrp and hrp.Parent and ch:GetAttribute("SaimaiRagdoll") ~= true then
+							ch:PivotTo(CFrame.new(exitPt))
+							zeroVelocity(ch, hrp)
+						end
+					end)
+					for i = 1, 18 do
+						if not (running and ch.Parent and hrp.Parent and hum.Health > 0) or LocalPlayer:GetAttribute("SaimaiDead") == true then
+							break
+						end
+						if i == 1 or i % 3 == 0 then
+							if not findBampenZonePart(hrp.Position) then
+								pcall(function() CombatRemote:FireServer("ragdollDive", {}) end)
+							end
+						end
+						RunService.Heartbeat:Wait()
+						if ch:GetAttribute("SaimaiRagdoll") == true then
+							ragOk = true
+							lastRagdollDiveAt = os.clock()
+							break
 						end
 					end
-					if hrp and hrp.Parent and ch:GetAttribute("SaimaiRagdoll") ~= true then
-						ch:PivotTo(CFrame.new(exitPt))
+					exitConn:Disconnect()
+					if ragOk then break end
+					if ch.Parent and hrp.Parent then
+						ch:PivotTo(CFrame.new(origPos))
 						zeroVelocity(ch, hrp)
 					end
-				end)
-				for i = 1, 18 do
-					if not (running and ch.Parent and hrp.Parent and hum.Health > 0) or LocalPlayer:GetAttribute("SaimaiDead") == true then
-						break
-					end
-					if i == 1 or i % 3 == 0 then
-						if not findBampenZonePart(hrp.Position) then
+				else
+					local fireTryAt = 0
+					local tryDeadline = os.clock() + 0.58
+					while running and ch.Parent and hrp.Parent and hum.Health > 0 and os.clock() < tryDeadline do
+						if LocalPlayer:GetAttribute("SaimaiDead") == true or (opts.requireEnabled and not AutoState.enabled) then
+							break
+						end
+						if ch:GetAttribute("SaimaiRagdoll") == true then
+							ragOk = true
+							lastRagdollDiveAt = os.clock()
+							break
+						end
+						if (os.clock() - fireTryAt) >= 0.09 then
+							fireTryAt = os.clock()
 							pcall(function() CombatRemote:FireServer("ragdollDive", {}) end)
 						end
+						RunService.Heartbeat:Wait()
 					end
-					RunService.Heartbeat:Wait()
 					if ch:GetAttribute("SaimaiRagdoll") == true then
 						ragOk = true
 						lastRagdollDiveAt = os.clock()
-						break
 					end
+					if ragOk then break end
 				end
-				exitConn:Disconnect()
-				if ragOk then break end
+				task.wait(0.08)
+			end
+		end
+
+		if not ragOk then
+			if preSavedCollide then
+				setCharacterNoclip(ch, false, preSavedCollide)
 				if ch.Parent and hrp.Parent then
 					ch:PivotTo(CFrame.new(origPos))
 					zeroVelocity(ch, hrp)
 				end
-			else
-				-- Poll ragdollDive every ~0.08s up to 0.56s cleanly without jumping or draining stamina
-				local fireTryAt = 0
-				local tryDeadline = os.clock() + 0.58
-				while running and ch.Parent and hrp.Parent and hum.Health > 0 and os.clock() < tryDeadline do
-					if LocalPlayer:GetAttribute("SaimaiDead") == true or (opts.requireEnabled and not AutoState.enabled) then
-						break
+			end
+			if tpAttempt >= maxAttempts then
+				AutoState.isGliding = false
+				AutoState.travelInfo = ""
+				return false, "ragdoll_dive_failed"
+			end
+		else
+			TPBridge.recoverUntil = os.clock() + 5.2
+			TPBridge.fallGuardUntil = os.clock() + 5.8
+
+			local nearWoodBox = (Vector2.new(goalPos.X - 7247.827, goalPos.Z + 166.886)).Magnitude < 25
+			local function disableWoodBoxesIfNeeded()
+				if not nearWoodBox then return end
+				for _, d in ipairs(Workspace:GetChildren()) do
+					if d.Name == "DP_CSS_WoodBox_1" and d:IsA("BasePart") then
+						pcall(function() d.CanCollide = false end)
 					end
-					if ch:GetAttribute("SaimaiRagdoll") == true then
-						ragOk = true
-						lastRagdollDiveAt = os.clock()
-						break
-					end
-					if (os.clock() - fireTryAt) >= 0.09 then
-						fireTryAt = os.clock()
-						pcall(function() CombatRemote:FireServer("ragdollDive", {}) end)
-					end
+				end
+			end
+
+			local savedCollide = preSavedCollide or setCharacterNoclip(ch, true)
+			local stepConn
+			local ok, err = pcall(function()
+				local streamDeadline = os.clock() + 0.80
+				local gHit = raycastGroundForTP(ch, goalPos)
+				while not gHit and os.clock() < streamDeadline do
+					ch:PivotTo(CFrame.new(goalPos + Vector3.new(0, 3, 0)))
+					zeroVelocity(ch, hrp)
 					RunService.Heartbeat:Wait()
+					gHit = raycastGroundForTP(ch, goalPos)
 				end
-				if ch:GetAttribute("SaimaiRagdoll") == true then
-					ragOk = true
-					lastRagdollDiveAt = os.clock()
-				end
-				if ragOk then break end
-			end
-			task.wait(0.08)
-		end
-	end
 
-	if not ragOk then
-		if preSavedCollide then
-			setCharacterNoclip(ch, false, preSavedCollide)
-			if ch.Parent and hrp.Parent then
-				ch:PivotTo(CFrame.new(origPos))
-				zeroVelocity(ch, hrp)
-			end
-		end
-		AutoState.isGliding = false
-		AutoState.travelInfo = ""
-		return false, "ragdoll_dive_failed"
-	end
-
-	TPBridge.recoverUntil = os.clock() + 4.8
-	TPBridge.fallGuardUntil = os.clock() + 5.5
-
-	local savedCollide = preSavedCollide or setCharacterNoclip(ch, true)
-	local stepConn
-	local ok, err = pcall(function()
-		-- Wait briefly (<= 0.65s) if destination ground collision is still streaming in
-		local streamDeadline = os.clock() + 0.65
-		local gHit = raycastGroundForTP(ch, goalPos)
-		while not gHit and os.clock() < streamDeadline do
-			ch:PivotTo(CFrame.new(goalPos + Vector3.new(0, 3, 0)))
-			zeroVelocity(ch, hrp)
-			RunService.Heartbeat:Wait()
-			gHit = raycastGroundForTP(ch, goalPos)
-		end
-
-		local tpPos = findSafeGroundPos(ch, goalPos)
-		local tpCF = makeTargetCFrame(tpPos, opts, hrp.CFrame)
-		local chParts = {}
-		for _, part in ipairs(ch:GetDescendants()) do
-			if part:IsA("BasePart") then
-				table.insert(chParts, part)
-			end
-		end
-
-		stepConn = RunService.Stepped:Connect(function()
-			if type(savedCollide) == "table" then
-				for p in pairs(savedCollide) do
-					if p and p.Parent then p.CanCollide = false end
-				end
-			end
-			if ch and ch.Parent and hrp and hrp.Parent then
-				for _, part in ipairs(chParts) do
-					if part.Parent then
-						part.AssemblyLinearVelocity = Vector3.zero
-						part.AssemblyAngularVelocity = Vector3.zero
+				disableWoodBoxesIfNeeded()
+				local tpPos = findSafeGroundPos(ch, goalPos)
+				local tpCF = makeTargetCFrame(tpPos, opts, hrp.CFrame)
+				local chParts = {}
+				for _, part in ipairs(ch:GetDescendants()) do
+					if part:IsA("BasePart") then
+						table.insert(chParts, part)
 					end
 				end
-				ch:PivotTo(tpCF)
-			end
-		end)
 
-		ch:PivotTo(tpCF)
-		zeroVelocity(ch, hrp)
-
-		-- Hold PivotTo cleanly for ~0.46s so server reliably replicates destination with 0% rubberband
-		local syncEnd = os.clock() + 0.46
-		while running and ch.Parent and hrp.Parent and hum.Health > 0 and os.clock() < syncEnd do
-			if opts.requireEnabled and not AutoState.enabled then break end
-			RunService.Heartbeat:Wait()
-		end
-
-		if stepConn then stepConn:Disconnect(); stepConn = nil end
-		setCharacterNoclip(ch, false, savedCollide)
-		savedCollide = nil
-
-		-- Clear client ragdoll constraints + SaimaiCamera lock so character settles upright & ends ragdoll sooner (~1.77s)
-		FastRecovery_Apply(ch, hum, hrp, { clearStun = true })
-		local finalPos = findSafeGroundPos(ch, goalPos)
-		local finalCF = makeTargetCFrame(finalPos, opts, tpCF)
-		ch:PivotTo(finalCF)
-		zeroVelocity(ch, hrp)
-
-		if opts.fastAction ~= true then
-			AutoState.travelInfo = "⚡ FastRecovery..."
-			local waitEnd = os.clock() + 3.6
-			while running and ch.Parent and hrp.Parent and hum.Health > 0 and os.clock() < waitEnd do
-				if opts.requireEnabled and not AutoState.enabled then break end
-				if ch:GetAttribute("SaimaiRagdoll") ~= true then
-					break
-				end
-				RunService.Heartbeat:Wait()
-			end
-			if ch.Parent and hrp.Parent and hum.Health > 0 then
-				FastRecovery_Apply(ch, hum, hrp, { clearStun = true })
-				local settlePos = findSafeGroundPos(ch, goalPos)
-				ch:PivotTo(makeTargetCFrame(settlePos, opts, finalCF))
-				zeroVelocity(ch, hrp)
-				task.defer(function()
-					if running and ch.Parent and hum.Parent and hum.Health > 0 then
-						FastRecovery_Apply(ch, hum, ch:FindFirstChild("HumanoidRootPart"), { clearStun = true })
+				stepConn = RunService.Stepped:Connect(function()
+					if type(savedCollide) == "table" then
+						for p in pairs(savedCollide) do
+							if p and p.Parent then p.CanCollide = false end
+						end
+					end
+					if nearWoodBox then
+						disableWoodBoxesIfNeeded()
+					end
+					if ch and ch.Parent and hrp and hrp.Parent then
+						for _, part in ipairs(chParts) do
+							if part.Parent then
+								part.AssemblyLinearVelocity = Vector3.zero
+								part.AssemblyAngularVelocity = Vector3.zero
+							end
+						end
+						ch:PivotTo(tpCF)
 					end
 				end)
+
+				ch:PivotTo(tpCF)
+				zeroVelocity(ch, hrp)
+
+				if opts.fastAction == true then
+					-- Fast-action callers (e.g. Mining) only need ~0.55s sync hold
+					local syncEnd = os.clock() + 0.55
+					while running and ch.Parent and hrp.Parent and hum.Health > 0 and os.clock() < syncEnd do
+						if opts.requireEnabled and not AutoState.enabled then break end
+						if ch:GetAttribute("SaimaiRagdoll") ~= true then break end
+						RunService.Heartbeat:Wait()
+					end
+					if stepConn then stepConn:Disconnect(); stepConn = nil end
+					setCharacterNoclip(ch, false, savedCollide)
+					savedCollide = nil
+					disableWoodBoxesIfNeeded()
+					FastRecovery_Apply(ch, hum, hrp, { clearStun = true })
+					local finalPos = findSafeGroundPos(ch, goalPos)
+					ch:PivotTo(makeTargetCFrame(finalPos, opts, tpCF))
+					zeroVelocity(ch, hrp)
+				else
+					-- Keep noclip + PivotTo locked for the ENTIRE SaimaiRagdoll duration so newly streamed parts (e.g. WoodBox) never push character off-spot
+					AutoState.travelInfo = "⚡ BypassTP..."
+					local ragWaitEnd = os.clock() + 3.8
+					while running and ch.Parent and hrp.Parent and hum.Health > 0 and os.clock() < ragWaitEnd do
+						if opts.requireEnabled and not AutoState.enabled then break end
+						if ch:GetAttribute("SaimaiRagdoll") ~= true then
+							break
+						end
+						RunService.Heartbeat:Wait()
+					end
+
+					if stepConn then stepConn:Disconnect(); stepConn = nil end
+					setCharacterNoclip(ch, false, savedCollide)
+					savedCollide = nil
+					disableWoodBoxesIfNeeded()
+
+					if ch.Parent and hrp.Parent and hum.Health > 0 then
+						FastRecovery_Apply(ch, hum, hrp, { clearStun = true })
+						local settlePos = findSafeGroundPos(ch, goalPos)
+						local settleCF = makeTargetCFrame(settlePos, opts, tpCF)
+						ch:PivotTo(settleCF)
+						zeroVelocity(ch, hrp)
+						task.defer(function()
+							if running and ch.Parent and hum.Parent and hum.Health > 0 then
+								disableWoodBoxesIfNeeded()
+								FastRecovery_Apply(ch, hum, ch:FindFirstChild("HumanoidRootPart"), { clearStun = true })
+							end
+						end)
+					end
+					TPBridge.recoverUntil = 0
+
+					-- Post-recovery settle check (0.60s) to detect any delayed server rubberband immediately
+					local verifyEnd = os.clock() + 0.60
+					while running and ch.Parent and hrp.Parent and hum.Health > 0 and os.clock() < verifyEnd do
+						if opts.requireEnabled and not AutoState.enabled then break end
+						RunService.Heartbeat:Wait()
+					end
+				end
+			end)
+
+			if stepConn then pcall(function() stepConn:Disconnect() end) end
+			if savedCollide then setCharacterNoclip(ch, false, savedCollide) end
+			zeroVelocity(ch, hrp)
+			resetSaimaiFallTracker(hrp)
+
+			if ok and ch.Parent and hrp.Parent and hum.Health > 0 then
+				local postDistXZ = (Vector2.new(hrp.Position.X - goalPos.X, hrp.Position.Z - goalPos.Z)).Magnitude
+				if postDistXZ <= math.max(8.0, arriveR + 2.0) or (opts.stopCheck and opts.stopCheck(hrp.Position)) then
+					AutoState.isGliding = false
+					AutoState.travelInfo = ""
+					RefreshAllCoords()
+					return true
+				end
+			elseif not ok and tpAttempt >= maxAttempts then
+				AutoState.isGliding = false
+				AutoState.travelInfo = ""
+				return false, tostring(err)
 			end
-			TPBridge.recoverUntil = 0
 		end
-	end)
-
-	if stepConn then pcall(function() stepConn:Disconnect() end) end
-	if savedCollide then setCharacterNoclip(ch, false, savedCollide) end
-	zeroVelocity(ch, hrp)
-	resetSaimaiFallTracker(hrp)
-	AutoState.isGliding = false
-	AutoState.travelInfo = ""
-
-	if not ok then
-		return false, tostring(err)
 	end
 
-	RefreshAllCoords()
-	return true
+	AutoState.isGliding = false
+	AutoState.travelInfo = ""
+	return false, "rubberband_after_retries"
 end
 
 -- ============================================================
@@ -2658,32 +2769,7 @@ local KNOWN_WOODBOX_SPOT = {
 }
 
 local function findFishingSpotAndLookDir(excludePos)
-	local fz = Workspace:FindFirstChild("SaimaiFishingZone")
-	if not (fz and fz:IsA("BasePart")) then
-		return KNOWN_WOODBOX_SPOT.stand, KNOWN_WOODBOX_SPOT.water, true
-	end
-	local hasWoodBox = false
-	if FishState.hiddenSpots then
-		for _, s in ipairs(FishState.hiddenSpots) do
-			if s.isWoodBox then hasWoodBox = true; break end
-		end
-	end
-	if not FishState.hiddenSpots or #FishState.hiddenSpots == 0 or (not hasWoodBox and (os.clock() - (FishState.hiddenSpotsAt or 0)) > 2) or (os.clock() - (FishState.hiddenSpotsAt or 0)) > 120 then
-		local hBuilt = buildHiddenFishingSpots()
-		if #hBuilt > 0 then
-			FishState.hiddenSpots = hBuilt
-			FishState.hiddenSpotsAt = os.clock()
-		end
-	end
-	if FishState.hiddenSpots and #FishState.hiddenSpots > 0 then
-		-- Lock 100% onto DP_CSS_WoodBox_1 center whenever available
-		for _, s in ipairs(FishState.hiddenSpots) do
-			if s.isWoodBox then
-				return s.stand, s.water, true
-			end
-		end
-	end
-	-- Even if DP_CSS_WoodBox_1 has not streamed in yet (e.g. teleporting from Seller), lock onto known Box2 center
+	-- Lock 100% onto Box2 center (7247.827, 636.72, -166.886) so we never swap between Box2/Box3
 	return KNOWN_WOODBOX_SPOT.stand, KNOWN_WOODBOX_SPOT.water, true
 end
 
@@ -3085,8 +3171,9 @@ local function AutoFarm_FishingTick()
 		local fz = Workspace:FindFirstChild("SaimaiFishingZone")
 		local inWater = (not hum) or (hum:GetState() == Enum.HumanoidStateType.Swimming) or (ch:GetAttribute("SaimaiInWater") == true)
 		local outOfZone = (not hrp) or (not (fz and fz:IsA("BasePart"))) or (not (RPSet2Config and RPSet2Config.inFishingZone(hrp.Position))) or inWater
-		local drifted = hrp and FishState.currentSpot and FishState.currentSpot.stand and ((hrp.Position - FishState.currentSpot.stand).Magnitude > 3.8)
-		local missingGear = (AutoFarm_Count("RodLv1") < 1) or (AutoFarm_Count("Balt") <= 0)
+		local drifted = hrp and FishState.currentSpot and FishState.currentSpot.stand and ((hrp.Position - FishState.currentSpot.stand).Magnitude > 5.0)
+		-- Do not abort an active cast/minigame on Balt <= 0 because casting the final bait consumes it immediately
+		local missingGear = (AutoFarm_Count("RodLv1") < 1)
 		if outOfZone or drifted or missingGear then
 			FishState.casting = false
 			FishState.inGame = false
@@ -3134,7 +3221,8 @@ local function AutoFarm_FishingTick()
 		end
 		setFishWoodBoxesCollide(not (isWoodBox == true))
 		local targetStand = sPos or KNOWN_FISHING_SPOTS[1].stand
-		local okTP = BypassTP(targetStand, { requireEnabled = true, lookAt = wPos or KNOWN_WOODBOX_SPOT.water, arriveRadius = 0.25 })
+		local okTP = BypassTP(targetStand, { requireEnabled = true, lookAt = wPos or KNOWN_WOODBOX_SPOT.water, arriveRadius = 0.5 })
+		setFishWoodBoxesCollide(false)
 		if not okTP or not AutoState.enabled then
 			setFishWoodBoxesCollide(true)
 			return
@@ -3214,13 +3302,17 @@ local function AutoFarm_FishingTick()
 			AutoState.lastError = tostring(res.msg)
 			local m = tostring(res.msg)
 			if m:find("ริมน้ำ", 1, true) or m:find("ศาลาริมน้ำ", 1, true) then
-				FishState.currentSpot = nil
 				local sPos, wPos, isWoodBox = findFishingSpotAndLookDir(hrp.Position)
-				if sPos then
+				local distXZ = sPos and (Vector2.new(hrp.Position.X - sPos.X, hrp.Position.Z - sPos.Z)).Magnitude or 999
+				setFishWoodBoxesCollide(not (isWoodBox == true))
+				if sPos and distXZ > 3.5 then
 					FishState.currentSpot = { stand = sPos, water = wPos, isWoodBox = isWoodBox == true }
 					FishState.lastSpotPos = sPos
+					BypassTP(sPos, { requireEnabled = true, lookAt = wPos, arriveRadius = 0.5 })
 					setFishWoodBoxesCollide(not (isWoodBox == true))
-					BypassTP(sPos, { requireEnabled = true, lookAt = wPos, arriveRadius = 0.25 })
+				else
+					-- Already at Box2: just re-orient cleanly toward water and wait briefly without re-TPing
+					task.wait(0.45)
 				end
 			else
 				task.wait(0.6)
@@ -3320,11 +3412,6 @@ if RPSet2Push then
 								end
 								if not stillActive() then return end
 								table.insert(presses, tAcc)
-								pcall(function()
-									local vim = game:GetService("VirtualInputManager")
-									vim:SendKeyEvent(true, Enum.KeyCode.E, false, game)
-									vim:SendKeyEvent(false, Enum.KeyCode.E, false, game)
-								end)
 							end
 							submitFishGameResult(token, { presses = presses })
 						elseif mgId == "keys" then
