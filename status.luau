@@ -769,18 +769,33 @@ local function FastRecovery_Apply()
 end
 
 pcall(function() RunService:UnbindFromRenderStep("DuckX_TPFallGuard") end)
-local function stepTPFallGuard()
-	if os.clock() > TPBridge.fallGuardUntil then
-		return
-	end
-	local ch = LocalPlayer.Character
-	local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
-	if hrp and hrp.Parent then
-		resetSaimaiFallTracker(hrp, true)
-	end
+local fallGuardConn = nil
+local function activateFallGuard(seconds)
+	TPBridge.fallGuardUntil = math.max(TPBridge.fallGuardUntil, os.clock() + (tonumber(seconds) or 3.0))
+	if fallGuardConn or not running then return end
+	fallGuardConn = RunService.Heartbeat:Connect(function()
+		if not running or os.clock() > TPBridge.fallGuardUntil then
+			if fallGuardConn then
+				fallGuardConn:Disconnect()
+				fallGuardConn = nil
+			end
+			return
+		end
+		local ch = LocalPlayer.Character
+		local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
+		if hrp and hrp.Parent then
+			resetSaimaiFallTracker(hrp, true)
+		end
+	end)
 end
-RunService:BindToRenderStep("DuckX_TPFallGuard", Enum.RenderPriority.Camera.Value, stepTPFallGuard)
-table.insert(connections, RunService.Heartbeat:Connect(stepTPFallGuard))
+table.insert(connections, {
+	Disconnect = function()
+		if fallGuardConn then
+			pcall(function() fallGuardConn:Disconnect() end)
+			fallGuardConn = nil
+		end
+	end,
+})
 
 local CombatRemoteInit = ReplicatedStorage:FindFirstChild("CombatRemote")
 if CombatRemoteInit and CombatRemoteInit:IsA("RemoteEvent") then
@@ -1023,7 +1038,7 @@ local function SafeTP(targetPos, opts)
 			LocalPlayer:RequestStreamAroundAsync(goalPos, 4)
 		end)
 	end)
-	TPBridge.fallGuardUntil = math.max(TPBridge.fallGuardUntil, os.clock() + 3.0)
+	activateFallGuard(3.0)
 
 	local directDist = (hrp.Position - goalPos).Magnitude
 	if not opts.forceRagdoll and directDist <= 2.2 and ch:GetAttribute("SaimaiRagdoll") ~= true and (os.clock() - lastMicroHopAt) >= 1.2 then
@@ -1239,7 +1254,7 @@ local function SafeTP(targetPos, opts)
 				return false, "ragdoll_dive_failed"
 			end
 		else
-			TPBridge.fallGuardUntil = os.clock() + 5.8
+			activateFallGuard(5.8)
 
 			local nearWoodBox = (Vector2.new(goalPos.X - 7247.827, goalPos.Z + 166.886)).Magnitude < 25
 			local function disableWoodBoxesIfNeeded()
@@ -1452,21 +1467,36 @@ local function AutoFarm_GetCash()
 	return 0
 end
 
-local function AutoFarm_GetBank()
+local cachedBankAmount = nil
+local cachedBankAt = 0
+
+local function AutoFarm_InvalidateBankCache()
+	cachedBankAmount = nil
+	cachedBankAt = 0
+end
+
+local function AutoFarm_GetBank(forceRefresh)
+	if not forceRefresh and cachedBankAmount ~= nil and (os.clock() - cachedBankAt) < 2.5 then
+		return cachedBankAmount
+	end
 	local phoneRemotes = ReplicatedStorage:FindFirstChild("PhoneRemotes")
 	local bankReq = phoneRemotes and phoneRemotes:FindFirstChild("BankRequest")
 	if bankReq and bankReq:IsA("RemoteFunction") then
-		local ok, res = pcall(function()
-			return bankReq:InvokeServer("init")
-		end)
+		local ok, res = safeInvoke(bankReq, 5, "init")
 		if ok and type(res) == "table" and type(res.bank) == "number" then
-			return math.floor(res.bank)
+			cachedBankAmount = math.floor(res.bank)
+			cachedBankAt = os.clock()
+			return cachedBankAmount
 		end
 	end
 	local pd = LocalPlayer:FindFirstChild("PlayerData")
 	local bv = pd and pd:FindFirstChild("Bank")
-	if bv and bv:IsA("ValueBase") then return tonumber(bv.Value) or 0 end
-	return 0
+	if bv and bv:IsA("ValueBase") then
+		cachedBankAmount = tonumber(bv.Value) or 0
+		cachedBankAt = os.clock()
+		return cachedBankAmount
+	end
+	return cachedBankAmount or 0
 end
 
 local function AutoFarm_FormatNumber(n)
@@ -1692,31 +1722,40 @@ local function findNearestSpawnerByPrefix(prefix, refPos, maxDist)
 	return best
 end
 
+local cachedFuelStations = nil
+local cachedFuelStationsAt = 0
+
 local function findNearestFuelStationPos(refPos)
-	local candidates = {}
-	local oilFolder = Workspace:FindFirstChild("OilSations")
-	if oilFolder then
-		for _, d in ipairs(oilFolder:GetDescendants()) do
-			if d:IsA("BasePart") then
-				table.insert(candidates, d.Position)
+	local candidates = cachedFuelStations
+	if not candidates or (os.clock() - cachedFuelStationsAt) >= 15 then
+		candidates = {}
+		local oilFolder = Workspace:FindFirstChild("OilSations")
+		if oilFolder then
+			for _, d in ipairs(oilFolder:GetDescendants()) do
+				if d:IsA("BasePart") then
+					table.insert(candidates, d.Position)
+				end
 			end
 		end
-	end
-	for _, name in ipairs({ "SAI_Fuel", "SAI_Fuel • Saimai Central", "SAI_Fuel_FHK" }) do
-		local f = Workspace:FindFirstChild(name)
-		if f then
-			for _, sub in ipairs(f:GetChildren()) do
-				if sub:IsA("PVInstance") then
-					local p = sub:GetPivot().Position
-					if p.Magnitude > 10 then
-						table.insert(candidates, p)
+		for _, name in ipairs({ "SAI_Fuel", "SAI_Fuel • Saimai Central", "SAI_Fuel_FHK" }) do
+			local f = Workspace:FindFirstChild(name)
+			if f then
+				for _, sub in ipairs(f:GetChildren()) do
+					if sub:IsA("PVInstance") then
+						local p = sub:GetPivot().Position
+						if p.Magnitude > 10 then
+							table.insert(candidates, p)
+						end
 					end
 				end
 			end
 		end
-	end
-	if #candidates == 0 then
-		candidates = KNOWN_FUEL_POS
+		if #candidates > 0 then
+			cachedFuelStations = candidates
+			cachedFuelStationsAt = os.clock()
+		else
+			candidates = KNOWN_FUEL_POS
+		end
 	end
 	local best, bestDist = candidates[1], math.huge
 	for _, pos in ipairs(candidates) do
@@ -2356,8 +2395,34 @@ local function enterAndLockVehicle(veh)
 	local seat = veh and veh:FindFirstChildWhichIsA("VehicleSeat", true)
 	if not (ch and hum and hrp and seat) then return nil end
 
-	if hum.SeatPart ~= seat then
-		for attempt = 1, 5 do
+	local function isTrulySeated(curHum)
+		return curHum ~= nil
+			and curHum.SeatPart == seat
+			and seat.Occupant == curHum
+			and seat:FindFirstChild("SeatWeld") ~= nil
+	end
+
+	-- Clear any desynced client-only seat state before entering
+	if hum.SeatPart == seat and not isTrulySeated(hum) then
+		hum.Sit = false
+		task.wait(0.15)
+	end
+
+	if not isTrulySeated(hum) then
+		local pp = seat:FindFirstChild("EndorsedVehicleProximityPromptV1", true)
+			or seat:FindFirstChildWhichIsA("ProximityPrompt", true)
+		local function getDoorPromptPos()
+			if pp and pp.Parent then
+				if pp.Parent:IsA("Attachment") then
+					return pp.Parent.WorldPosition
+				elseif pp.Parent:IsA("BasePart") then
+					return pp.Parent.Position
+				end
+			end
+			return seat.Position + (-seat.CFrame.RightVector * 4.8)
+		end
+
+		for attempt = 1, 6 do
 			if not (AutoState.enabled and running and AutoFarm_IsAlive() and veh and veh.Parent and seat and seat.Parent) then
 				return nil
 			end
@@ -2365,25 +2430,61 @@ local function enterAndLockVehicle(veh)
 			hum = ch and ch:FindFirstChildOfClass("Humanoid")
 			hrp = ch and ch:FindFirstChild("HumanoidRootPart")
 			if not (ch and hum and hrp) then return nil end
-			if hum.SeatPart == seat then break end
-			if (hrp.Position - seat.Position).Magnitude > 14 then
-				SafeTP(seat.Position + Vector3.new(3, 2, 0), { requireEnabled = true, arriveRadius = 6 })
+			if isTrulySeated(hum) then break end
+			if hum.SeatPart ~= nil then
+				hum.Sit = false
+				task.wait(0.15)
 			end
-			pcall(function() seat:Sit(hum) end)
-			local pp = seat:FindFirstChildWhichIsA("ProximityPrompt", true) or veh:FindFirstChildWhichIsA("ProximityPrompt", true)
+
+			local promptPos = getDoorPromptPos()
+			local distDoor = (hrp.Position - promptPos).Magnitude
+			if distDoor > 14 then
+				SafeTP(promptPos + Vector3.new(0, 2.0, 0), { requireEnabled = true, arriveRadius = 5 })
+				ch = LocalPlayer.Character
+				hum = ch and ch:FindFirstChildOfClass("Humanoid")
+				hrp = ch and ch:FindFirstChild("HumanoidRootPart")
+				if not (ch and hum and hrp) then return nil end
+				promptPos = getDoorPromptPos()
+				distDoor = (hrp.Position - promptPos).Magnitude
+			end
+
+			-- Pop character cleanly out from under/inside the car to the driver door
+			local distSeat = (hrp.Position - seat.Position).Magnitude
+			if distDoor > 5.2 or distSeat < 3.0 or hrp.Position.Y < (seat.Position.Y + 0.2) then
+				local doorCF = CFrame.new(promptPos + Vector3.new(0, 2.0, 0))
+				ch:PivotTo(doorCF)
+				zeroVelocity(ch, hrp)
+				task.wait(0.18)
+			end
+
+			-- Ensure car is unlocked if prompt is disabled due to Lock
+			if pp and not pp.Enabled and veh:GetAttribute("Lock") == true then
+				local vlock = ReplicatedStorage:FindFirstChild("Vehicle_LockV2")
+				local rem = vlock and vlock:FindFirstChild("RemoteEvent")
+				if rem then
+					pcall(function() rem:FireServer(LocalPlayer.Name) end)
+					task.wait(0.2)
+				end
+			end
+
 			if pp then
-				safeFirePrompt(pp, attempt > 1)
+				local enDeadline = os.clock() + 0.6
+				while os.clock() < enDeadline and not pp.Enabled and AutoState.enabled and running do
+					task.wait(0.06)
+				end
+				safeFirePrompt(pp, true)
 			end
-			local deadline = os.clock() + 1.5
-			while os.clock() < deadline and hum.SeatPart ~= seat and AutoState.enabled and running do
-				task.wait(0.12)
+
+			local deadline = os.clock() + 1.4
+			while os.clock() < deadline and not isTrulySeated(hum) and AutoState.enabled and running do
+				task.wait(0.08)
 			end
-			if hum.SeatPart == seat then break end
+			if isTrulySeated(hum) then break end
 			task.wait(0.2)
 		end
 	end
 
-	if hum.SeatPart ~= seat then return nil end
+	if not isTrulySeated(hum) then return nil end
 
 	-- Wait for HyperDriver & engine startup so key inputs register immediately
 	task.wait(0.35)
@@ -2429,40 +2530,46 @@ local function clearVehicleNoclip()
 	FishState.noclipParts = {}
 end
 
+local vehicleNoclipOv = OverlapParams.new()
+vehicleNoclipOv.FilterType = Enum.RaycastFilterType.Exclude
+local lastEntityNoclipAt = 0
+
 local function stepVehicleNoclip(veh, seat)
 	FishState.noclipParts = FishState.noclipParts or {}
 	local noclip = FishState.noclipParts
 	local seatY = seat.Position.Y
+	local nowClk = os.clock()
 
-	-- Other players' characters & other vehicles
-	for _, plr in ipairs(Players:GetPlayers()) do
-		if plr ~= LocalPlayer and plr.Character then
-			for _, d in ipairs(plr.Character:GetDescendants()) do
-				if d:IsA("BasePart") and d.CanCollide then
-					pcall(function() d.CanCollide = false end)
-					noclip[d] = true
+	-- Other players' characters & other vehicles (throttled to 0.45s to avoid per-frame GetDescendants spikes)
+	if (nowClk - lastEntityNoclipAt) >= 0.45 then
+		lastEntityNoclipAt = nowClk
+		for _, plr in ipairs(Players:GetPlayers()) do
+			if plr ~= LocalPlayer and plr.Character then
+				for _, d in ipairs(plr.Character:GetDescendants()) do
+					if d:IsA("BasePart") and d.CanCollide and not noclip[d] then
+						pcall(function() d.CanCollide = false end)
+						noclip[d] = true
+					end
+				end
+			end
+		end
+		for _, obj in ipairs(Workspace:GetChildren()) do
+			if obj ~= veh and obj:IsA("Model") and obj.Name:sub(-8) == "sVehicle" then
+				for _, d in ipairs(obj:GetDescendants()) do
+					if d:IsA("BasePart") and d.CanCollide and not noclip[d] then
+						pcall(function() d.CanCollide = false end)
+						noclip[d] = true
+					end
 				end
 			end
 		end
 	end
-	for _, obj in ipairs(Workspace:GetChildren()) do
-		if obj ~= veh and obj:IsA("Model") and obj.Name:sub(-8) == "sVehicle" then
-			for _, d in ipairs(obj:GetDescendants()) do
-				if d:IsA("BasePart") and d.CanCollide then
-					pcall(function() d.CanCollide = false end)
-					noclip[d] = true
-				end
-			end
-		end
-	end
 
-	-- Nearby world obstacles above road/wheel surface
-	local ov = OverlapParams.new()
-	ov.FilterType = Enum.RaycastFilterType.Exclude
+	-- Nearby world obstacles above road/wheel surface (reuses OverlapParams)
 	local filter = { veh }
 	if LocalPlayer.Character then table.insert(filter, LocalPlayer.Character) end
-	ov.FilterDescendantsInstances = filter
-	for _, p in ipairs(Workspace:GetPartBoundsInRadius(seat.Position, 38, ov)) do
+	vehicleNoclipOv.FilterDescendantsInstances = filter
+	for _, p in ipairs(Workspace:GetPartBoundsInRadius(seat.Position, 38, vehicleNoclipOv)) do
 		if p:IsA("BasePart") and p.CanCollide and p.Name ~= "Terrain" then
 			local topY = p.Position.Y + p.Size.Y * 0.5
 			local isFlatRoad = (p.Size.Y <= 4.5) and (p.Size.X >= 16 or p.Size.Z >= 16) and (p.Position.Y <= seatY + 0.4)
@@ -4865,6 +4972,7 @@ if Window and Window.CreateTab then
 			if bv and bv:IsA("ValueBase") then
 				table.insert(connections, bv.Changed:Connect(function()
 					cachedBank = tonumber(bv.Value) or cachedBank
+					AutoFarm_InvalidateBankCache()
 					refreshMoneyStat(false)
 				end))
 			end
@@ -5701,6 +5809,143 @@ task.spawn(function()
 		AutoTransfer_RequestCheck("startup")
 	end
 end)
+
+local function FPSBoost_Start()
+	if type(setfpscap) == "function" then
+		pcall(setfpscap, 60)
+	end
+
+	pcall(function()
+		local r = settings().Rendering
+		r.QualityLevel = Enum.QualityLevel.Level01
+		r.MeshPartDetailLevel = Enum.MeshPartDetailLevel.Level01
+	end)
+
+	local Lighting = game:GetService("Lighting")
+	pcall(function()
+		Lighting.GlobalShadows = false
+		Lighting.FogEnd = 9e9
+		Lighting.EnvironmentDiffuseScale = 0
+		Lighting.EnvironmentSpecularScale = 0
+	end)
+	if type(sethiddenproperty) == "function" then
+		local okTech = pcall(sethiddenproperty, Lighting, "Technology", Enum.Technology.Compatibility)
+		if not okTech then
+			pcall(sethiddenproperty, Lighting, "Technology", Enum.Technology.Voxel)
+		end
+	end
+
+	local function disableLightingChild(child)
+		if not child then return end
+		if child:IsA("PostEffect") then
+			pcall(function() child.Enabled = false end)
+		elseif child:IsA("Atmosphere") then
+			pcall(function()
+				child.Density = 0
+				child.Offset = 0
+				child.Haze = 0
+				child.Glare = 0
+			end)
+		elseif child:IsA("Clouds") then
+			pcall(function()
+				child.Enabled = false
+				child.Cover = 0
+			end)
+		end
+	end
+	for _, c in ipairs(Lighting:GetChildren()) do
+		disableLightingChild(c)
+	end
+	table.insert(connections, Lighting.ChildAdded:Connect(disableLightingChild))
+
+	local terrain = Workspace:FindFirstChildOfClass("Terrain")
+	if terrain then
+		pcall(function()
+			terrain.Decoration = false
+			terrain.WaterWaveSize = 0
+			terrain.WaterWaveSpeed = 0
+			terrain.WaterReflectance = 0
+			terrain.WaterTransparency = 0
+		end)
+	end
+
+	local optimized = setmetatable({}, { __mode = "k" })
+	local function optimizeVisualInstance(inst)
+		if not inst or not inst.Parent or optimized[inst] then return end
+		optimized[inst] = true
+		if inst:IsA("BasePart") then
+			inst.CastShadow = false
+			inst.Material = Enum.Material.SmoothPlastic
+			inst.Reflectance = 0
+			if inst:IsA("MeshPart") then
+				inst.TextureID = ""
+				pcall(function() inst.RenderFidelity = Enum.RenderFidelity.Performance end)
+			end
+		elseif inst:IsA("SpecialMesh") then
+			inst.TextureId = ""
+		elseif inst:IsA("Decal") or inst:IsA("Texture") then
+			inst.Transparency = 1
+		elseif inst:IsA("ParticleEmitter") or inst:IsA("Trail") or inst:IsA("Beam") or inst:IsA("Smoke") or inst:IsA("Fire") or inst:IsA("Sparkles") then
+			inst.Enabled = false
+		elseif inst:IsA("PointLight") or inst:IsA("SpotLight") or inst:IsA("SurfaceLight") then
+			inst.Enabled = false
+		end
+	end
+
+	task.spawn(function()
+		local all = Workspace:GetDescendants()
+		for i = 1, #all do
+			if not running then return end
+			optimizeVisualInstance(all[i])
+			if (i % 250) == 0 then
+				task.wait()
+			end
+		end
+	end)
+
+	local pendingQueue = {}
+	local queueHead = 1
+	local drainConn = nil
+	local function drainQueue()
+		local count = 0
+		local n = #pendingQueue
+		while queueHead <= n and count < 150 do
+			if not running then break end
+			local obj = pendingQueue[queueHead]
+			pendingQueue[queueHead] = nil
+			queueHead = queueHead + 1
+			optimizeVisualInstance(obj)
+			count = count + 1
+		end
+		if queueHead > n then
+			pendingQueue = {}
+			queueHead = 1
+			if drainConn then
+				drainConn:Disconnect()
+				drainConn = nil
+			end
+		end
+	end
+
+	table.insert(connections, Workspace.DescendantAdded:Connect(function(inst)
+		if not running then return end
+		table.insert(pendingQueue, inst)
+		if not drainConn then
+			drainConn = RunService.Heartbeat:Connect(drainQueue)
+		end
+	end))
+	table.insert(connections, {
+		Disconnect = function()
+			if drainConn then
+				pcall(function() drainConn:Disconnect() end)
+				drainConn = nil
+			end
+			pendingQueue = {}
+		end,
+	})
+end
+
+FPSBoost_Start()
 
 if getgenv then
 	getgenv().SaimaiAutoFarmOre = {
