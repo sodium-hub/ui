@@ -4259,12 +4259,19 @@ local function AutoTransfer_GetConfig()
 	if cfg.Auto_Transfer == false then
 		return nil, "disabled"
 	end
-	local rawBank = cfg["Transfer_\224\184\186Bank"] or cfg["Transfer_\224\184\191Bank"] or cfg.Transfer_Bank or cfg.Transfer_ID_Bank or cfg.Transfer_Account
-	local acct = tostring(rawBank or ""):gsub("%D", "")
+	local rawBank = cfg["Transfer_\224\184\186Bank"]
+		or cfg["Transfer_\224\184\191Bank"]
+		or cfg.Transfer_Bank
+		or cfg.Transfer_bank
+		or cfg.transfer_bank
+		or cfg.Transfer_ID_Bank
+		or cfg.Transfer_Account
+	local bankStr = (type(rawBank) == "number") and string.format("%.0f", rawBank) or tostring(rawBank or "")
+	local acct = bankStr:gsub("%D", "")
 	if #acct ~= 10 then
 		return nil, "invalid_id_bank"
 	end
-	local expectedName = cfg.Transfer_Name or cfg.Transfer_username
+	local expectedName = cfg.Transfer_Name or cfg.Transfer_name or cfg.transfer_name or cfg.Transfer_username
 	if type(expectedName) ~= "string" or expectedName == "" then
 		return nil, "invalid_transfer_username"
 	end
