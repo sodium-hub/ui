@@ -1623,6 +1623,7 @@ end
 
 local AutoFarm_CheckAndEat
 local AutoTransfer_RequestCheck
+local AutoTransfer_TryOnce
 
 local function FarmSell_InvokeWithConfirm(action, arg1, arg2)
 	local ok, res
@@ -3870,7 +3871,21 @@ local function AutoFarm_SellFish()
 	if AutoState.autoWebhook then
 		task.spawn(AutoFarm_SendWebhook, false, "Fishing", AutoState.lastCashGain)
 	end
-	if AutoTransfer_RequestCheck then
+	if AutoTransfer_TryOnce then
+		for _ = 1, 2 do
+			local txOk, txErr = AutoTransfer_TryOnce()
+			if txOk or txErr == "disabled" or txErr == "stopped" or txErr == "below_threshold_or_keep" or txErr == "insufficient_keep"
+				or txErr == "invalid_id_bank" or txErr == "invalid_transfer_username" or txErr == "username_mismatch" or txErr == "id_bank_mismatch"
+				or txErr == "own_account" or txErr == "ไม่พบบัญชีนี้" or txErr == "นี่คือบัญชีของคุณเอง" then
+				break
+			end
+			if txErr == "cooldown" then
+				task.wait(3.2)
+			else
+				task.wait(0.8)
+			end
+		end
+	elseif AutoTransfer_RequestCheck then
 		AutoTransfer_RequestCheck("post_sell")
 	end
 	return true
@@ -4359,7 +4374,9 @@ local transferBusy = false
 local transferBlockedTargets = {}
 
 local function AutoTransfer_GetConfig()
-	local cfg = _duckEnv and _duckEnv.DuckX_CONFIG
+	local cfg = (_duckEnv and _duckEnv.DuckX_CONFIG)
+		or (type(getgenv) == "function" and getgenv().DuckX_CONFIG)
+		or _G.DuckX_CONFIG
 	if type(cfg) ~= "table" then
 		return nil, "no_config"
 	end
@@ -4428,77 +4445,7 @@ local function AutoTransfer_LookupAndVerify(bankReq, acct, expectedName)
 	return lk, nil
 end
 
-local function AutoTransfer_DepositCashAtATM(bankReq, depositAmt)
-	if depositAmt < 1 then return false, "invalid_amount" end
-	local ch = LocalPlayer.Character
-	local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
-	local hum = ch and ch:FindFirstChildOfClass("Humanoid")
-	if not (hrp and hum and hum.Health > 0 and AutoFarm_IsAlive()) then
-		return false, "no_character"
-	end
-	if FishState.inGame or hum.SeatPart ~= nil or autoAvatarRunning then
-		return false, "busy_in_action"
-	end
-
-	local bestAtm = nil
-	local bestAtmPos = Vector3.new(6540.27, 637.61, -337.35)
-	local bestAtmDist = math.huge
-	for _, atm in ipairs(CollectionService:GetTagged("SaimaiATM")) do
-		local pp = atm:FindFirstChild("ATMPromptPart")
-		local p
-		if pp and pp:IsA("BasePart") then
-			p = pp.Position + pp.CFrame.LookVector * 3.0
-		elseif atm:IsA("BasePart") then
-			p = atm.Position
-		elseif atm:IsA("Model") then
-			local okBox, cf = pcall(function() return atm:GetBoundingBox() end)
-			if okBox and cf then p = cf.Position end
-		end
-		if p then
-			local d = (p - hrp.Position).Magnitude
-			if d < bestAtmDist then
-				bestAtmDist = d
-				bestAtmPos = p
-				bestAtm = atm
-			end
-		end
-	end
-
-	local returnPos = hrp.Position
-	local okTP, errTP = SafeTP(bestAtmPos, { requireEnabled = false, arriveRadius = 6 })
-	if not okTP then
-		return false, "atm_tp_failed:" .. tostring(errTP)
-	end
-	task.wait(0.25)
-
-	local depOk, depRes = false, nil
-	for dTry = 1, 3 do
-		if not running or panicTriggered then break end
-		if bestAtm then
-			local prompt = bestAtm:FindFirstChildWhichIsA("ProximityPrompt", true)
-			if prompt then
-				safeFirePrompt(prompt, dTry > 1)
-				task.wait(0.25)
-			end
-		end
-		depOk, depRes = safeInvoke(bankReq, 6, "deposit", depositAmt)
-		if depOk and type(depRes) == "table" and depRes.ok == true then
-			break
-		end
-		task.wait(0.35)
-	end
-
-	if LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart") and running and not panicTriggered and not AutoState.enabled then
-		SafeTP(returnPos, { requireEnabled = false, arriveRadius = 6 })
-	end
-
-	if depOk and type(depRes) == "table" and depRes.ok == true then
-		return true, depRes
-	end
-	return false, tostring(type(depRes) == "table" and depRes.msg or depRes or "deposit_failed")
-end
-
-local function AutoTransfer_TryOnce()
+AutoTransfer_TryOnce = function()
 	if not running then
 		return false, "stopped"
 	end
@@ -4532,10 +4479,7 @@ local function AutoTransfer_TryOnce()
 			return false, "own_account"
 		end
 
-		local cash = AutoFarm_GetCash()
-		local cashTriggered = (cash >= tCfg.threshold and cash > tCfg.minKeep)
-		local bankTriggered = (bank >= tCfg.threshold and bank > tCfg.minKeep)
-		if not cashTriggered and not bankTriggered then
+		if bank < tCfg.threshold or bank <= tCfg.minKeep then
 			return false, "below_threshold_or_keep"
 		end
 
@@ -4545,7 +4489,7 @@ local function AutoTransfer_TryOnce()
 			return false, "no_bank_remote"
 		end
 
-		-- Verify target account BEFORE depositing/transferring
+		-- Verify target account BEFORE transferring
 		local lk, lkErr = AutoTransfer_LookupAndVerify(bankReq, tCfg.acct, tCfg.expectedName)
 		if not lk then
 			if lkErr == "id_bank_mismatch" or lkErr == "username_mismatch" or lkErr == "นี่คือบัญชีของคุณเอง" or lkErr == "ไม่พบบัญชีนี้" then
@@ -4554,28 +4498,8 @@ local function AutoTransfer_TryOnce()
 			return false, lkErr
 		end
 
-		local depositedFromCash = false
-		if cashTriggered then
-			local depositAmt = cash - tCfg.minKeep
-			if depositAmt >= 1 then
-				local depOk, depResOrErr = AutoTransfer_DepositCashAtATM(bankReq, depositAmt)
-				if not depOk then
-					return false, tostring(depResOrErr)
-				end
-				depositedFromCash = true
-				if type(depResOrErr) == "table" and type(depResOrErr.bank) == "number" then
-					bank = math.floor(depResOrErr.bank)
-				else
-					local nb = AutoTransfer_GetExactBank()
-					if nb then bank = nb end
-				end
-				task.wait(0.35)
-			end
-		end
-
 		local feePct = (bankCfg and tonumber(bankCfg.TransferFeePercent)) or 0
-		-- If we kept minKeep (6k) in Cash via deposit, transfer excess from Bank; otherwise leave minKeep in Bank
-		local keepInBank = depositedFromCash and 0 or tCfg.minKeep
+		local keepInBank = tCfg.minKeep
 		local rawExcess = bank - keepInBank
 		if rawExcess < 1 then
 			return false, "insufficient_keep"
@@ -4600,10 +4524,10 @@ local function AutoTransfer_TryOnce()
 		AutoState.lastTransferAt = os.clock()
 		local okTx, tx = safeInvoke(bankReq, 8, "transfer", lk.token, lk.userId, amount, "")
 		if okTx and type(tx) == "table" and tx.ok == true then
+			AutoFarm_InvalidateBankCache()
 			local recLabel = lk.name and ("@" .. tostring(lk.name)) or tCfg.acct
 			local remainBank = type(tx.bank) == "number" and math.floor(tx.bank) or (bank - amount - fee)
-			local remainCash = AutoFarm_GetCash()
-			NotifyUI("Auto Transfer", ("โอน $%s ให้ %s (%s) สำเร็จ (เหลือในตัว $%s | ธนาคาร $%s)"):format(AutoFarm_FormatNumber(amount), recLabel, tCfg.acct, AutoFarm_FormatNumber(remainCash), AutoFarm_FormatNumber(remainBank)))
+			NotifyUI("Auto Transfer", ("โอน $%s ให้ %s (%s) สำเร็จ (เหลือในธนาคาร $%s)"):format(AutoFarm_FormatNumber(amount), recLabel, tCfg.acct, AutoFarm_FormatNumber(remainBank)))
 			return true, nil
 		end
 		local msg = type(tx) == "table" and tx.msg and tostring(tx.msg) or tostring(tx or "transfer_failed")
@@ -4850,9 +4774,6 @@ AutoTransfer_RequestCheck = function(reason)
 	end)
 end
 
-table.insert(connections, LocalPlayer:GetAttributeChangedSignal("Cash"):Connect(function()
-	AutoTransfer_RequestCheck("cash_attr")
-end))
 do
 	local pd = LocalPlayer:FindFirstChild("PlayerData")
 	local bv = pd and pd:FindFirstChild("Bank")
