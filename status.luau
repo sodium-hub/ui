@@ -62,6 +62,17 @@ while not LocalPlayer do
     LocalPlayer = Players.LocalPlayer
 end
 
+-- Pre-load vehicle collision modules before FPSBoost / other requires (prevents Delta HyperDriver Line 704 load failure)
+do
+    local sh = ReplicatedStorage:FindFirstChild("Shared")
+    if sh then
+        local m1 = sh:FindFirstChild("VehicleImpactMath")
+        local m2 = sh:FindFirstChild("VehicleCollisionResponse")
+        if m1 and m1:IsA("ModuleScript") then pcall(require, m1) end
+        if m2 and m2:IsA("ModuleScript") then pcall(require, m2) end
+    end
+end
+
 local LOBBY_PLACE_ID = 94073499984480
 local ROLEPLAY_PLACE_ID = 92008398898600
 local AVOID_FILE = "duckx_room_avoid.json"
