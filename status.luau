@@ -1937,22 +1937,50 @@ local function spawnFromOpenGui(gui, entry, oldVeh)
 	end)
 	task.wait(0.25)
 	closeGarageMenu(gui)
-	local deadline = os.clock() + 5.0
+	local deadline = os.clock() + 5.5
 	local vehName = LocalPlayer.Name .. "sVehicle"
+	local readyVeh = nil
 	while os.clock() < deadline and AutoState.enabled and running do
 		local veh = Workspace:FindFirstChild(vehName)
 		if veh and (veh ~= oldVeh or not isVehicleInWater(veh)) then
 			if veh:FindFirstChild("Scripts") and veh:FindFirstChildWhichIsA("VehicleSeat", true) then
-				return veh
+				readyVeh = veh
+				break
 			end
 		end
-		task.wait(0.12)
+		task.wait(0.1)
 	end
-	local finalVeh = Workspace:FindFirstChild(vehName)
-	if finalVeh and not isVehicleInWater(finalVeh) then
-		return finalVeh
+	if not readyVeh then
+		return nil
 	end
-	return nil
+	-- Give server auto-seat & HyperDriver _ClientControls up to 1.1s to replicate cleanly
+	local seat = readyVeh:FindFirstChildWhichIsA("VehicleSeat", true)
+	local settleDeadline = os.clock() + 1.1
+	while os.clock() < settleDeadline and readyVeh.Parent and AutoState.enabled and running do
+		local ch = LocalPlayer.Character
+		local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+		if hum and hum.SeatPart == seat and seat and seat:FindFirstChild("SeatWeld") then
+			local pg = LocalPlayer:FindFirstChild("PlayerGui")
+			local prefix = readyVeh.Name .. "_"
+			local drvOk = false
+			if pg then
+				for _, g in ipairs(pg:GetChildren()) do
+					if string.sub(g.Name, 1, #prefix) == prefix and string.sub(g.Name, -15) == "_ClientControls" then
+						local drv = g:FindFirstChild("Driver")
+						local lvg = g:FindFirstChild("LocalVehicleGui")
+						local ag = lvg and lvg:FindFirstChild("ActiveGui")
+						if drv and drv:IsA("LocalScript") and drv.Disabled == false and ag and ag:IsA("ScreenGui") and ag.Enabled == true then
+							drvOk = true
+							break
+						end
+					end
+				end
+			end
+			if drvOk then break end
+		end
+		task.wait(0.08)
+	end
+	return readyVeh
 end
 
 local function scanSpawnerCatalog(spawnerModel, guiName, sourceType)
@@ -2000,7 +2028,7 @@ local function findAndSpawnFastestVehicleOnce(forceRespawn)
 	if existing and not forceRespawn and not isVehicleInWater(existing) then
 		return existing, "existing"
 	end
-	local oldSunkenVeh = (existing and isVehicleInWater(existing)) and existing or nil
+	local oldSunkenVeh = (existing and (forceRespawn or isVehicleInWater(existing))) and existing or nil
 	if oldSunkenVeh then
 		local ch = LocalPlayer.Character
 		local hum = ch and ch:FindFirstChildOfClass("Humanoid")
@@ -2137,6 +2165,11 @@ end
 
 local function getVehicleHealthPct(veh, fallback)
 	if not veh then return fallback or 100 end
+	local scr = veh:FindFirstChild("Scripts")
+	local brokenVal = scr and scr:FindFirstChild("Broken")
+	if (brokenVal and brokenVal:IsA("BoolValue") and brokenVal.Value == true) or veh:GetAttribute("HealthSpeedFactor") == 0 then
+		return 0
+	end
 	local hValObj = veh:FindFirstChild("Health", true)
 	local hp = (hValObj and hValObj:IsA("ValueBase") and tonumber(hValObj.Value))
 		or tonumber(veh:GetAttribute("EngineHealth"))
@@ -2145,7 +2178,7 @@ local function getVehicleHealthPct(veh, fallback)
 	if hp then
 		return math.clamp(math.floor((hp / math.max(1, maxHp)) * 100 + 0.5), 0, 100)
 	end
-	if veh:GetAttribute("HealthSpeedFactor") == 0 and tonumber(veh:GetAttribute("MaxSpeed")) == 0 then
+	if tonumber(veh:GetAttribute("MaxSpeed")) == 0 then
 		return 0
 	end
 	return fallback or 100
@@ -2391,6 +2424,64 @@ local function ensureVehicleReady(veh)
 	return true
 end
 
+local function isVehicleControlsHealthy(veh, seat)
+	if not (veh and veh.Parent) then return false end
+	local scr = veh:FindFirstChild("Scripts")
+	if not scr then return false end
+	-- True legacy vehicle (no HyperDriver Driver script) -> allow raw VehicleSeat only if enabled
+	if not scr:FindFirstChild("Driver") then
+		return seat ~= nil and (not seat.Disabled) and (seat.MaxSpeed or 0) > 0
+	end
+	local pg = LocalPlayer:FindFirstChild("PlayerGui")
+	if not pg then return false end
+	local prefix = veh.Name .. "_"
+	for _, gui in ipairs(pg:GetChildren()) do
+		if string.sub(gui.Name, 1, #prefix) == prefix and string.sub(gui.Name, -15) == "_ClientControls" then
+			local drv = gui:FindFirstChild("Driver")
+			if drv and drv:IsA("LocalScript") and drv.Disabled == false then
+				local cv = drv:FindFirstChild("CarValue")
+				local lvg = gui:FindFirstChild("LocalVehicleGui")
+				local ag = lvg and lvg:FindFirstChild("ActiveGui")
+				local sf = ag and ag:FindFirstChild("SpeedoFrame")
+				if cv and cv.Value == veh and ag and ag:IsA("ScreenGui") and ag.Enabled == true and (not sf or sf.Visible == false) then
+					if LocalPlayer:FindFirstChild("SaimaiCarMobileAction") ~= nil then
+						return true
+					end
+				end
+			end
+		end
+	end
+	return false
+end
+
+local function cleanExitAndResetControls(veh, hum)
+	pcall(function() RunService:UnbindFromRenderStep("SaimaiCarWalkDrive") end)
+	local scr = veh and veh:FindFirstChild("Scripts")
+	local lvsMod = scr and scr:FindFirstChild("LocalVehicleSeating")
+	if hum and hum.SeatPart ~= nil then
+		if lvsMod then
+			pcall(function() require(lvsMod).ExitSeat() end)
+			local tExit = os.clock() + 0.35
+			while os.clock() < tExit and hum.SeatPart ~= nil do
+				task.wait(0.05)
+			end
+		end
+		if hum.SeatPart ~= nil then
+			hum.Sit = false
+		end
+	end
+	-- Wait > 0.45s so VehicleSeatPromptHider finishes tearing down stale _ClientControls
+	task.wait(0.55)
+	local pg = LocalPlayer:FindFirstChild("PlayerGui")
+	if pg and hum and hum.SeatPart == nil then
+		for _, gui in ipairs(pg:GetChildren()) do
+			if gui:IsA("ScreenGui") and string.sub(gui.Name, -15) == "_ClientControls" then
+				pcall(function() gui:Destroy() end)
+			end
+		end
+	end
+end
+
 local function enterAndLockVehicle(veh)
 	local ch = LocalPlayer.Character
 	local hum = ch and ch:FindFirstChildOfClass("Humanoid")
@@ -2405,44 +2496,33 @@ local function enterAndLockVehicle(veh)
 			and seat:FindFirstChild("SeatWeld") ~= nil
 	end
 
-	local function hasClientControls()
-		local pg = LocalPlayer:FindFirstChild("PlayerGui")
-		if not pg then return false end
-		local prefix = veh.Name .. "_"
-		for _, gui in ipairs(pg:GetChildren()) do
-			if string.sub(gui.Name, 1, #prefix) == prefix and string.sub(gui.Name, -15) == "_ClientControls" then
-				if gui:FindFirstChild("Driver") then
-					return true
-				end
-			end
-		end
-		return false
-	end
-
 	-- Wait for vehicle Scripts to finish replicating before attempting entry
-	local scriptsDeadline = os.clock() + 2.5
+	local scriptsDeadline = os.clock() + 3.0
 	while os.clock() < scriptsDeadline and veh and veh.Parent and not veh:FindFirstChild("Scripts") and AutoState.enabled and running do
 		task.wait(0.08)
 	end
+	if not (veh and veh.Parent and veh:FindFirstChild("Scripts")) then
+		return nil
+	end
 
-	-- Clear any desynced or unmounted-control seat state before entering
+	-- HyperDriver immediately aborts Driver (onExitSeat) if SaimaiRagdoll is true while seated
+	local ragWait = os.clock() + 1.5
+	while os.clock() < ragWait and ch and ch.Parent and ch:GetAttribute("SaimaiRagdoll") == true and AutoState.enabled and running do
+		task.wait(0.05)
+	end
+
+	-- If already seated (e.g. from Garage auto-seat), wait briefly for SeatWeld & HyperDriver before deciding to eject
 	if hum.SeatPart == seat then
-		if not isTrulySeated(hum) then
-			hum.Sit = false
-			task.wait(0.15)
-		elseif not hasClientControls() then
-			local ctrlWait = os.clock() + 0.8
-			while os.clock() < ctrlWait and not hasClientControls() and AutoState.enabled and running do
-				task.wait(0.08)
-			end
-			if not hasClientControls() then
-				hum.Sit = false
-				task.wait(0.2)
-			end
+		local settleWait = os.clock() + 1.2
+		while os.clock() < settleWait and hum.SeatPart == seat and not (isTrulySeated(hum) and isVehicleControlsHealthy(veh, seat)) and AutoState.enabled and running do
+			task.wait(0.08)
+		end
+		if not (isTrulySeated(hum) and isVehicleControlsHealthy(veh, seat)) then
+			cleanExitAndResetControls(veh, hum)
 		end
 	end
 
-	if not (isTrulySeated(hum) and hasClientControls()) then
+	if not (isTrulySeated(hum) and isVehicleControlsHealthy(veh, seat)) then
 		local pp = seat:FindFirstChild("EndorsedVehicleProximityPromptV1", true)
 			or seat:FindFirstChildWhichIsA("ProximityPrompt", true)
 		local function getDoorPromptPos()
@@ -2464,10 +2544,13 @@ local function enterAndLockVehicle(veh)
 			hum = ch and ch:FindFirstChildOfClass("Humanoid")
 			hrp = ch and ch:FindFirstChild("HumanoidRootPart")
 			if not (ch and hum and hrp) then return nil end
-			if isTrulySeated(hum) then break end
+			if isTrulySeated(hum) and isVehicleControlsHealthy(veh, seat) then break end
 			if hum.SeatPart ~= nil then
-				hum.Sit = false
-				task.wait(0.15)
+				cleanExitAndResetControls(veh, hum)
+			end
+			local ragClear = os.clock() + 1.2
+			while os.clock() < ragClear and ch and ch.Parent and ch:GetAttribute("SaimaiRagdoll") == true and AutoState.enabled and running do
+				task.wait(0.05)
 			end
 
 			local promptPos = getDoorPromptPos()
@@ -2478,11 +2561,15 @@ local function enterAndLockVehicle(veh)
 				hum = ch and ch:FindFirstChildOfClass("Humanoid")
 				hrp = ch and ch:FindFirstChild("HumanoidRootPart")
 				if not (ch and hum and hrp) then return nil end
+				local ragAfterTP = os.clock() + 1.2
+				while os.clock() < ragAfterTP and ch:GetAttribute("SaimaiRagdoll") == true and AutoState.enabled and running do
+					task.wait(0.05)
+				end
 				promptPos = getDoorPromptPos()
 				distDoor = (hrp.Position - promptPos).Magnitude
 			end
 
-			-- Pop character cleanly out from under/inside the car to the driver door
+			-- Pop character cleanly to the driver door without overlapping the VehicleSeat
 			local distSeat = (hrp.Position - seat.Position).Magnitude
 			if distDoor > 5.2 or distSeat < 3.0 or hrp.Position.Y < (seat.Position.Y + 0.2) then
 				local doorCF = CFrame.new(promptPos + Vector3.new(0, 2.0, 0))
@@ -2491,7 +2578,7 @@ local function enterAndLockVehicle(veh)
 				task.wait(0.18)
 			end
 
-			-- Ensure car is unlocked (pp.Enabled stays true even when Lock == true; Cooldown=2, MaxDist=30)
+			-- Ensure car is unlocked (pp.Enabled stays false while Lock == true)
 			if veh:GetAttribute("Lock") == true then
 				local vlock = ReplicatedStorage:FindFirstChild("Vehicle_LockV2")
 				local rem = vlock and vlock:FindFirstChild("RemoteEvent")
@@ -2509,38 +2596,39 @@ local function enterAndLockVehicle(veh)
 			end
 
 			if pp then
-				local enDeadline = os.clock() + 0.6
+				local enDeadline = os.clock() + 1.0
 				while os.clock() < enDeadline and not pp.Enabled and AutoState.enabled and running do
 					task.wait(0.06)
 				end
-				safeFirePrompt(pp, true)
+				-- Fire prompt ONCE (no double InputHold fallback when fireproximityprompt works)
+				safeFirePrompt(pp, false)
 			end
 
-			local deadline = os.clock() + 1.4
+			-- Allow up to 2.8s for SaimaiCarWalk (VehicleEntryWalkClient) + server SeatWeld
+			local deadline = os.clock() + 2.8
 			while os.clock() < deadline and not isTrulySeated(hum) and AutoState.enabled and running do
 				task.wait(0.08)
 			end
 			if isTrulySeated(hum) then
-				-- Verify HyperDriver _ClientControls mounted (otherwise we got the bugged raw/old-gen VehicleSeat)
-				local ctrlDeadline = os.clock() + 1.8
-				while os.clock() < ctrlDeadline and not hasClientControls() and isTrulySeated(hum) and AutoState.enabled and running do
+				-- Verify HyperDriver _ClientControls.Driver (Disabled=false) + SaimaiCarMobileAction + SaimaiCarHUD mounted
+				local ctrlDeadline = os.clock() + 2.2
+				while os.clock() < ctrlDeadline and not isVehicleControlsHealthy(veh, seat) and isTrulySeated(hum) and AutoState.enabled and running do
 					task.wait(0.08)
 				end
-				if hasClientControls() then
+				if isVehicleControlsHealthy(veh, seat) then
 					break
 				end
-				-- Eject from bugged unmounted seat and retry prompt entry
-				hum.Sit = false
-				task.wait(0.25)
+				-- Eject cleanly from bugged/old-gen/unmounted seat and wait for VehicleSeatPromptHider reset
+				cleanExitAndResetControls(veh, hum)
 			end
 			task.wait(0.2)
 		end
 	end
 
-	if not (isTrulySeated(hum) and hasClientControls()) then return nil end
+	if not (isTrulySeated(hum) and isVehicleControlsHealthy(veh, seat)) then return nil end
 
-	-- Wait for HyperDriver & engine startup so key inputs register immediately
-	task.wait(0.35)
+	-- Wait for HyperDriver SaimaiCarMobileAction event connection & engine startup
+	task.wait(0.30)
 	local engDeadline = os.clock() + 1.5
 	while os.clock() < engDeadline and veh:GetAttribute("EngineStarting") == true do
 		task.wait(0.1)
@@ -2852,10 +2940,34 @@ local function driveVehicleWithGpsTo(veh, seat, targetPos, stopRadius, storeMode
 	stepVehicleNoclip(veh, seat)
 	buildRealtimeRoute(seat.Position, targetPos)
 
+	local unhealthySince = nil
+	local driverLost = false
+	local vehBroken = false
 	while AutoState.enabled and running and AutoFarm_IsAlive() and hum and hum.SeatPart == seat and Workspace:FindFirstChild(vehName) and os.clock() < deadline do
 		if isVehicleInWater(veh, seat) then
 			fellInWater = true
 			break
+		end
+		local scrNow = veh:FindFirstChild("Scripts")
+		local brkNow = scrNow and scrNow:FindFirstChild("Broken")
+		if brkNow and brkNow:IsA("BoolValue") and brkNow.Value == true then
+			vehBroken = true
+			break
+		end
+		if not isVehicleControlsHealthy(veh, seat) then
+			unhealthySince = unhealthySince or os.clock()
+			if (os.clock() - unhealthySince) > 0.55 then
+				driverLost = true
+				break
+			end
+		else
+			unhealthySince = nil
+		end
+		if veh:GetAttribute("DriveLocked") == true then
+			setDriveKeys(false, false, false, false)
+			stuckSince = nil
+			RunService.Heartbeat:Wait()
+			continue
 		end
 		local nowClk = os.clock()
 		local dt = math.clamp(nowClk - prevLoopClk, 0.005, 0.15)
@@ -3140,6 +3252,12 @@ local function driveVehicleWithGpsTo(veh, seat, targetPos, stopRadius, storeMode
 	setDriveKeys(false, false, false, false)
 	clearVehicleNoclip()
 
+	if vehBroken then
+		return false, "BROKEN"
+	end
+	if driverLost then
+		return false, "DRIVER_LOST"
+	end
 	if fellInWater then
 		if hum and hum.SeatPart then
 			hum.Sit = false
@@ -4529,12 +4647,17 @@ local function AutoFarm_FishingTick()
 		-- Step 1: Check existing vehicle or spawn fastest car directly (no SafeZone hub detour)
 		local vehName = LocalPlayer.Name .. "sVehicle"
 		local veh = Workspace:FindFirstChild(vehName)
-		local forceRespawn = false
-		if veh and isVehicleInWater(veh) then
+		local forceRespawn = (FishState.forceRespawnNext == true)
+		FishState.forceRespawnNext = false
+		if forceRespawn then
+			if hum.SeatPart then
+				cleanExitAndResetControls(veh, hum)
+			end
+			veh = nil
+		elseif veh and isVehicleInWater(veh) then
 			AutoState.travelInfo = "พบรถตกน้ำ กำลังไปพาวรถใหม่..."
 			if hum.SeatPart then
-				hum.Sit = false
-				task.wait(0.15)
+				cleanExitAndResetControls(veh, hum)
 			end
 			veh = nil
 			forceRespawn = true
@@ -4562,7 +4685,8 @@ local function AutoFarm_FishingTick()
 		AutoState.phase = "DRIVE_TO_FISH"
 		local seat = enterAndLockVehicle(veh)
 		if not seat then
-			AutoState.lastError = "ขึ้นรถไม่สำเร็จ"
+			AutoState.lastError = "ขึ้นรถไม่สำเร็จ กำลังพาวรถใหม่..."
+			FishState.forceRespawnNext = true
 			task.wait(1.0)
 			return
 		end
@@ -4594,7 +4718,14 @@ local function AutoFarm_FishingTick()
 			else
 				local okDrive, driveReason = driveVehicleWithGpsTo(curVeh, curSeat, storePos, 9.5, storeModel)
 				if not (AutoState.enabled and running) then return end
-				if not okDrive and driveReason == "IN_WATER" then
+				if not okDrive and driveReason == "BROKEN" then
+					AutoState.travelInfo = "รถพังระหว่างขับ! กำลังซ่อมรถ..."
+					cleanExitAndResetControls(curVeh, LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid"))
+					if not ensureVehicleReady(curVeh) then
+						FishState.forceRespawnNext = true
+						return
+					end
+				elseif not okDrive and driveReason == "IN_WATER" then
 					AutoState.travelInfo = "รถตกน้ำ! กำลังกลับไปพาวรถใหม่..."
 					local curCh = LocalPlayer.Character
 					local curHum = curCh and curCh:FindFirstChildOfClass("Humanoid")
@@ -4625,6 +4756,7 @@ local function AutoFarm_FishingTick()
 			end
 		end
 		if not carStored and Workspace:FindFirstChild(vehName) then
+			FishState.forceRespawnNext = true
 			return
 		end
 
