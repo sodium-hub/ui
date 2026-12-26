@@ -339,7 +339,7 @@ local AutoState = {
 	autoEat = false,
 	isEating = false,
 	farmMode = "Fishing",
-	fastRecovery = true,
+	fastRecovery = false,
 	isGliding = false,
 	travelInfo = "",
 	phase = "IDLE",
@@ -669,7 +669,7 @@ local function zeroVelocity(ch, hrp)
 end
 
 local function FastRecovery_Apply()
-	if AutoState.fastRecovery == false then return end
+	if not (AutoState.enabled and AutoState.fastRecovery) then return end
 	local ch = LocalPlayer.Character
 	local hum = ch and ch:FindFirstChildOfClass("Humanoid")
 	local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
@@ -741,7 +741,7 @@ if CombatRemoteInit and CombatRemoteInit:IsA("RemoteEvent") then
 				lastRagdollDiveAt = os.clock()
 			else
 				lastRagdollEndAt = os.clock()
-				if AutoState.fastRecovery ~= false then
+				if AutoState.enabled and AutoState.fastRecovery then
 					task.defer(FastRecovery_Apply)
 					task.delay(0.05, FastRecovery_Apply)
 				end
@@ -3132,6 +3132,7 @@ local function AutoFarm_Stop(reason)
 	clearVehicleNoclip()
 	AutoState.enabled = false
 	AutoState.autoEat = false
+	AutoState.fastRecovery = false
 	AutoState.isGliding = false
 	AutoState.travelInfo = ""
 	clearAntiBounceGuard()
@@ -3150,6 +3151,7 @@ local function AutoFarm_Start()
 		AutoState.lastError = "ต้องอยู่ในแมพ Roleplay (PlaceId 92008398898600)"
 		AutoState.enabled = false
 		AutoState.autoEat = false
+		AutoState.fastRecovery = false
 		AutoState.phase = "IDLE"
 		return
 	end
@@ -3163,6 +3165,7 @@ local function AutoFarm_Start()
 	FishState.lastCatchAt = 0
 	AutoState.phase = "PREP"
 	AutoState.autoEat = true
+	AutoState.fastRecovery = true
 	AutoState.enabled = true
 	if Emergency_ScanAllPlayers then
 		Emergency_ScanAllPlayers()
@@ -4607,17 +4610,6 @@ if Window and Window.CreateTab then
 		end)
 	end
 
-	GeneralTab:CreateSection({ name = "BypassTP & Recovery" })
-
-	GeneralTab:CreateToggle({
-		name = "Fast Recovery (รีตัวไวหลังวาป)",
-		value = true,
-		flag = "FastRecoveryEnabled",
-		callback = function(on)
-			AutoState.fastRecovery = (on ~= false)
-		end,
-	})
-
 	local MiscTab = Window:CreateTab({
 		name = "Misc",
 		icon = "lucide:send",
@@ -4929,6 +4921,7 @@ local function Emergency_Trigger(player, reason)
 	running = false
 	AutoState.enabled = false
 	AutoState.autoEat = false
+	AutoState.fastRecovery = false
 	AutoState.isGliding = false
 	AutoState.travelInfo = ""
 	AutoState.phase = "PANIC_HOP"
