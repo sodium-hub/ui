@@ -103,10 +103,13 @@ local function DuckX_MarkCurrentRoomAvoided(fallbackRoomId)
 	return roomId
 end
 
-local function DuckX_PickNextRoomId(startId, avoidedMap)
-	local base = math.clamp(math.floor(tonumber(startId) or 100), 100, 150)
-	for offset = 0, 50 do
-		local candidate = 100 + ((base - 100 + offset) % 51)
+local function DuckX_PickNextRoomId(startId, avoidedMap, maxRoomId)
+	local hi = math.max(150, tonumber(maxRoomId) or 160)
+	local lo = (tonumber(startId) and tonumber(startId) < 100) and 1 or 100
+	local span = (hi - lo) + 1
+	local base = math.clamp(math.floor(tonumber(startId) or lo), lo, hi)
+	for offset = 0, span - 1 do
+		local candidate = lo + ((base - lo + offset) % span)
 		if not avoidedMap[tostring(candidate)] then
 			return candidate
 		end
@@ -141,17 +144,20 @@ local function DuckX_AutoJoinConfiguredRoom()
 	local LocalPlayer = Players.LocalPlayer
 	if not LocalPlayer then return end
 
-	if ReplicatedStorage:GetAttribute("SaimaiPlaceMode") == "Roleplay" then
+	if game.PlaceId == 92008398898600 or ReplicatedStorage:GetAttribute("SaimaiPlaceMode") == "Roleplay" then
 		return
 	end
 
-	local roomRemote = ReplicatedStorage:WaitForChild("SaimaiRoomRemote", 8)
+	local roomRemote = ReplicatedStorage:WaitForChild("SaimaiRoomRemote", 12)
 	if not (roomRemote and roomRemote:IsA("RemoteEvent")) then
 		return
 	end
 
-	local function isRoomMenuOpen()
-		if LocalPlayer:GetAttribute("SaimaiInLobby") == true then
+	local function isInLobbyState()
+		if ReplicatedStorage:GetAttribute("SaimaiPlaceMode") == "Roleplay" or game.PlaceId == 92008398898600 then
+			return false
+		end
+		if LocalPlayer:GetAttribute("SaimaiInLobby") == true or game.PlaceId == 94073499984480 then
 			return true
 		end
 		local pg = LocalPlayer:FindFirstChild("PlayerGui")
@@ -159,70 +165,68 @@ local function DuckX_AutoJoinConfiguredRoom()
 		return (rb ~= nil and rb:IsA("ScreenGui") and rb.Enabled == true)
 	end
 
-	local detectDeadline = os.clock() + 8.0
-	while os.clock() < detectDeadline and not isRoomMenuOpen() do
-		if ReplicatedStorage:GetAttribute("SaimaiPlaceMode") == "Roleplay" then
+	local detectDeadline = os.clock() + 25.0
+	while os.clock() < detectDeadline and not isInLobbyState() do
+		if ReplicatedStorage:GetAttribute("SaimaiPlaceMode") == "Roleplay" or game.PlaceId == 92008398898600 then
 			return
 		end
-		task.wait(0.15)
+		task.wait(0.2)
 	end
-	if not isRoomMenuOpen() then
+	if not isInLobbyState() then
 		return
 	end
 
-	local function isJoinableRpRoom(info)
+	local function isJoinableRpRoom(info, staffRoomSet)
 		if type(info) ~= "table" then return false end
+		local rid = tonumber(info.id)
+		if rid and staffRoomSet and staffRoomSet[rid] then
+			return false, 0, "staff"
+		end
 		if info.canJoin ~= true or info.locked == true or info.online == false then
-			return false
+			return false, 0, "closed"
 		end
 		if info.adminSlot == true or info.agencySlot == true or info.story == true or info.darkWork == true then
-			return false
+			return false, 0, "special"
 		end
 		if (tonumber(info.adminCount) or 0) > 0 or (tonumber(info.staffCount) or 0) > 0 or info.hasAdmin == true or info.hasStaff == true then
-			return false
+			return false, 0, "staff"
 		end
 		local cnt = tonumber(info.actual) or tonumber(info.count) or tonumber(info.players) or tonumber(info.playerCount) or 0
 		local maxP = tonumber(info.max) or tonumber(info.maxPlayers) or 90
-		return cnt < maxP, cnt
+		if cnt >= maxP then
+			return false, cnt, "full"
+		end
+		return true, cnt, nil
 	end
 
 	while LocalPlayer.Parent do
-		if ReplicatedStorage:GetAttribute("SaimaiPlaceMode") == "Roleplay" or LocalPlayer:GetAttribute("SaimaiInLobby") ~= true then
+		if not isInLobbyState() then
 			return
 		end
 
 		local roomState = DuckX_LoadRoomState()
-		local effectiveTargetId = nil
-		if targetRoomId then
-			effectiveTargetId = DuckX_PickNextRoomId(targetRoomId, roomState.avoided)
-			if not effectiveTargetId then
-				-- If all rooms were marked avoided, reset and retry from configured room
-				roomState.avoided = {}
-				DuckX_SaveRoomState(roomState)
-				effectiveTargetId = targetRoomId
-			end
-		end
-
 		local done = false
 		local joinErr = false
-		local targetReady = false
-		local targetInfo = nil
-		local candidates = {}
+		local roomById = {}
+		local staffRoomSet = {}
+		local maxRoomId = 160
+
 		local conn
 		conn = roomRemote.OnClientEvent:Connect(function(ev, data)
 			if ev == "rpRoomsData" and type(data) == "table" and type(data.rooms) == "table" then
-				if effectiveTargetId then
-					local info = data.rooms[effectiveTargetId] or data.rooms[tostring(effectiveTargetId)]
-					targetInfo = info
-					targetReady = isJoinableRpRoom(info)
-				else
-					for roomId = 100, 150 do
-						if not roomState.avoided[tostring(roomId)] then
-							local info = data.rooms[roomId] or data.rooms[tostring(roomId)]
-							local ok, cnt = isJoinableRpRoom(info)
-							if ok then
-								table.insert(candidates, { id = roomId, count = cnt or 0 })
-							end
+				if type(data.staff) == "table" then
+					for _, s in ipairs(data.staff) do
+						if type(s) == "table" and tonumber(s.roomId) then
+							staffRoomSet[tonumber(s.roomId)] = true
+						end
+					end
+				end
+				for idx, r in pairs(data.rooms) do
+					if type(r) == "table" then
+						local rid = tonumber(r.id) or tonumber(idx)
+						if rid then
+							roomById[rid] = r
+							if rid > maxRoomId then maxRoomId = rid end
 						end
 					end
 				end
@@ -234,28 +238,46 @@ local function DuckX_AutoJoinConfiguredRoom()
 		end)
 
 		pcall(function() roomRemote:FireServer("rpRooms") end)
-		local waitDeadline = os.clock() + 5.0
+		local waitDeadline = os.clock() + 6.0
 		while not done and not joinErr and os.clock() < waitDeadline do
 			task.wait(0.1)
 		end
 		if conn then conn:Disconnect() end
 
 		local picked = nil
-		if not joinErr then
-			if effectiveTargetId then
-				if targetReady then
+		if not joinErr and done then
+			if targetRoomId then
+				local effectiveTargetId = DuckX_PickNextRoomId(targetRoomId, roomState.avoided, maxRoomId)
+				if not effectiveTargetId then
+					roomState.avoided = {}
+					DuckX_SaveRoomState(roomState)
+					effectiveTargetId = targetRoomId
+				end
+				local info = roomById[effectiveTargetId]
+				local ok, _, failWhy = isJoinableRpRoom(info, staffRoomSet)
+				if ok then
 					picked = effectiveTargetId
-				elseif type(targetInfo) == "table" and (targetInfo.adminSlot == true or targetInfo.hasAdmin == true or targetInfo.hasStaff == true or (tonumber(targetInfo.adminCount) or 0) > 0) then
-					-- Room flagged as having admin/staff: avoid it and step to next room (e.g. 120 -> 121)
+				elseif failWhy == "staff" or failWhy == "special" then
 					roomState.avoided[tostring(effectiveTargetId)] = os.time() + 1800
 					DuckX_SaveRoomState(roomState)
 				end
-			elseif #candidates > 0 then
-				table.sort(candidates, function(a, b)
-					if a.count ~= b.count then return a.count < b.count end
-					return a.id < b.id
-				end)
-				picked = candidates[1].id
+			else
+				local candidates = {}
+				for rid, info in pairs(roomById) do
+					if rid >= 100 and not roomState.avoided[tostring(rid)] then
+						local ok, cnt = isJoinableRpRoom(info, staffRoomSet)
+						if ok then
+							table.insert(candidates, { id = rid, count = cnt or 0 })
+						end
+					end
+				end
+				if #candidates > 0 then
+					table.sort(candidates, function(a, b)
+						if a.count ~= b.count then return a.count < b.count end
+						return a.id < b.id
+					end)
+					picked = candidates[1].id
+				end
 			end
 		end
 
@@ -263,21 +285,24 @@ local function DuckX_AutoJoinConfiguredRoom()
 			roomState.lastRoomId = picked
 			DuckX_SaveRoomState(roomState)
 			local rpJoinErr = false
-			local errConn = roomRemote.OnClientEvent:Connect(function(ev)
+			local joinWaitUntil = os.clock() + 25.0
+			local errConn = roomRemote.OnClientEvent:Connect(function(ev, data)
 				if ev == "rpError" then
 					rpJoinErr = true
+				elseif ev == "rpRetry" and type(data) == "table" then
+					local sec = tonumber(data.seconds) or 5
+					joinWaitUntil = math.max(joinWaitUntil, os.clock() + sec + 10.0)
 				end
 			end)
 			pcall(function()
 				roomRemote:FireServer("rpJoin", { roomId = picked })
 			end)
-			local joinDeadline = os.clock() + 6.0
-			while os.clock() < joinDeadline and not rpJoinErr do
-				if ReplicatedStorage:GetAttribute("SaimaiPlaceMode") == "Roleplay" or LocalPlayer:GetAttribute("SaimaiInLobby") ~= true then
+			while os.clock() < joinWaitUntil and not rpJoinErr do
+				if not isInLobbyState() then
 					if errConn then errConn:Disconnect() end
 					return
 				end
-				task.wait(0.2)
+				task.wait(0.25)
 			end
 			if errConn then errConn:Disconnect() end
 		end
