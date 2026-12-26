@@ -350,6 +350,7 @@ local AutoState = {
 	autoWebhook = false,
 	lastTransferAt = 0,
 	lastNoCashEatAt = 0,
+	lastProgressAt = 0,
 }
 
 local Coords = {
@@ -374,6 +375,48 @@ local function sleepCancelable(seconds, requireEnabled)
 	return running and not panicTriggered and (not requireEnabled or AutoState.enabled)
 end
 
+local function safeInvoke(remote, timeoutSec, ...)
+	if not (remote and typeof(remote) == "Instance" and remote:IsA("RemoteFunction")) then
+		return false, "bad_remote"
+	end
+	local args = table.pack(...)
+	local done, ok, res = false, false, nil
+	task.spawn(function()
+		local callOk, callRes = pcall(function()
+			return remote:InvokeServer(table.unpack(args, 1, args.n))
+		end)
+		ok = callOk
+		res = callRes
+		done = true
+	end)
+	local deadline = os.clock() + (tonumber(timeoutSec) or 6)
+	while not done and running and not panicTriggered and os.clock() < deadline do
+		task.wait(0.03)
+	end
+	if not done then
+		return false, "invoke_timeout"
+	end
+	return ok, res
+end
+
+local function safeFirePrompt(pp, useHoldFallback)
+	if not (pp and typeof(pp) == "Instance" and pp:IsA("ProximityPrompt")) then
+		return false
+	end
+	pcall(function() pp.RequiresLineOfSight = false end)
+	local usedFire = false
+	if type(fireproximityprompt) == "function" then
+		usedFire = pcall(fireproximityprompt, pp)
+	end
+	if (not usedFire or useHoldFallback) and running and not panicTriggered then
+		pcall(function() pp:InputHoldBegin() end)
+		local holdWait = math.clamp((tonumber(pp.HoldDuration) or 0) + 0.06, 0.05, 1.2)
+		task.wait(holdWait)
+		pcall(function() pp:InputHoldEnd() end)
+	end
+	return true
+end
+
 local RemoteGate = {
 	lastAt = {},
 }
@@ -392,6 +435,7 @@ local function RetryUntil(opts)
 	local interval = tonumber(opts.interval) or 0.6
 	local reqEnabled = (opts.requireEnabled ~= false)
 	local reqAlive = (opts.requireAlive ~= false)
+	local maxAttempts = tonumber(opts.maxAttempts)
 	local attempt = 0
 	while running and not panicTriggered do
 		if reqEnabled and not AutoState.enabled then
@@ -401,14 +445,19 @@ local function RetryUntil(opts)
 			return false, "dead"
 		end
 		attempt = attempt + 1
+		AutoState.lastProgressAt = os.clock()
 		local ok, res = opts.action(attempt)
 		local verified, reason = opts.verify(ok, res)
 		if verified then
 			AutoState.lastError = ""
+			AutoState.lastProgressAt = os.clock()
 			return true, res
 		end
 		if reason == "fatal" then
 			return false, res
+		end
+		if maxAttempts and attempt >= maxAttempts then
+			return false, reason or res or "max_attempts"
 		end
 		AutoState.lastError = tostring(reason or ((opts.name or "action") .. " retry #" .. tostring(attempt)))
 		if not sleepCancelable(interval, reqEnabled) then
@@ -1549,9 +1598,7 @@ local function FarmSell_InvokeWithConfirm(action, arg1, arg2)
 	local ok, res
 	for _ = 1, 3 do
 		RemoteGate.waitCooldown("farmSell", 0.38)
-		ok, res = pcall(function()
-			return FarmSellRemote:InvokeServer(action, arg1, arg2)
-		end)
+		ok, res = safeInvoke(FarmSellRemote, 6, action, arg1, arg2)
 		if ok and type(res) == "table" and (res.ok == true or type(res.quote) == "table") then
 			break
 		end
@@ -1566,9 +1613,7 @@ local function FarmSell_InvokeWithConfirm(action, arg1, arg2)
 		end
 		local token = res.quote.token
 		RemoteGate.waitCooldown("farmSell", 0.38)
-		ok, res = pcall(function()
-			return FarmSellRemote:InvokeServer(action, arg1, arg2, token)
-		end)
+		ok, res = safeInvoke(FarmSellRemote, 6, action, arg1, arg2, token)
 	end
 	return ok, res
 end
@@ -1744,10 +1789,10 @@ local function openSpawnerMenu(spawnerModel, guiName)
 		if not okTP or not AutoState.enabled then return nil end
 	end
 	task.wait(0.15)
+	local retryCount = 0
 	local function firePrompt()
-		if type(fireproximityprompt) == "function" then
-			pcall(function() fireproximityprompt(pp) end)
-		end
+		retryCount = retryCount + 1
+		safeFirePrompt(pp, retryCount > 1)
 	end
 	firePrompt()
 	local deadline = os.clock() + 3.5
@@ -1907,11 +1952,11 @@ local function ensureSpawnerNear(sourceType)
 	return getSpawnerMeta(sourceType)
 end
 
-local function findAndSpawnFastestVehicle(forceRespawn)
+local function findAndSpawnFastestVehicleOnce(forceRespawn)
 	local vehName = LocalPlayer.Name .. "sVehicle"
 	local existing = Workspace:FindFirstChild(vehName)
 	if existing and not forceRespawn and not isVehicleInWater(existing) then
-		return existing
+		return existing, "existing"
 	end
 	local oldSunkenVeh = (existing and isVehicleInWater(existing)) and existing or nil
 	if oldSunkenVeh then
@@ -1925,6 +1970,7 @@ local function findAndSpawnFastestVehicle(forceRespawn)
 
 	local allCars = {}
 	local openSource, openGui = nil, nil
+	local readOk = false
 
 	-- Scan Garage (Spawner) nearest to SAFEZONE_HUB_POS
 	local gsp, ggName, gsrc = ensureSpawnerNear("garage")
@@ -1939,6 +1985,7 @@ local function findAndSpawnFastestVehicle(forceRespawn)
 	if gsp then
 		local ggui = openSpawnerMenu(gsp, ggName)
 		if ggui then
+			readOk = true
 			for _, e in ipairs(readSpawnerMenuEntries(ggui, gsp, ggName, gsrc)) do
 				table.insert(allCars, e)
 			end
@@ -1958,6 +2005,7 @@ local function findAndSpawnFastestVehicle(forceRespawn)
 		end
 		local igui = openSpawnerMenu(isp, igName)
 		if igui then
+			readOk = true
 			for _, e in ipairs(readSpawnerMenuEntries(igui, isp, igName, isrc)) do
 				table.insert(allCars, e)
 			end
@@ -1968,12 +2016,14 @@ local function findAndSpawnFastestVehicle(forceRespawn)
 
 	table.sort(allCars, function(a, b) return (a.speed or 0) > (b.speed or 0) end)
 
+	local hasAnyInteractable = false
 	for _, entry in ipairs(allCars) do
 		if not (AutoState.enabled and running) then
 			if openGui then closeGarageMenu(openGui) end
-			return nil
+			return nil, "disabled"
 		end
 		if entry.interactable then
+			hasAnyInteractable = true
 			AutoState.travelInfo = string.format("กำลังพาวรถ %s (%.0f km/h)...", entry.name, entry.speed)
 			local veh
 			if openGui and openSource == entry.source then
@@ -1991,13 +2041,46 @@ local function findAndSpawnFastestVehicle(forceRespawn)
 				FishState.cachedCarSpeed = entry.speed
 				FishState.cachedCarEngPct = entry.eng
 				FishState.cachedCarFuelPct = entry.gas
-				return veh
+				return veh, "spawned"
 			end
 		end
 	end
 
 	if openGui then closeGarageMenu(openGui) end
-	return nil
+	if readOk and #allCars == 0 then
+		return nil, "no_owned_cars"
+	end
+	if readOk and not hasAnyInteractable then
+		return nil, "no_interactable_cars"
+	end
+	return nil, "spawn_retry"
+end
+
+local function findAndSpawnFastestVehicle(forceRespawn)
+	local spawnedVeh = nil
+	RetryUntil({
+		name = "SpawnVehicle",
+		interval = 0.8,
+		maxAttempts = 8,
+		action = function()
+			local v, reason = findAndSpawnFastestVehicleOnce(forceRespawn)
+			if v and v.Parent then
+				spawnedVeh = v
+				return true, v
+			end
+			return false, reason
+		end,
+		verify = function(ok, res)
+			if ok and typeof(res) == "Instance" and res.Parent then
+				return true
+			end
+			if res == "no_owned_cars" then
+				return false, "fatal"
+			end
+			return false, tostring(res)
+		end,
+	})
+	return spawnedVeh
 end
 
 local function getVehicleFuelPct(veh, fallback)
@@ -2034,29 +2117,42 @@ local function buyCarRepairKitIfMissing()
 		AutoState.lastError = "ไม่พบ SaimaiVending.Request"
 		return false
 	end
-	for attempt = 1, 2 do
-		local okOpen, accountOrErr, balance, receipt = openNearestVending(VendingReq, { requireEnabled = true }, 1200)
-		if not okOpen then
-			closeVendingUI(VendingReq)
-			AutoState.lastError = "เปิดตู้ซื้อกล่องซ่อมไม่สำเร็จ: " .. tostring(accountOrErr)
-		elseif (tonumber(balance) or 0) < 1200 then
-			closeVendingUI(VendingReq)
-			AutoState.lastError = "เงินไม่พอซื้อกล่องซ่อมรถ (ต้องการ 1,200)"
-			return false
-		else
-			local okBuy, resBuy = pcall(function()
-				return VendingReq:InvokeServer("buy", { { id = "CarRepairKit", qty = 1 } }, accountOrErr, receipt)
-			end)
+	local okRetry = RetryUntil({
+		name = "BuyRepairKit",
+		interval = 0.6,
+		maxAttempts = 6,
+		action = function()
+			if AutoFarm_Count("CarRepairKit") > 0 then
+				return true, "owned"
+			end
+			local okOpen, accountOrErr, balance, receipt = openNearestVending(VendingReq, { requireEnabled = true }, 1200)
+			if not okOpen then
+				closeVendingUI(VendingReq)
+				return false, "open_failed:" .. tostring(accountOrErr)
+			end
+			if (tonumber(balance) or 0) < 1200 then
+				closeVendingUI(VendingReq)
+				return false, "insufficient_cash"
+			end
+			local okBuy, resBuy = safeInvoke(VendingReq, 6, "buy", { { id = "CarRepairKit", qty = 1 } }, accountOrErr, receipt)
 			closeVendingUI(VendingReq)
 			task.wait(0.15)
 			if (okBuy and type(resBuy) == "table" and resBuy.ok == true) or AutoFarm_Count("CarRepairKit") > 0 then
+				return true, "bought"
+			end
+			return false, tostring(type(resBuy) == "table" and resBuy.msg or resBuy or "buy_failed")
+		end,
+		verify = function(ok, res)
+			if ok or AutoFarm_Count("CarRepairKit") > 0 then
 				return true
 			end
-			AutoState.lastError = "ซื้อกล่องซ่อมไม่สำเร็จ: " .. tostring(type(resBuy) == "table" and resBuy.msg or attempt)
-		end
-		task.wait(0.35)
-	end
-	return AutoFarm_Count("CarRepairKit") > 0
+			if res == "insufficient_cash" then
+				return false, "fatal"
+			end
+			return false, tostring(res)
+		end,
+	})
+	return okRetry or AutoFarm_Count("CarRepairKit") > 0
 end
 
 local function findNearestOilStationPart(refPos)
@@ -2104,31 +2200,43 @@ local function buyFuelCanAtNearestStation(refPos, targetCount)
 	local maxLimit = AutoFarm_GetLimit("CarFuelCan") or 5
 	wantCount = math.min(wantCount, maxLimit)
 	local boughtAny = false
-	for attempt = 1, wantCount + 3 do
-		if AutoFarm_Count("CarFuelCan") >= wantCount then
-			return true
-		end
-		if not (AutoState.enabled and running) then break end
-		local okCall, res = pcall(function()
-			return buyRem:InvokeServer("buy")
-		end)
-		task.wait(0.25)
-		if okCall and type(res) == "table" and res.ok == true then
-			boughtAny = true
-		elseif okCall and type(res) == "table" and res.ok == false then
-			local msg = tostring(res.msg or "")
-			AutoState.lastError = "ซื้อถังน้ำมันไม่สำเร็จ: " .. msg
+	RetryUntil({
+		name = "BuyFuelCan",
+		interval = 0.5,
+		maxAttempts = wantCount + 6,
+		action = function()
+			if AutoFarm_Count("CarFuelCan") >= wantCount then
+				return true, "done"
+			end
+			local okCall, res = safeInvoke(buyRem, 6, "buy")
+			task.wait(0.22)
+			if okCall and type(res) == "table" and res.ok == true then
+				boughtAny = true
+				return AutoFarm_Count("CarFuelCan") >= wantCount, "bought"
+			end
+			local msg = (type(res) == "table" and tostring(res.msg or "")) or tostring(res or "")
 			if msg:find("ช่องเติมน้ำมัน", 1, true) then
 				bayPart = findNearestOilStationPart(LocalPlayer.Character and LocalPlayer.Character:GetPivot().Position or fuelPos)
 				if bayPart then
 					moveNearTarget(bayPart.Position + Vector3.new(0, 2, 0), 2.5, { requireEnabled = true, arriveRadius = 3 })
 					task.wait(0.15)
 				end
+				return false, msg
 			elseif msg:find("เงิน", 1, true) or msg:find("เต็ม", 1, true) then
-				break
+				return false, "fatal_fuel:" .. msg
 			end
-		end
-	end
+			return false, msg ~= "" and msg or "buy_fuel_retry"
+		end,
+		verify = function(ok, res)
+			if AutoFarm_Count("CarFuelCan") >= wantCount or ok then
+				return true
+			end
+			if type(res) == "string" and res:sub(1, 11) == "fatal_fuel:" then
+				return false, "fatal"
+			end
+			return false, tostring(res)
+		end,
+	})
 	return boughtAny or AutoFarm_Count("CarFuelCan") > 0
 end
 
@@ -2177,19 +2285,21 @@ local function ensureVehicleReady(veh)
 	if not (veh and veh.Parent) then return false end
 
 	if getVehicleHealthPct(veh, FishState.cachedCarEngPct) < 15 then
-		for attempt = 1, 2 do
+		for attempt = 1, 5 do
 			if not (AutoState.enabled and running) then return false end
 			AutoState.travelInfo = string.format("รถใกล้พัง (%d%%) กำลังซื้อกล่องซ่อมและซ่อมรถ...", getVehicleHealthPct(veh, FishState.cachedCarEngPct))
 			if not buyCarRepairKitIfMissing() then
-				return false
-			end
-			if not (veh and veh.Parent) then return false end
-			useCarToolOnVehicle(veh, "CarRepairKit")
-			if not (veh and veh.Parent) then return false end
-			local newHp = getVehicleHealthPct(veh, 100)
-			FishState.cachedCarEngPct = newHp
-			if newHp >= 80 then
-				break
+				if attempt >= 2 then return false end
+				task.wait(0.5)
+			else
+				if not (veh and veh.Parent) then return false end
+				useCarToolOnVehicle(veh, "CarRepairKit")
+				if not (veh and veh.Parent) then return false end
+				local newHp = getVehicleHealthPct(veh, 100)
+				FishState.cachedCarEngPct = newHp
+				if newHp >= 80 then
+					break
+				end
 			end
 		end
 		if getVehicleHealthPct(veh, FishState.cachedCarEngPct) < 15 then
@@ -2247,17 +2357,29 @@ local function enterAndLockVehicle(veh)
 	if not (ch and hum and hrp and seat) then return nil end
 
 	if hum.SeatPart ~= seat then
-		if (hrp.Position - seat.Position).Magnitude > 14 then
-			SafeTP(seat.Position + Vector3.new(3, 2, 0), { requireEnabled = true, arriveRadius = 6 })
-		end
-		pcall(function() seat:Sit(hum) end)
-		local deadline = os.clock() + 2.5
-		while os.clock() < deadline and hum.SeatPart ~= seat do
-			local pp = seat:FindFirstChildWhichIsA("ProximityPrompt", true)
-			if pp and type(fireproximityprompt) == "function" then
-				pcall(function() fireproximityprompt(pp) end)
+		for attempt = 1, 5 do
+			if not (AutoState.enabled and running and AutoFarm_IsAlive() and veh and veh.Parent and seat and seat.Parent) then
+				return nil
 			end
-			task.wait(0.15)
+			ch = LocalPlayer.Character
+			hum = ch and ch:FindFirstChildOfClass("Humanoid")
+			hrp = ch and ch:FindFirstChild("HumanoidRootPart")
+			if not (ch and hum and hrp) then return nil end
+			if hum.SeatPart == seat then break end
+			if (hrp.Position - seat.Position).Magnitude > 14 then
+				SafeTP(seat.Position + Vector3.new(3, 2, 0), { requireEnabled = true, arriveRadius = 6 })
+			end
+			pcall(function() seat:Sit(hum) end)
+			local pp = seat:FindFirstChildWhichIsA("ProximityPrompt", true) or veh:FindFirstChildWhichIsA("ProximityPrompt", true)
+			if pp then
+				safeFirePrompt(pp, attempt > 1)
+			end
+			local deadline = os.clock() + 1.5
+			while os.clock() < deadline and hum.SeatPart ~= seat and AutoState.enabled and running do
+				task.wait(0.12)
+			end
+			if hum.SeatPart == seat then break end
+			task.wait(0.2)
 		end
 	end
 
@@ -2274,8 +2396,11 @@ local function enterAndLockVehicle(veh)
 		local vlock = ReplicatedStorage:FindFirstChild("Vehicle_LockV2")
 		local rem = vlock and vlock:FindFirstChild("RemoteEvent")
 		if rem then
-			pcall(function() rem:FireServer(LocalPlayer.Name) end)
-			task.wait(0.15)
+			for _ = 1, 3 do
+				if veh:GetAttribute("Lock") == true then break end
+				pcall(function() rem:FireServer(LocalPlayer.Name) end)
+				task.wait(0.18)
+			end
 		end
 	end
 	return seat
@@ -2386,7 +2511,7 @@ local function driveVehicleWithGpsTo(veh, seat, targetPos, stopRadius, storeMode
 				fireDriveAction(k, v)
 			end
 		end
-		if not (carMobileAction and carMobileAction:IsA("BindableEvent")) and seat and seat.Parent then
+		if seat and seat.Parent and (not (carMobileAction and carMobileAction:IsA("BindableEvent")) or seat.AssemblyLinearVelocity.Magnitude < 1.2) then
 			seat.Throttle = (desired.W and 1 or 0) - (desired.S and 1 or 0)
 			seat.Steer = (desired.D and 1 or 0) - (desired.A and 1 or 0)
 		end
@@ -3054,7 +3179,7 @@ walkAndSprintTo = function(targetPos, arriveRadius)
 			hum:Move(mv, false)
 		end
 	end
-	RunService:BindToRenderStep(bindName, Enum.RenderPriority.Input.Value + 2, stepWalk)
+	RunService:BindToRenderStep(bindName, Enum.RenderPriority.Last.Value, stepWalk)
 	local walkHbConn = RunService.Heartbeat:Connect(stepWalk)
 	local focusConn = game:GetService("UserInputService").WindowFocusReleased:Connect(function()
 		task.defer(function()
@@ -3334,7 +3459,9 @@ end
 
 local function closeVendingUI(VendingReq)
 	if VendingReq then
-		pcall(function() VendingReq:InvokeServer("close") end)
+		task.spawn(function()
+			safeInvoke(VendingReq, 3, "close")
+		end)
 	end
 	local vGui = LocalPlayer.PlayerGui:FindFirstChild("SaimaiVendingGui")
 	if vGui then pcall(function() vGui.Enabled = false end) end
@@ -3376,11 +3503,10 @@ local function openNearestVending(VendingReq, bypassOpts, minCost)
 	end
 	vendPP = exactPP or vendPP
 
-	if vendPP and type(fireproximityprompt) == "function" then
-		pcall(function() vendPP.RequiresLineOfSight = false end)
-		for _ = 1, 3 do
+	if vendPP then
+		for attempt = 1, 3 do
 			if LocalPlayer:GetAttribute("SaimaiVendingOpen") == true then break end
-			pcall(fireproximityprompt, vendPP)
+			safeFirePrompt(vendPP, attempt > 1)
 			task.wait(0.35)
 		end
 	end
@@ -3388,7 +3514,7 @@ local function openNearestVending(VendingReq, bypassOpts, minCost)
 	local cash = AutoFarm_GetCash()
 	local bank = 0
 	local receipt = false
-	local okSt, vSt = pcall(function() return VendingReq:InvokeServer("state") end)
+	local okSt, vSt = safeInvoke(VendingReq, 6, "state")
 	if okSt and type(vSt) == "table" then
 		if type(vSt.cash) == "number" then cash = vSt.cash end
 		if type(vSt.bank) == "number" then bank = vSt.bank end
@@ -3439,7 +3565,7 @@ local function AutoFarm_TopUpSupplies(minBaitThreshold, includeCoke)
 			local baitCount = bagBait
 			if not bagRod or bagBait < minBait then
 				RemoteGate.waitCooldown("fishState", 0.45)
-				local ok, st = pcall(function() return RPSet2Request:InvokeServer("fishState") end)
+				local ok, st = safeInvoke(RPSet2Request, 6, "fishState")
 				if not (ok and type(st) == "table" and st.ok ~= false and st.level ~= nil) then
 					return false, "fishState_busy"
 				end
@@ -3522,9 +3648,7 @@ local function AutoFarm_TopUpSupplies(minBaitThreshold, includeCoke)
 				end
 				if #cart == 0 then break end
 				RemoteGate.waitCooldown("vendingBuy", 0.55)
-				local okBuy, resBuy = pcall(function()
-					return VendingReq:InvokeServer("buy", cart, account, receipt)
-				end)
+				local okBuy, resBuy = safeInvoke(VendingReq, 6, "buy", cart, account, receipt)
 				if type(resBuy) == "table" and type(resBuy.receipt) == "string" then
 					receipt = resBuy.receipt
 				end
@@ -3601,7 +3725,7 @@ local function AutoFarm_SellFish()
 			end
 
 			RemoteGate.waitCooldown("farmSell", 0.45)
-			local okOpen, resOpen = pcall(function() return FarmSellRemote:InvokeServer("open") end)
+			local okOpen, resOpen = safeInvoke(FarmSellRemote, 6, "open")
 			if not (okOpen and type(resOpen) == "table" and resOpen.ok) then
 				return false, "sell_open_failed"
 			end
@@ -3680,9 +3804,7 @@ local function AutoFarm_BuyCokeFromVending()
 		return false, "bag_full_or_no_cash"
 	end
 
-	local okBuy, resBuy = pcall(function()
-		return VendingReq:InvokeServer("buy", { { id = "Coke", qty = qty } }, account, receipt)
-	end)
+	local okBuy, resBuy = safeInvoke(VendingReq, 6, "buy", { { id = "Coke", qty = qty } }, account, receipt)
 	closeVendingUI(VendingReq)
 	task.wait(0.05)
 	return okBuy and type(resBuy) == "table" and resBuy.ok == true
@@ -3716,8 +3838,14 @@ AutoFarm_CheckAndEat = function()
 	while AutoState.enabled and AutoState.autoEat and running and AutoFarm_IsAlive() and AutoFarm_GetHunger() < 90 do
 		if AutoFarm_Count("Coke") <= 0 then
 			AutoState.travelInfo = "โค้กหมด กำลังไปซื้อที่ตู้..."
-			local bought = AutoFarm_BuyCokeFromVending()
-			if not bought or AutoFarm_Count("Coke") <= 0 then
+			local bought = false
+			for _ = 1, 3 do
+				if not (AutoState.enabled and AutoState.autoEat and running and AutoFarm_IsAlive()) then break end
+				bought = AutoFarm_BuyCokeFromVending()
+				if bought or AutoFarm_Count("Coke") > 0 then break end
+				task.wait(0.6)
+			end
+			if not bought and AutoFarm_Count("Coke") <= 0 then
 				AutoState.lastNoCashEatAt = os.clock()
 				AutoState.lastError = "ซื้อ Coke ไม่สำเร็จ (เงินอาจไม่พอ)"
 				task.wait(2.5)
@@ -3729,7 +3857,7 @@ AutoFarm_CheckAndEat = function()
 		local hBefore = AutoFarm_GetHunger()
 		local cBefore = AutoFarm_Count("Coke")
 		RemoteGate.waitCooldown("useCoke", 0.5)
-		pcall(function() UseSkinItem:InvokeServer("Coke") end)
+		safeInvoke(UseSkinItem, 5, "Coke")
 		local waitEnd = os.clock() + 1.8
 		local consumed = false
 		while AutoState.enabled and running and os.clock() < waitEnd do
@@ -3766,7 +3894,7 @@ local function AutoFarm_FishingTick()
 		AutoState.phase = "FISH_SELL"
 		clearAntiBounceGuard()
 		if FishState.casting or FishState.inGame then
-			pcall(function() RPSet2Request:InvokeServer("fishStop") end)
+			safeInvoke(RPSet2Request, 4, "fishStop")
 			FishState.casting = false
 			FishState.inGame = false
 			FishState.activeToken = nil
@@ -3890,23 +4018,53 @@ local function AutoFarm_FishingTick()
 		local storeModel = findNearestSpawnerByPrefix("Store", fzCenter, 300)
 		local storePos = storeModel and (storeModel:FindFirstChild("InteractionPart") and storeModel.InteractionPart.Position or storeModel:GetPivot().Position) or FISH_STORE_POS
 
-		local okDrive, driveReason = driveVehicleWithGpsTo(veh, seat, storePos, 9.5, storeModel)
-		if not (AutoState.enabled and running) then return end
-		if not okDrive then
-			AutoState.travelInfo = (driveReason == "IN_WATER") and "รถตกน้ำ! กำลังกลับไปพาวรถใหม่..." or "ขับรถไม่สำเร็จ กำลังพาวรถใหม่..."
-			local curCh = LocalPlayer.Character
-			local curHum = curCh and curCh:FindFirstChildOfClass("Humanoid")
-			if curHum and curHum.SeatPart then curHum.Sit = false end
-			task.wait(0.4)
-			return
+		local carStored = false
+		for driveAttempt = 1, 4 do
+			if not (AutoState.enabled and running and AutoFarm_IsAlive()) then return end
+			local curVeh = Workspace:FindFirstChild(vehName)
+			if not curVeh then
+				carStored = true
+				break
+			end
+			if isVehicleInWater(curVeh) then
+				AutoState.travelInfo = "รถตกน้ำ! กำลังกลับไปพาวรถใหม่..."
+				local curCh = LocalPlayer.Character
+				local curHum = curCh and curCh:FindFirstChildOfClass("Humanoid")
+				if curHum and curHum.SeatPart then curHum.Sit = false end
+				task.wait(0.4)
+				return
+			end
+			local curSeat = enterAndLockVehicle(curVeh)
+			if not curSeat then
+				AutoState.lastError = "ขึ้นรถไม่สำเร็จ กำลังลองใหม่..."
+				task.wait(0.5)
+			else
+				local okDrive, driveReason = driveVehicleWithGpsTo(curVeh, curSeat, storePos, 9.5, storeModel)
+				if not (AutoState.enabled and running) then return end
+				if not okDrive and driveReason == "IN_WATER" then
+					AutoState.travelInfo = "รถตกน้ำ! กำลังกลับไปพาวรถใหม่..."
+					local curCh = LocalPlayer.Character
+					local curHum = curCh and curCh:FindFirstChildOfClass("Humanoid")
+					if curHum and curHum.SeatPart then curHum.Sit = false end
+					task.wait(0.4)
+					return
+				end
+				AutoState.travelInfo = "กำลังเก็บรถเข้าการาจ..."
+				local okStore, storeReason = storeVehicleAtNearestStore(storeModel, curVeh, curSeat, storePos)
+				if okStore or not Workspace:FindFirstChild(vehName) then
+					carStored = true
+					break
+				end
+				if storeReason == "IN_WATER" then
+					AutoState.travelInfo = "รถตกน้ำระหว่างเก็บรถ! กำลังกลับไปพาวรถใหม่..."
+					task.wait(0.4)
+					return
+				end
+				AutoState.travelInfo = string.format("เก็บรถไม่สำเร็จ กำลังขับไปเก็บใหม่ (%d/4)...", driveAttempt)
+				task.wait(0.35)
+			end
 		end
-
-		-- Step 5: Store vehicle immediately (with retry/reverse if overshot) and Walk+Sprint to bridge spot
-		AutoState.travelInfo = "กำลังเก็บรถเข้าการาจ..."
-		local okStore, storeReason = storeVehicleAtNearestStore(storeModel, veh, seat, storePos)
-		if not okStore and storeReason == "IN_WATER" then
-			AutoState.travelInfo = "รถตกน้ำระหว่างเก็บรถ! กำลังกลับไปพาวรถใหม่..."
-			task.wait(0.4)
+		if not carStored and Workspace:FindFirstChild(vehName) then
 			return
 		end
 
@@ -3916,9 +4074,26 @@ local function AutoFarm_FishingTick()
 		if not (hrp and hum) then return end
 
 		AutoState.phase = "WALK_TO_FISH"
-		local standPos, waterPos = pickNearestUncrowdedBridgeSpot(hrp.Position)
-		FishState.currentSpot = { stand = standPos, water = waterPos }
-		walkAndSprintTo(standPos, 2.5)
+		local reachedSpot = false
+		for wTry = 1, 3 do
+			if not (AutoState.enabled and running and AutoFarm_IsAlive()) then return end
+			local standPos, waterPos = pickNearestUncrowdedBridgeSpot(hrp.Position)
+			FishState.currentSpot = { stand = standPos, water = waterPos }
+			if walkAndSprintTo(standPos, 2.5) then
+				reachedSpot = true
+				break
+			end
+			ch = LocalPlayer.Character
+			hrp = ch and ch:FindFirstChild("HumanoidRootPart")
+			if not hrp then return end
+			if (Vector2.new(hrp.Position.X - standPos.X, hrp.Position.Z - standPos.Z)).Magnitude <= 3.5 then
+				reachedSpot = true
+				break
+			end
+		end
+		if not reachedSpot and FishState.currentSpot and FishState.currentSpot.stand and AutoState.enabled and running and AutoFarm_IsAlive() then
+			SafeTP(FishState.currentSpot.stand, { requireEnabled = true, arriveRadius = 2.5 })
+		end
 		if not (AutoState.enabled and running) then return end
 	end
 
@@ -3932,7 +4107,13 @@ local function AutoFarm_FishingTick()
 		FishState.currentSpot = { stand = sPos, water = wPos }
 		if (Vector2.new(hrp.Position.X - sPos.X, hrp.Position.Z - sPos.Z)).Magnitude > 3.0 then
 			AutoState.phase = "WALK_TO_FISH"
-			walkAndSprintTo(sPos, 2.5)
+			local walked = walkAndSprintTo(sPos, 2.5)
+			if not walked and AutoState.enabled and running and AutoFarm_IsAlive() then
+				hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+				if hrp and (Vector2.new(hrp.Position.X - sPos.X, hrp.Position.Z - sPos.Z)).Magnitude > 3.5 then
+					SafeTP(sPos, { requireEnabled = true, arriveRadius = 2.5 })
+				end
+			end
 			if not (AutoState.enabled and running) then return end
 		end
 	end
@@ -3950,7 +4131,7 @@ local function AutoFarm_FishingTick()
 		AutoState.phase = "FISHING"
 		AutoState.travelInfo = "กำลังตกปลา..."
 		FishState.lastCastAt = os.clock()
-		local okCast, res = pcall(function() return RPSet2Request:InvokeServer("fishCast") end)
+		local okCast, res = safeInvoke(RPSet2Request, 6, "fishCast")
 		if okCast and type(res) == "table" and res.ok then
 			FishState.casting = true
 			AutoState.lastError = ""
@@ -4016,9 +4197,7 @@ if RPSet2Push then
 									or math.abs(((t + pingLead) / period) % 2 - 1)
 								if math.abs(needle - center) <= halfTol then
 									lastTapT = t
-									local okTap, resTap = pcall(function()
-										return RPSet2Request:InvokeServer("fishTap", curToken)
-									end)
+									local okTap, resTap = safeInvoke(RPSet2Request, 4, "fishTap", curToken)
 									if not stillActive() then return end
 									if okTap and type(resTap) == "table" and resTap.ok then
 										if resTap.retry then
@@ -4108,9 +4287,7 @@ local function AutoTransfer_GetExactBank()
 	if not (bankReq and bankReq:IsA("RemoteFunction")) then
 		return nil, "no_bank_remote", nil
 	end
-	local ok, res = pcall(function()
-		return bankReq:InvokeServer("init")
-	end)
+	local ok, res = safeInvoke(bankReq, 6, "init")
 	if ok and type(res) == "table" and res.ready == true and type(res.bank) == "number" then
 		return math.floor(res.bank), nil, res
 	end
@@ -4118,9 +4295,7 @@ local function AutoTransfer_GetExactBank()
 end
 
 local function AutoTransfer_LookupAndVerify(bankReq, acct, expectedName)
-	local okLk, lk = pcall(function()
-		return bankReq:InvokeServer("lookup", "account", acct)
-	end)
+	local okLk, lk = safeInvoke(bankReq, 6, "lookup", "account", acct)
 	if not (okLk and type(lk) == "table") then
 		return nil, "lookup_failed"
 	end
@@ -4217,16 +4392,19 @@ local function AutoTransfer_TryOnce()
 		end
 
 		AutoState.lastTransferAt = os.clock()
-		local okTx, tx = pcall(function()
-			return bankReq:InvokeServer("transfer", lk.token, lk.userId, amount, "")
-		end)
+		local okTx, tx = safeInvoke(bankReq, 8, "transfer", lk.token, lk.userId, amount, "")
 		if okTx and type(tx) == "table" and tx.ok == true then
 			local recLabel = lk.name and ("@" .. tostring(lk.name)) or tCfg.acct
 			local remain = type(tx.bank) == "number" and math.floor(tx.bank) or (bank - amount - fee)
 			NotifyUI("Auto Transfer", ("โอน $%s ให้ %s (%s) สำเร็จ (เหลือ $%s)"):format(AutoFarm_FormatNumber(amount), recLabel, tCfg.acct, AutoFarm_FormatNumber(remain)))
 			return true, nil
 		end
-		local msg = type(tx) == "table" and tx.msg and tostring(tx.msg) or "transfer_failed"
+		local msg = type(tx) == "table" and tx.msg and tostring(tx.msg) or tostring(tx or "transfer_failed")
+		task.delay(4.0, function()
+			if running and not panicTriggered and AutoTransfer_RequestCheck then
+				AutoTransfer_RequestCheck("retry")
+			end
+		end)
 		return false, msg
 	end)
 	transferBusy = false
@@ -4287,9 +4465,7 @@ local function AutoRewards_TryOnce()
 		local st = nil
 		for _ = 1, 3 do
 			if not running or panicTriggered then return false end
-			local okSt, resSt = pcall(function()
-				return ecoReq:InvokeServer("rewards")
-			end)
+			local okSt, resSt = safeInvoke(ecoReq, 6, "rewards")
 			if okSt and type(resSt) == "table" and resSt.ok ~= false and resSt.loaded ~= false then
 				st = resSt
 				break
@@ -4309,9 +4485,7 @@ local function AutoRewards_TryOnce()
 			for _ = 1, 3 do
 				if not running or panicTriggered then break end
 				task.wait(0.45)
-				local okD, resD = pcall(function()
-					return ecoReq:InvokeServer("claimDaily")
-				end)
+				local okD, resD = safeInvoke(ecoReq, 6, "claimDaily")
 				if okD and type(resD) == "table" and resD.ok == true then
 					claimedAny = true
 					AutoRewards_Notify(tostring(resD.msg or "รับรางวัล Daily Login สำเร็จ!"))
@@ -4337,9 +4511,7 @@ local function AutoRewards_TryOnce()
 				for _ = 1, 3 do
 					if not running or panicTriggered then break end
 					task.wait(0.45)
-					local okO, resO = pcall(function()
-						return ecoReq:InvokeServer("claimOnline", i)
-					end)
+					local okO, resO = safeInvoke(ecoReq, 6, "claimOnline", i)
 					if okO and type(resO) == "table" and resO.ok == true then
 						onlineMask = bit32.bor(onlineMask, bit)
 						claimedAny = true
@@ -4354,9 +4526,7 @@ local function AutoRewards_TryOnce()
 		-- Post-claim verification against server state
 		if attemptedAny and running and not panicTriggered then
 			task.wait(0.35)
-			local okV, stV = pcall(function()
-				return ecoReq:InvokeServer("rewards")
-			end)
+			local okV, stV = safeInvoke(ecoReq, 6, "rewards")
 			if okV and type(stV) == "table" and stV.loaded ~= false then
 				if stV.dailyClaimedToday == false then
 					rewardRetryPending = true
@@ -4687,6 +4857,9 @@ end
 local AutoAvatar_ShouldWaitOrRun
 
 task.spawn(function()
+	local lastWatchPhase = ""
+	local phaseSince = os.clock()
+	AutoState.lastProgressAt = os.clock()
 	while running do
 		if AutoState.enabled then
 			if AutoAvatar_ShouldWaitOrRun then
@@ -4696,11 +4869,33 @@ task.spawn(function()
 			if not ok then
 				AutoState.lastError = tostring(err)
 				AutoState.phase = "ERROR"
+				FishState.casting = false
+				FishState.inGame = false
+				FishState.activeToken = nil
+				releaseAllBackgroundInputs()
 				task.wait(0.6)
 			else
+				if AutoState.phase ~= lastWatchPhase or FishState.inGame or (os.clock() - FishState.lastCatchAt) < 25 then
+					lastWatchPhase = AutoState.phase
+					phaseSince = os.clock()
+					AutoState.lastProgressAt = os.clock()
+				elseif (os.clock() - phaseSince) > 120 and (os.clock() - (AutoState.lastProgressAt or 0)) > 120 then
+					-- Mobile/PC anti-stall watchdog: recover cleanly if a phase ever stalls > 120s
+					FishState.casting = false
+					FishState.inGame = false
+					FishState.activeToken = nil
+					AutoState.isEating = false
+					AutoState.isGliding = false
+					AutoState.lastError = "รีเซ็ตระบบอัตโนมัติ (Watchdog)"
+					releaseAllBackgroundInputs()
+					phaseSince = os.clock()
+					AutoState.lastProgressAt = os.clock()
+				end
 				task.wait(0.08)
 			end
 		else
+			lastWatchPhase = ""
+			phaseSince = os.clock()
 			task.wait(0.25)
 		end
 	end
@@ -5216,18 +5411,28 @@ local function AutoAvatar_Run(force)
 			task.wait(0.25)
 			if bestAtm then
 				local prompt = bestAtm:FindFirstChildWhichIsA("ProximityPrompt", true)
-				if prompt and type(fireproximityprompt) == "function" then
-					pcall(fireproximityprompt, prompt)
+				if prompt then
+					safeFirePrompt(prompt, false)
 					task.wait(0.3)
 				end
 			end
 			local phoneRemotes = ReplicatedStorage:FindFirstChild("PhoneRemotes")
 			local bankReq = phoneRemotes and phoneRemotes:FindFirstChild("BankRequest")
 			if bankReq and bankReq:IsA("RemoteFunction") then
-				pcall(function()
-					return bankReq:InvokeServer("withdraw", needWithdraw)
-				end)
-				task.wait(0.25)
+				for wTry = 1, 3 do
+					local okW, resW = safeInvoke(bankReq, 6, "withdraw", needWithdraw)
+					if okW and type(resW) == "table" and resW.ok == true then
+						break
+					end
+					if bestAtm then
+						local prompt = bestAtm:FindFirstChildWhichIsA("ProximityPrompt", true)
+						if prompt then
+							safeFirePrompt(prompt, wTry > 1)
+						end
+					end
+					task.wait(0.35)
+				end
+				task.wait(0.2)
 			end
 		end
 		if AutoFarm_GetCash() < price then
@@ -5299,25 +5504,23 @@ local function AutoAvatar_Run(force)
 		end
 
 		local openOk, openRes
-		for attempt = 1, 3 do
-			openOk, openRes = pcall(function()
-				return dressingRemote:InvokeServer("open")
-			end)
+		for attempt = 1, 5 do
+			openOk, openRes = safeInvoke(dressingRemote, 6, "open")
 			if openOk and type(openRes) == "table" and openRes.ok == true then
 				break
 			end
 			local msg = type(openRes) == "table" and tostring(openRes.msg or "") or ""
 			if msg:find("ซ้ำ") then
-				pcall(function() dressingRemote:InvokeServer("cancel") end)
+				safeInvoke(dressingRemote, 4, "cancel")
 				task.wait(1.6)
-			elseif msg:find("ถี่") then
+			elseif msg:find("ถี่") or openRes == "invoke_timeout" then
 				task.wait(1.6)
 			else
-				break
+				task.wait(0.5)
 			end
 		end
 		if not (openOk and type(openRes) == "table" and openRes.ok == true) then
-			pcall(function() dressingRemote:InvokeServer("cancel") end)
+			safeInvoke(dressingRemote, 4, "cancel")
 			restoreAvatarCamera()
 			error("open_failed:" .. tostring(type(openRes) == "table" and openRes.msg or openRes))
 		end
@@ -5325,18 +5528,16 @@ local function AutoAvatar_Run(force)
 		task.wait(0.8)
 		local newState = AutoAvatar_BuildRandomState(dressingConfig, AutoAvatar_ParseOutfit())
 		local confOk, confRes
-		for cAttempt = 1, 3 do
-			confOk, confRes = pcall(function()
-				return dressingRemote:InvokeServer("confirm", newState)
-			end)
+		for cAttempt = 1, 5 do
+			confOk, confRes = safeInvoke(dressingRemote, 6, "confirm", newState)
 			if confOk and type(confRes) == "table" and (confRes.ok == true or confRes.noRetry == true) then
 				break
 			end
 			local cMsg = type(confRes) == "table" and tostring(confRes.msg or "") or ""
-			task.wait(cMsg:find("ถี่") and 1.6 or 0.3)
+			task.wait((cMsg:find("ถี่") or confRes == "invoke_timeout") and 1.6 or 0.4)
 		end
 		if not (confOk and type(confRes) == "table" and confRes.ok == true) then
-			pcall(function() dressingRemote:InvokeServer("cancel") end)
+			safeInvoke(dressingRemote, 4, "cancel")
 			restoreAvatarCamera()
 			error("confirm_failed:" .. tostring(type(confRes) == "table" and confRes.msg or confRes))
 		end
@@ -5356,7 +5557,8 @@ local function AutoAvatar_Run(force)
 end
 
 AutoAvatar_ShouldWaitOrRun = function()
-	while autoAvatarRunning and running and not panicTriggered do
+	local waitGuard = os.clock() + 25
+	while autoAvatarRunning and running and not panicTriggered and os.clock() < waitGuard do
 		task.wait(0.1)
 	end
 	if not running or panicTriggered or game.PlaceId ~= 92008398898600 then return end
