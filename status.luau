@@ -3,7 +3,7 @@ repeat task.wait() until game:IsLoaded()
 local _duckEnv = (type(getgenv) == "function" and getgenv()) or _G
 _duckEnv.DuckX_CONFIG = _duckEnv.DuckX_CONFIG or {
 	room_type = {"Roleplay"},
-	room_number = 150,
+	room_number = 122,
 	Transfer_Bank = "924-8-23436-9",
 	Transfer_Name = "sodium8883",
 	Auto_Transfer = true,
@@ -339,6 +339,7 @@ local AutoState = {
 	autoEat = false,
 	isEating = false,
 	farmMode = "Fishing",
+	fastRecovery = true,
 	isGliding = false,
 	travelInfo = "",
 	phase = "IDLE",
@@ -547,6 +548,12 @@ local TPBridge = {
 	camRenderFn = nil,
 	camRenderFallIdx = nil,
 	camRenderScannedAt = 0,
+	applyMovementFn = nil,
+	motorStopFn = nil,
+	u93Idx = 2,
+	u95Idx = 4,
+	u56Idx = 12,
+	recoveryScannedAt = 0,
 }
 
 local function findFallTrackerIdx(ups, hrpY)
@@ -561,8 +568,8 @@ local function findFallTrackerIdx(ups, hrpY)
 	return nil
 end
 
-local function refreshSaimaiCamBridge()
-	if not TPBridge.camRenderFn and (os.clock() - TPBridge.camRenderScannedAt) >= 15 and type(getgc) == "function" and debug.getinfo and debug.getupvalues then
+local function refreshSaimaiCamBridge(forceScan)
+	if (not TPBridge.camRenderFn or not TPBridge.applyMovementFn) and (forceScan or (os.clock() - TPBridge.camRenderScannedAt) >= 8) and type(getgc) == "function" and debug.getinfo and debug.getupvalues then
 		TPBridge.camRenderScannedAt = os.clock()
 		local ch = LocalPlayer.Character
 		local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
@@ -577,9 +584,48 @@ local function refreshSaimaiCamBridge()
 						if idx then
 							TPBridge.camRenderFn = fn
 							TPBridge.camRenderFallIdx = idx
+						end
+						-- Resolve applyMovement closure dynamically via constant fingerprint + upvalue types
+						if not TPBridge.applyMovementFn and debug.getconstants then
+							for _, upv in pairs(ups) do
+								if type(upv) == "function" then
+									local okC, consts = pcall(debug.getconstants, upv)
+									if okC and type(consts) == "table" then
+										local hasBed, hasClock = false, false
+										for _, cs in ipairs(consts) do
+											if cs == "SaimaiBedStart" then hasBed = true end
+											if cs == "clock" then hasClock = true end
+										end
+										if hasBed and hasClock then
+											local okAU, amUps = pcall(debug.getupvalues, upv)
+											if okAU and type(amUps) == "table" and amUps[1] == LocalPlayer and type(amUps[2]) == "number" and type(amUps[4]) == "number" and type(amUps[12]) == "boolean" then
+												TPBridge.applyMovementFn = upv
+												TPBridge.u93Idx = 2
+												TPBridge.u95Idx = 4
+												TPBridge.u56Idx = 12
+												break
+											end
+										end
+									end
+								end
+							end
+						end
+						if TPBridge.camRenderFn and TPBridge.applyMovementFn then
 							break
 						end
 					end
+				end
+			end
+		end
+	end
+	if not TPBridge.motorStopFn and (os.clock() - TPBridge.recoveryScannedAt) >= 5 then
+		TPBridge.recoveryScannedAt = os.clock()
+		for _, obj in ipairs(ReplicatedStorage:GetDescendants()) do
+			if obj.Name == "SaimaiMotorPlayer" and obj:IsA("ModuleScript") then
+				local okM, mod = pcall(require, obj)
+				if okM and type(mod) == "table" and type(mod.stop) == "function" then
+					TPBridge.motorStopFn = mod.stop
+					break
 				end
 			end
 		end
@@ -588,7 +634,7 @@ end
 
 local function resetSaimaiFallTracker(hrp, skipBridgeScan)
 	if not skipBridgeScan then
-		refreshSaimaiCamBridge()
+		refreshSaimaiCamBridge(false)
 	end
 	local rfn = TPBridge.camRenderFn
 	local idx = TPBridge.camRenderFallIdx or 92
@@ -622,8 +668,59 @@ local function zeroVelocity(ch, hrp)
 	end
 end
 
+local function FastRecovery_Apply()
+	if AutoState.fastRecovery == false then return end
+	local ch = LocalPlayer.Character
+	local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+	local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
+	if not (ch and ch.Parent and hum and hum.Health > 0) then return end
+	if LocalPlayer:GetAttribute("SaimaiDead") == true then return end
+	if ch:GetAttribute("SaimaiRagdoll") == true then return end
+
+	refreshSaimaiCamBridge(false)
+
+	-- Clear SaimaiCamera post-ragdoll freeze locks (u93 = jump/action lock, u95 = WalkSpeed 0 lock, u56 = ragdoll flag)
+	if TPBridge.applyMovementFn and debug.setupvalue then
+		pcall(debug.setupvalue, TPBridge.applyMovementFn, TPBridge.u93Idx, 0)
+		pcall(debug.setupvalue, TPBridge.applyMovementFn, TPBridge.u95Idx, 0)
+		pcall(debug.setupvalue, TPBridge.applyMovementFn, TPBridge.u56Idx, false)
+	end
+
+	-- Re-enable character joints and stop forced GetUpFront/GetUpBack animation lock
+	for _, d in ipairs(ch:GetDescendants()) do
+		if d:IsA("Motor6D") or d.ClassName == "AnimationConstraint" then
+			pcall(function() d.Enabled = true end)
+		end
+	end
+	if TPBridge.motorStopFn then
+		pcall(TPBridge.motorStopFn, ch, "action", 0)
+	end
+	local animator = hum:FindFirstChildOfClass("Animator")
+	if animator then
+		for _, tr in ipairs(animator:GetPlayingAnimationTracks()) do
+			local nm = tr.Name or (tr.Animation and tr.Animation.Name) or ""
+			if nm:find("GetUp", 1, true) then
+				pcall(function() tr:Stop(0) end)
+			end
+		end
+	end
+
+	if not hum.SeatPart then
+		hum.PlatformStand = false
+		hum.AutoRotate = true
+		pcall(function() hum:SetStateEnabled(Enum.HumanoidStateType.Jumping, true) end)
+		pcall(function() hum:ChangeState(Enum.HumanoidStateType.Running) end)
+	end
+	if TPBridge.applyMovementFn then
+		pcall(TPBridge.applyMovementFn)
+	end
+	if hrp and hrp.Parent then
+		resetSaimaiFallTracker(hrp, true)
+	end
+end
+
 pcall(function() RunService:UnbindFromRenderStep("DuckX_TPFallGuard") end)
-RunService:BindToRenderStep("DuckX_TPFallGuard", Enum.RenderPriority.Camera.Value, function()
+local function stepTPFallGuard()
 	if os.clock() > TPBridge.fallGuardUntil then
 		return
 	end
@@ -632,7 +729,9 @@ RunService:BindToRenderStep("DuckX_TPFallGuard", Enum.RenderPriority.Camera.Valu
 	if hrp and hrp.Parent then
 		resetSaimaiFallTracker(hrp, true)
 	end
-end)
+end
+RunService:BindToRenderStep("DuckX_TPFallGuard", Enum.RenderPriority.Camera.Value, stepTPFallGuard)
+table.insert(connections, RunService.Heartbeat:Connect(stepTPFallGuard))
 
 local CombatRemoteInit = ReplicatedStorage:FindFirstChild("CombatRemote")
 if CombatRemoteInit and CombatRemoteInit:IsA("RemoteEvent") then
@@ -642,6 +741,10 @@ if CombatRemoteInit and CombatRemoteInit:IsA("RemoteEvent") then
 				lastRagdollDiveAt = os.clock()
 			else
 				lastRagdollEndAt = os.clock()
+				if AutoState.fastRecovery ~= false then
+					task.defer(FastRecovery_Apply)
+					task.delay(0.05, FastRecovery_Apply)
+				end
 			end
 		end
 	end))
@@ -651,6 +754,7 @@ local function buildTPCastParams(ch)
 	local params = RaycastParams.new()
 	params.FilterType = Enum.RaycastFilterType.Exclude
 	params.RespectCanCollide = true
+	params.IgnoreWater = true
 	local ignore = { ch }
 	for _, pl in ipairs(Players:GetPlayers()) do
 		if pl.Character and pl.Character ~= ch then
@@ -803,7 +907,29 @@ end
 
 local function getUnderMapSafePos(pos)
 	local destroyY = tonumber(Workspace.FallenPartsDestroyHeight) or -500
-	local targetY = math.max(destroyY + 120, pos.Y - 35)
+	local minBottomY = pos.Y - 21
+	local function scanZoneMinY(part)
+		if part and part:IsA("BasePart") then
+			local rel = part.CFrame:PointToObjectSpace(pos)
+			local half = part.Size * 0.5
+			if math.abs(rel.X) <= half.X + 4 and math.abs(rel.Z) <= half.Z + 4 then
+				local bottomY = part.Position.Y - half.Y
+				if bottomY < minBottomY then
+					minBottomY = bottomY
+				end
+			end
+		end
+	end
+	local szFolder = Workspace:FindFirstChild("SafeZone")
+	if szFolder then
+		for _, part in ipairs(szFolder:GetDescendants()) do
+			scanZoneMinY(part)
+		end
+	end
+	local bf = Workspace:FindFirstChild("BampenFolder")
+	local bz = bf and bf:FindFirstChild("BampenZone")
+	if bz then scanZoneMinY(bz) end
+	local targetY = math.max(destroyY + 120, math.min(pos.Y - 35, minBottomY - 14))
 	return Vector3.new(pos.X, targetY, pos.Z)
 end
 
@@ -821,8 +947,15 @@ local function SafeTP(targetPos, opts)
 	end
 
 	if hum.SeatPart ~= nil then
+		local carEv = LocalPlayer:FindFirstChild("SaimaiCarMobileAction")
+		if carEv and carEv:IsA("BindableEvent") then
+			pcall(function() carEv:Fire("Car_Exit", true) end)
+		end
 		hum.Sit = false
-		task.wait(0.08)
+		local unseatEnd = os.clock() + 0.35
+		while os.clock() < unseatEnd and hum.SeatPart ~= nil do
+			task.wait(0.03)
+		end
 	end
 
 	local goalPos = (typeof(opts.targetCFrame) == "CFrame") and opts.targetCFrame.Position or targetPos
@@ -925,10 +1058,14 @@ local function SafeTP(targetPos, opts)
 				end
 				RunService.Heartbeat:Wait()
 			end
+			FastRecovery_Apply()
 		end
 
-		local endWait = (lastRagdollEndAt + 0.30) - os.clock()
-		local cdLeft = math.max(endWait, (lastRagdollDiveAt + 4.65) - os.clock())
+		-- Accurate server cooldown gate: ~2.25s after previous SaimaiRagdoll ends (measured live)
+		local nowClk = os.clock()
+		local cdLeft = (lastRagdollEndAt >= lastRagdollDiveAt and lastRagdollEndAt > 0)
+			and ((lastRagdollEndAt + 2.28) - nowClk)
+			or ((lastRagdollDiveAt + 4.10) - nowClk)
 		if cdLeft > 0 and ch:GetAttribute("SaimaiRagdoll") ~= true then
 			AutoState.isGliding = true
 			local cdEnd = os.clock() + cdLeft
@@ -948,20 +1085,21 @@ local function SafeTP(targetPos, opts)
 				if (cdEnd - os.clock()) <= 0.15 then
 					RunService.Heartbeat:Wait()
 				else
-					task.wait(0.05)
+					task.wait(0.04)
 				end
 			end
 		end
 
 		AutoState.isGliding = true
-		AutoState.travelInfo = "⚡ SafeTP..."
+		AutoState.travelInfo = "⚡ BypassTP..."
+		refreshSaimaiCamBridge(false)
 
 		local ragOk = (ch:GetAttribute("SaimaiRagdoll") == true and (os.clock() - lastRagdollDiveAt) < 0.7)
 		local preSavedCollide = nil
 		local origPos = hrp.Position
 
 		if not ragOk then
-			for attempt = 1, 3 do
+			for attempt = 1, 4 do
 				if not (running and ch.Parent and hrp.Parent and hum.Health > 0) or LocalPlayer:GetAttribute("SaimaiDead") == true then
 					break
 				end
@@ -992,16 +1130,16 @@ local function SafeTP(targetPos, opts)
 							resetSaimaiFallTracker(hrp, true)
 						end
 					end)
-					local clearDeadline = os.clock() + 1.5
+					local clearDeadline = os.clock() + 1.4
 					while running and ch.Parent and hrp.Parent and hum.Health > 0 and os.clock() < clearDeadline do
 						if opts.requireEnabled and not AutoState.enabled then break end
 						if not isInSafeZone(hrp) then break end
 						RunService.Heartbeat:Wait()
 					end
 					if running and ch.Parent and hrp.Parent and hum.Health > 0 and not isInSafeZone(hrp) then
-						RemoteGate.waitCooldown("ragdollDive", 0.35)
+						RemoteGate.waitCooldown("ragdollDive", 0.25)
 						pcall(function() CombatRemote:FireServer("ragdollDive", {}) end)
-						local waitRagEnd = os.clock() + 0.55
+						local waitRagEnd = os.clock() + 0.60
 						while running and ch.Parent and hrp.Parent and hum.Health > 0 and os.clock() < waitRagEnd do
 							if ch:GetAttribute("SaimaiRagdoll") == true then
 								ragOk = true
@@ -1018,9 +1156,9 @@ local function SafeTP(targetPos, opts)
 						zeroVelocity(ch, hrp)
 					end
 				else
-					RemoteGate.waitCooldown("ragdollDive", 0.35)
+					RemoteGate.waitCooldown("ragdollDive", 0.25)
 					pcall(function() CombatRemote:FireServer("ragdollDive", {}) end)
-					local tryDeadline = os.clock() + 0.45
+					local tryDeadline = os.clock() + 0.55
 					while running and ch.Parent and hrp.Parent and hum.Health > 0 and os.clock() < tryDeadline do
 						if LocalPlayer:GetAttribute("SaimaiDead") == true or (opts.requireEnabled and not AutoState.enabled) then
 							break
@@ -1034,7 +1172,7 @@ local function SafeTP(targetPos, opts)
 					end
 					if ragOk then break end
 				end
-				task.wait(0.30)
+				task.wait(0.25)
 			end
 		end
 
@@ -1131,8 +1269,8 @@ local function SafeTP(targetPos, opts)
 						end
 					end
 				else
-					AutoState.travelInfo = "⚡ SafeTP..."
-					local holdEnd = os.clock() + (opts.holdSeconds or 1.95)
+					AutoState.travelInfo = "⚡ BypassTP..."
+					local holdEnd = os.clock() + (opts.holdSeconds or 1.90)
 					while running and ch.Parent and hrp.Parent and hum.Health > 0 and os.clock() < holdEnd do
 						if opts.requireEnabled and not AutoState.enabled then break end
 						if ch:GetAttribute("SaimaiRagdoll") ~= true then break end
@@ -1159,10 +1297,13 @@ local function SafeTP(targetPos, opts)
 
 					if ch.Parent and hrp.Parent and hum.Health > 0 then
 						disableWoodBoxesIfNeeded()
+						ch:PivotTo(tpCF)
 						zeroVelocity(ch, hrp)
 					end
 
-					local verifyEnd = os.clock() + 0.55
+					FastRecovery_Apply()
+
+					local verifyEnd = os.clock() + 0.18
 					while running and ch.Parent and hrp.Parent and hum.Health > 0 and os.clock() < verifyEnd do
 						if opts.requireEnabled and not AutoState.enabled then break end
 						if nearWoodBox then disableWoodBoxesIfNeeded() end
@@ -1198,6 +1339,7 @@ local function SafeTP(targetPos, opts)
 			if savedCollide then setCharacterNoclip(ch, false, savedCollide) end
 			zeroVelocity(ch, hrp)
 			resetSaimaiFallTracker(hrp)
+			FastRecovery_Apply()
 
 			if ok and ch.Parent and hrp.Parent and hum.Health > 0 then
 				local groundRefY = findSafeGroundPos(ch, goalPos).Y
@@ -1542,6 +1684,28 @@ local function findNearestFuelStationPos(refPos)
 	return best
 end
 
+local walkAndSprintTo
+
+local function moveNearTarget(goalPos, arriveRadius, tpOpts)
+	local ch = LocalPlayer.Character
+	local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
+	local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+	if not (hrp and hum and hum.Health > 0) then
+		return false, "no_char"
+	end
+	local dXZ = (Vector2.new(hrp.Position.X - goalPos.X, hrp.Position.Z - goalPos.Z)).Magnitude
+	local dY = math.abs(hrp.Position.Y - goalPos.Y)
+	if hum.SeatPart == nil and dXZ <= 90 and dY <= 14 and not (tpOpts and tpOpts.forceRagdoll) then
+		if dXZ <= (arriveRadius or 4.5) then
+			return true
+		end
+		if walkAndSprintTo and walkAndSprintTo(goalPos, arriveRadius or 3.5) then
+			return true
+		end
+	end
+	return SafeTP(goalPos, tpOpts)
+end
+
 local function getSpawnerPromptPos(spawnerModel)
 	local pp = spawnerModel:FindFirstChildWhichIsA("ProximityPrompt", true)
 	if pp and pp.Parent and pp.Parent:IsA("BasePart") then
@@ -1576,7 +1740,7 @@ local function openSpawnerMenu(spawnerModel, guiName)
 	local ch = LocalPlayer.Character
 	local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
 	if not hrp or (hrp.Position - pos).Magnitude > 8 then
-		local okTP = SafeTP(pos, { requireEnabled = true, arriveRadius = 6 })
+		local okTP = moveNearTarget(pos, 5.5, { requireEnabled = true, arriveRadius = 6 })
 		if not okTP or not AutoState.enabled then return nil end
 	end
 	task.wait(0.15)
@@ -1731,8 +1895,8 @@ local function ensureSpawnerNear(sourceType)
 	if sp then
 		return sp, gName, src
 	end
-	-- Target spawner not streamed in yet; SafeTP straight to its known coordinates and wait for streaming
-	local okTP = SafeTP(fallbackPos + Vector3.new(0, 3, 0), { requireEnabled = true, arriveRadius = 8 })
+	-- Target spawner not streamed in yet; move straight to its known coordinates and wait for streaming
+	local okTP = moveNearTarget(fallbackPos + Vector3.new(0, 3, 0), 7.5, { requireEnabled = true, arriveRadius = 8 })
 	if not okTP or not AutoState.enabled then return nil, gName, src end
 	local deadline = os.clock() + 3.0
 	while os.clock() < deadline and AutoState.enabled and running do
@@ -1933,8 +2097,8 @@ local function buyFuelCanAtNearestStation(refPos, targetCount)
 		bayPart = findNearestOilStationPart(fuelPos)
 	end
 	if bayPart then
-		SafeTP(bayPart.Position + Vector3.new(0, 2, 0), { requireEnabled = true, arriveRadius = 4 })
-		task.wait(0.2)
+		moveNearTarget(bayPart.Position + Vector3.new(0, 2, 0), 3.0, { requireEnabled = true, arriveRadius = 4 })
+		task.wait(0.15)
 	end
 
 	local maxLimit = AutoFarm_GetLimit("CarFuelCan") or 5
@@ -1957,8 +2121,8 @@ local function buyFuelCanAtNearestStation(refPos, targetCount)
 			if msg:find("ช่องเติมน้ำมัน", 1, true) then
 				bayPart = findNearestOilStationPart(LocalPlayer.Character and LocalPlayer.Character:GetPivot().Position or fuelPos)
 				if bayPart then
-					SafeTP(bayPart.Position + Vector3.new(0, 2, 0), { requireEnabled = true, arriveRadius = 3 })
-					task.wait(0.2)
+					moveNearTarget(bayPart.Position + Vector3.new(0, 2, 0), 2.5, { requireEnabled = true, arriveRadius = 3 })
+					task.wait(0.15)
 				end
 			elseif msg:find("เงิน", 1, true) or msg:find("เต็ม", 1, true) then
 				break
@@ -2019,7 +2183,9 @@ local function ensureVehicleReady(veh)
 			if not buyCarRepairKitIfMissing() then
 				return false
 			end
+			if not (veh and veh.Parent) then return false end
 			useCarToolOnVehicle(veh, "CarRepairKit")
+			if not (veh and veh.Parent) then return false end
 			local newHp = getVehicleHealthPct(veh, 100)
 			FishState.cachedCarEngPct = newHp
 			if newHp >= 80 then
@@ -2040,10 +2206,12 @@ local function ensureVehicleReady(veh)
 		if AutoFarm_Count("CarFuelCan") < neededCans then
 			local seat = veh:FindFirstChildWhichIsA("VehicleSeat", true)
 			buyFuelCanAtNearestStation(seat and seat.Position or SAFEZONE_HUB_POS, neededCans)
+			if not (veh and veh.Parent) then return false end
 		end
 
 		local tries = 0
 		while getVehicleFuelPct(veh, fuelPct) < 80 and tries < 4 and AutoState.enabled and running do
+			if not (veh and veh.Parent) then return false end
 			tries = tries + 1
 			AutoState.travelInfo = string.format("น้ำมันต่ำ (%d%%) กำลังเติมให้ >= 80%%...", getVehicleFuelPct(veh, fuelPct))
 			if AutoFarm_Count("CarFuelCan") < 1 then
@@ -2051,6 +2219,7 @@ local function ensureVehicleReady(veh)
 				if not buyFuelCanAtNearestStation(seat and seat.Position or SAFEZONE_HUB_POS, 1) then
 					break
 				end
+				if not (veh and veh.Parent) then return false end
 			end
 			if AutoFarm_Count("CarFuelCan") > 0 then
 				local used = useCarToolOnVehicle(veh, "CarFuelCan")
@@ -2112,20 +2281,16 @@ local function enterAndLockVehicle(veh)
 	return seat
 end
 
-local function sendKeySafe(keyCode, vkCode, down)
-	local vim = game:GetService("VirtualInputManager")
-	local okVim = pcall(function()
-		vim:SendKeyEvent(down, keyCode, false, game)
-	end)
-	if okVim then return end
-	if down then
-		if type(keypress) == "function" and vkCode then
-			pcall(keypress, vkCode)
+local function releaseAllBackgroundInputs()
+	local carEv = LocalPlayer:FindFirstChild("SaimaiCarMobileAction")
+	if carEv and carEv:IsA("BindableEvent") then
+		for _, act in ipairs({ "Car_Gas", "Car_Brake", "Car_Left", "Car_Right" }) do
+			pcall(function() carEv:Fire(act, false) end)
 		end
-	else
-		if type(keyrelease) == "function" and vkCode then
-			pcall(keyrelease, vkCode)
-		end
+	end
+	local mobEv = LocalPlayer:FindFirstChild("SaimaiMobileInput")
+	if mobEv and mobEv:IsA("BindableEvent") then
+		pcall(function() mobEv:Fire("macroUp", { id = "duckx_walk_sprint" }) end)
 	end
 end
 
@@ -2193,20 +2358,37 @@ local function driveVehicleWithGpsTo(veh, seat, targetPos, stopRadius, storeMode
 		gpsRoute = require(ReplicatedStorage:WaitForChild("Shared"):WaitForChild("GpsRoute"))
 	end)
 
-	local keyState = { W = false, S = false, A = false, D = false }
-	local keyMap = {
-		W = { Enum.KeyCode.W, 0x57 },
-		S = { Enum.KeyCode.S, 0x53 },
-		A = { Enum.KeyCode.A, 0x41 },
-		D = { Enum.KeyCode.D, 0x44 },
+	local carMobileAction = LocalPlayer:FindFirstChild("SaimaiCarMobileAction") or LocalPlayer:WaitForChild("SaimaiCarMobileAction", 2)
+	local actionMap = {
+		W = "Car_Gas",
+		S = "Car_Brake",
+		A = "Car_Left",
+		D = "Car_Right",
 	}
+	local keyState = { W = false, S = false, A = false, D = false }
+	local function fireDriveAction(k, down)
+		if not (carMobileAction and carMobileAction.Parent) then
+			carMobileAction = LocalPlayer:FindFirstChild("SaimaiCarMobileAction")
+		end
+		if carMobileAction and carMobileAction:IsA("BindableEvent") then
+			pcall(function()
+				carMobileAction:Fire(actionMap[k], down == true)
+			end)
+			return true
+		end
+		return false
+	end
 	local function setDriveKeys(w, s, a, d)
 		local desired = { W = w == true, S = s == true, A = a == true, D = d == true }
 		for k, v in pairs(desired) do
 			if keyState[k] ~= v then
 				keyState[k] = v
-				sendKeySafe(keyMap[k][1], keyMap[k][2], v)
+				fireDriveAction(k, v)
 			end
+		end
+		if not (carMobileAction and carMobileAction:IsA("BindableEvent")) and seat and seat.Parent then
+			seat.Throttle = (desired.W and 1 or 0) - (desired.S and 1 or 0)
+			seat.Steer = (desired.D and 1 or 0) - (desired.A and 1 or 0)
 		end
 	end
 
@@ -2277,8 +2459,9 @@ local function driveVehicleWithGpsTo(veh, seat, targetPos, stopRadius, storeMode
 			minDistSeen = (Vector2.new(seat.Position.X - targetPos.X, seat.Position.Z - targetPos.Z)).Magnitude
 		end
 
-		-- Keep GPS mark alive while > 30 studs; within 85 studs steer directly to Store4 (no GPS dependency)
+		-- Speed-adaptive GPS lookahead + sharp-corner slowdown; steer directly within 85 studs of Store4
 		local nextWp = targetPos
+		local turnBrake = false
 		if distXZ > 85 and gpsRoute and type(gpsRoute.path3) == "function" then
 			local path = gpsRoute.path3()
 			if (not path or #path < 2) and (os.clock() - lastGpsResetAt) > 2.0 then
@@ -2295,11 +2478,23 @@ local function driveVehicleWithGpsTo(veh, seat, targetPos, stopRadius, storeMode
 						bestIdx = i
 					end
 				end
+				local lookahead = math.clamp(speed * 0.55, 24, 65)
+				local wpIdxChosen = #path
 				for j = bestIdx, #path do
 					local wp = path[j]
-					if (Vector2.new(wp.X - pos.X, wp.Z - pos.Z)).Magnitude >= 24 then
+					if (Vector2.new(wp.X - pos.X, wp.Z - pos.Z)).Magnitude >= lookahead then
 						nextWp = wp
+						wpIdxChosen = j
 						break
+					end
+				end
+				if wpIdxChosen < #path and speed > 55 then
+					local wpA = path[wpIdxChosen]
+					local wpB = path[math.min(#path, wpIdxChosen + 1)]
+					local seg1 = Vector2.new(wpA.X - pos.X, wpA.Z - pos.Z)
+					local seg2 = Vector2.new(wpB.X - wpA.X, wpB.Z - wpA.Z)
+					if seg1.Magnitude > 1 and seg2.Magnitude > 1 and seg1.Unit:Dot(seg2.Unit) < 0.72 then
+						turnBrake = true
 					end
 				end
 			end
@@ -2335,9 +2530,9 @@ local function driveVehicleWithGpsTo(veh, seat, targetPos, stopRadius, storeMode
 					elseif distXZ < 240 then
 						maxCruise = 85
 					end
-					local hardBrake = speed > (maxCruise + 10)
+					local hardBrake = speed > (maxCruise + 10) or (turnBrake and speed > 72)
 					local coastSlow = speed > maxCruise
-					local sharpTurnSlow = (math.abs(dotRight) > 0.65 and speed > 62)
+					local sharpTurnSlow = turnBrake or (math.abs(dotRight) > 0.65 and speed > 62)
 					if hardBrake then
 						s = true
 					else
@@ -2357,13 +2552,13 @@ local function driveVehicleWithGpsTo(veh, seat, targetPos, stopRadius, storeMode
 			if (w or s) and (os.clock() - (lastPulseAt or 0)) > 0.45 then
 				lastPulseAt = os.clock()
 				if w then
-					sendKeySafe(keyMap.W[1], keyMap.W[2], false)
+					fireDriveAction("W", false)
 					task.wait(0.03)
-					sendKeySafe(keyMap.W[1], keyMap.W[2], true)
+					fireDriveAction("W", true)
 				elseif s then
-					sendKeySafe(keyMap.S[1], keyMap.S[2], false)
+					fireDriveAction("S", false)
 					task.wait(0.03)
-					sendKeySafe(keyMap.S[1], keyMap.S[2], true)
+					fireDriveAction("S", true)
 				end
 			end
 			if not stuckSince then
@@ -2549,8 +2744,8 @@ local function pickNearestUncrowdedBridgeSpot(fromPos)
 									end
 								end
 								if edgeDist then
-									-- Verify there is open water 6 - 12 studs out in `dir`
-									for _, wd in ipairs({ 8, 10, 6, 12 }) do
+									-- Verify there is open water 6 - 14 studs out in `dir`
+									for _, wd in ipairs({ 8, 10, 6, 12, 14 }) do
 										local wHit = Workspace:Raycast(stand + dir * wd + Vector3.new(0, 3, 0), Vector3.new(0, -34, 0), rpWater)
 										if wHit and wHit.Material == Enum.Material.Water and (stand.Y - wHit.Position.Y) <= 28 then
 											if not bestEdgeDist or edgeDist < bestEdgeDist then
@@ -2599,29 +2794,74 @@ local function pickNearestUncrowdedBridgeSpot(fromPos)
 	return candidates[1].stand, candidates[1].water
 end
 
-local function walkAndSprintTo(targetPos, arriveRadius)
+walkAndSprintTo = function(targetPos, arriveRadius)
 	local ch = LocalPlayer.Character
 	local hum = ch and ch:FindFirstChildOfClass("Humanoid")
 	local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
 	if not (hum and hrp) then return false end
 
 	local shifting = false
-	local function setSprint(on)
-		if on == shifting then return end
-		shifting = on
-		sendKeySafe(Enum.KeyCode.LeftShift, 0xA0, on)
+	local lastSprintSyncAt = 0
+	local function fireSprintMacro(on)
+		local mobEv = LocalPlayer:FindFirstChild("SaimaiMobileInput")
+		if mobEv and mobEv:IsA("BindableEvent") then
+			pcall(function()
+				if on then
+					mobEv:Fire("macroDown", { id = "duckx_walk_sprint", keys = { "Shift" } })
+				else
+					mobEv:Fire("macroUp", { id = "duckx_walk_sprint" })
+				end
+			end)
+		end
+	end
+	local function setSprint(on, force)
+		if on then
+			local ws = hum and hum.WalkSpeed or 0
+			local curStam = tonumber(LocalPlayer:GetAttribute("Stamina")) or 100
+			local lostSprint = (ws < 14) or (curStam >= 45 and ws < 20)
+			local needRefresh = force or (shifting and lostSprint and (os.clock() - lastSprintSyncAt) > 0.35)
+			if not shifting or needRefresh then
+				shifting = true
+				lastSprintSyncAt = os.clock()
+				fireSprintMacro(true)
+			end
+		else
+			if shifting or force then
+				shifting = false
+				fireSprintMacro(false)
+			end
+		end
 	end
 
 	local prevAutoRotate = hum.AutoRotate
 	hum.AutoRotate = true
 	local radius = arriveRadius or 2.5
 	local PathfindingService = game:GetService("PathfindingService")
+	local obsParams = RaycastParams.new()
+	obsParams.FilterType = Enum.RaycastFilterType.Exclude
+	obsParams.RespectCanCollide = true
+	obsParams.IgnoreWater = true
+	local groundParams = RaycastParams.new()
+	groundParams.FilterType = Enum.RaycastFilterType.Exclude
+	groundParams.RespectCanCollide = true
+	groundParams.IgnoreWater = false
+	local function refreshLosFilter()
+		local ex = { ch }
+		for _, p in ipairs(Players:GetPlayers()) do
+			if p ~= LocalPlayer and p.Character then
+				table.insert(ex, p.Character)
+			end
+		end
+		obsParams.FilterDescendantsInstances = ex
+		groundParams.FilterDescendantsInstances = ex
+	end
+	refreshLosFilter()
 
 	local waypoints = {}
 	local wpIdx = 1
 	local function computeWaypoints()
 		local path = PathfindingService:CreatePath({
-			AgentRadius = 2.0,
+			AgentRadius = 2.6,
 			AgentHeight = 5.5,
 			AgentCanJump = true,
 			AgentCanClimb = false,
@@ -2643,28 +2883,158 @@ local function walkAndSprintTo(targetPos, arriveRadius)
 		return false
 	end
 
+	local function rotateXZ(v, deg)
+		local rad = math.rad(deg)
+		local c, s = math.cos(rad), math.sin(rad)
+		return Vector3.new(v.X * c - v.Z * s, 0, v.X * s + v.Z * c)
+	end
+
+	local function isHeadingClear(curPos, dir, probeDist, checkDrop)
+		local waistOrig = Vector3.new(curPos.X, curPos.Y - 0.35, curPos.Z)
+		local hitWaist = Workspace:Spherecast(waistOrig, 1.25, dir * probeDist, obsParams)
+		if hitWaist then
+			return false, hitWaist
+		end
+		local kneeOrig = Vector3.new(curPos.X, curPos.Y - 1.4, curPos.Z)
+		local hitKnee = Workspace:Spherecast(kneeOrig, 0.9, dir * math.min(probeDist, 4.5), obsParams)
+		if hitKnee then
+			return false, hitKnee
+		end
+		if checkDrop then
+			local gOrig = curPos + dir * 4.2 + Vector3.new(0, 2.5, 0)
+			local gHit = Workspace:Raycast(gOrig, Vector3.new(0, -9.5, 0), groundParams)
+			if not gHit or gHit.Material == Enum.Material.Water or gHit.Position.Y < (curPos.Y - 4.5) then
+				return false, nil
+			end
+		end
+		return true, nil
+	end
+
+	local steerSign = 0
+	local lastSteerAt = 0
+	local cachedMoveDir = nil
+
+	local function computeSteeredDir(curPos, desiredDir, distToTarget)
+		if cachedMoveDir and (os.clock() - lastSteerAt) < 0.04 then
+			return cachedMoveDir
+		end
+		lastSteerAt = os.clock()
+		local probeDist = math.clamp(distToTarget - 0.6, 2.5, 6.5)
+		local clear, hit = isHeadingClear(curPos, desiredDir, probeDist, false)
+		if clear then
+			steerSign = 0
+			cachedMoveDir = desiredDir
+			return desiredDir
+		end
+
+		local checkDrop = distToTarget > 5.0
+		local prefSign = steerSign
+		if prefSign == 0 and hit then
+			local nXZ = Vector3.new(hit.Normal.X, 0, hit.Normal.Z)
+			if nXZ.Magnitude > 0.05 then
+				local sideY = desiredDir:Cross(nXZ.Unit).Y
+				prefSign = (sideY >= 0) and 1 or -1
+			else
+				prefSign = 1
+			end
+		elseif prefSign == 0 then
+			prefSign = 1
+		end
+
+		local baseAngles = { 28, 52, 78, 105 }
+		local orderedAngles = {}
+		for _, a in ipairs(baseAngles) do table.insert(orderedAngles, a * prefSign) end
+		for _, a in ipairs(baseAngles) do table.insert(orderedAngles, -a * prefSign) end
+
+		for _, candProbe in ipairs({ 6.0, 3.6 }) do
+			for _, ang in ipairs(orderedAngles) do
+				local candDir = rotateXZ(desiredDir, ang)
+				if candDir.Magnitude > 0.01 then
+					candDir = candDir.Unit
+					if isHeadingClear(curPos, candDir, candProbe, checkDrop) then
+						steerSign = (ang >= 0) and 1 or -1
+						cachedMoveDir = candDir
+						return candDir
+					end
+				end
+			end
+		end
+
+		-- Tangent slide fallback along wall normal so character never keeps pushing into a wall face
+		if hit then
+			local nXZ = Vector3.new(hit.Normal.X, 0, hit.Normal.Z)
+			if nXZ.Magnitude > 0.05 then
+				local nUnit = nXZ.Unit
+				local slide = desiredDir - nUnit * desiredDir:Dot(nUnit)
+				if slide.Magnitude < 0.15 then
+					slide = Vector3.new(-nUnit.Z, 0, nUnit.X) * prefSign
+				end
+				if slide.Magnitude > 0.05 then
+					cachedMoveDir = slide.Unit
+					return cachedMoveDir
+				end
+			end
+		end
+
+		cachedMoveDir = desiredDir
+		return desiredDir
+	end
+
 	computeWaypoints()
 	local arrived = false
 	local bindName = "DuckX_Walk"
 	pcall(function() RunService:UnbindFromRenderStep(bindName) end)
-	RunService:BindToRenderStep(bindName, Enum.RenderPriority.Input.Value + 2, function()
+	local function stepWalk()
 		if not (AutoState.enabled and running and AutoFarm_IsAlive() and hrp and hrp.Parent and hum and hum.Parent) then
 			pcall(function() hum:Move(Vector3.zero, false) end)
 			return
 		end
-		local totalDiff = Vector3.new(targetPos.X - hrp.Position.X, 0, targetPos.Z - hrp.Position.Z)
-		if totalDiff.Magnitude <= radius then
+		local curPos = hrp.Position
+		local totalDiff = Vector3.new(targetPos.X - curPos.X, 0, targetPos.Z - curPos.Z)
+		local totalDist = totalDiff.Magnitude
+		if totalDist <= radius then
 			arrived = true
 			hum:Move(Vector3.zero, false)
 			return
 		end
 		local wp = waypoints[wpIdx]
 		if not wp then
-			hum:Move(totalDiff.Unit, false)
+			local mv = computeSteeredDir(curPos, totalDiff.Unit, totalDist)
+			hum:Move(mv, false)
 			return
 		end
-		local wpDiff = Vector3.new(wp.Position.X - hrp.Position.X, 0, wp.Position.Z - hrp.Position.Z)
-		local reachDist = (wpIdx < #waypoints) and 3.5 or radius
+		-- Auto-advance if we steered slightly sideways past wp toward the next waypoint
+		if wpIdx < #waypoints then
+			local nxt = waypoints[wpIdx + 1]
+			if nxt then
+				local toCurWp = Vector2.new(curPos.X - wp.Position.X, curPos.Z - wp.Position.Z)
+				local wpSeg = Vector2.new(nxt.Position.X - wp.Position.X, nxt.Position.Z - wp.Position.Z)
+				if toCurWp.Magnitude <= 8.5 and wpSeg.Magnitude > 0.5 and wpSeg.Unit:Dot(toCurWp) > 0.5 then
+					wpIdx = wpIdx + 1
+					wp = nxt
+				end
+			end
+		end
+		-- Safe Spherecast LOS shortcut: skip redundant flat intermediate waypoints only with full capsule clearance
+		if wpIdx < #waypoints then
+			local nxt = waypoints[wpIdx + 1]
+			if nxt and nxt.Action ~= Enum.PathWaypointAction.Jump and math.abs(nxt.Position.Y - curPos.Y) <= 3.5 then
+				local waistOrig = Vector3.new(curPos.X, curPos.Y - 0.35, curPos.Z)
+				local toNxt = Vector3.new(nxt.Position.X - curPos.X, 0, nxt.Position.Z - curPos.Z)
+				local toNxtDist = toNxt.Magnitude
+				if toNxtDist > 1 and toNxtDist <= 28 then
+					local midGround = Workspace:Raycast(curPos + toNxt * 0.5 + Vector3.new(0, 2.5, 0), Vector3.new(0, -8.5, 0), groundParams)
+					if midGround and midGround.Material ~= Enum.Material.Water and midGround.Position.Y >= (curPos.Y - 4.0) then
+						if not Workspace:Spherecast(waistOrig, 1.35, toNxt, obsParams) then
+							wpIdx = wpIdx + 1
+							wp = nxt
+						end
+					end
+				end
+			end
+		end
+		local wpDiff = Vector3.new(wp.Position.X - curPos.X, 0, wp.Position.Z - curPos.Z)
+		local reachDist = (wpIdx < #waypoints) and 4.2 or radius
 		if wpDiff.Magnitude <= reachDist then
 			if wpIdx < #waypoints then
 				wpIdx = wpIdx + 1
@@ -2672,7 +3042,7 @@ local function walkAndSprintTo(targetPos, arriveRadius)
 				if wp and wp.Action == Enum.PathWaypointAction.Jump then
 					hum.Jump = true
 				end
-				wpDiff = Vector3.new(wp.Position.X - hrp.Position.X, 0, wp.Position.Z - hrp.Position.Z)
+				wpDiff = Vector3.new(wp.Position.X - curPos.X, 0, wp.Position.Z - curPos.Z)
 			else
 				arrived = true
 				hum:Move(Vector3.zero, false)
@@ -2680,10 +3050,22 @@ local function walkAndSprintTo(targetPos, arriveRadius)
 			end
 		end
 		if wpDiff.Magnitude > 0.05 then
-			hum:Move(wpDiff.Unit, false)
+			local mv = computeSteeredDir(curPos, wpDiff.Unit, totalDist)
+			hum:Move(mv, false)
 		end
+	end
+	RunService:BindToRenderStep(bindName, Enum.RenderPriority.Input.Value + 2, stepWalk)
+	local walkHbConn = RunService.Heartbeat:Connect(stepWalk)
+	local focusConn = game:GetService("UserInputService").WindowFocusReleased:Connect(function()
+		task.defer(function()
+			if AutoState.enabled and running and not arrived and shifting then
+				setSprint(true, true)
+			end
+		end)
 	end)
 
+	local isBridgeWalk = (Vector2.new(targetPos.X - 7267, targetPos.Z + 112)).Magnitude < 160
+	setSprint(true, true)
 	local deadline = os.clock() + 30
 	local lastPos = hrp.Position
 	local stuckSince = nil
@@ -2691,26 +3073,33 @@ local function walkAndSprintTo(targetPos, arriveRadius)
 
 	while not arrived and AutoState.enabled and running and AutoFarm_IsAlive() and os.clock() < deadline do
 		local distXZ = (Vector2.new(hrp.Position.X - targetPos.X, hrp.Position.Z - targetPos.Z)).Magnitude
-		AutoState.travelInfo = string.format("กำลังเดิน+วิ่งไปจุดตกปลา (%.0f studs)", distXZ)
+		AutoState.travelInfo = string.format(isBridgeWalk and "กำลังเดิน+วิ่งไปจุดตกปลา (%.0f studs)" or "กำลังเดิน+วิ่งไปยังเป้าหมาย (%.0f studs)", distXZ)
 		if distXZ <= radius then
 			arrived = true
 			break
 		end
 
-		local stamina = tonumber(LocalPlayer:GetAttribute("Stamina")) or 100
-		if stamina > 18 then
-			setSprint(true)
-		elseif stamina < 8 then
-			setSprint(false)
-		end
+		-- Keep Sprint/Shift macro active continuously; SaimaiCamera auto-resumes 23.5 SprintSpeed as soon as Stamina allows
+		setSprint(true)
 
-		if (hrp.Position - lastPos).Magnitude < 0.25 then
+		if (hrp.Position - lastPos).Magnitude < 0.30 then
 			if not stuckSince then
 				stuckSince = os.clock()
-			elseif os.clock() - stuckSince > 0.65 then
-				hum.Jump = true
-				if (os.clock() - recomputeAt) > 1.8 then
+			elseif os.clock() - stuckSince > 0.45 then
+				-- Flip steer direction and check if obstacle ahead is jumpable before jumping
+				steerSign = (steerSign ~= 0) and -steerSign or 1
+				lastSteerAt = 0
+				local fwdDir = Vector3.new(hrp.CFrame.LookVector.X, 0, hrp.CFrame.LookVector.Z)
+				if fwdDir.Magnitude > 0.05 then
+					local lowHit = Workspace:Raycast(hrp.Position - Vector3.new(0, 1.0, 0), fwdDir.Unit * 3.5, obsParams)
+					local highHit = Workspace:Raycast(hrp.Position + Vector3.new(0, 1.8, 0), fwdDir.Unit * 3.5, obsParams)
+					if lowHit and not highHit then
+						hum.Jump = true
+					end
+				end
+				if (os.clock() - recomputeAt) > 1.2 then
 					recomputeAt = os.clock()
+					refreshLosFilter()
 					computeWaypoints()
 				end
 				stuckSince = os.clock()
@@ -2724,14 +3113,22 @@ local function walkAndSprintTo(targetPos, arriveRadius)
 	end
 
 	pcall(function() RunService:UnbindFromRenderStep(bindName) end)
-	setSprint(false)
-	pcall(function() hum:Move(Vector3.zero, false) end)
+	if walkHbConn then pcall(function() walkHbConn:Disconnect() end) end
+	if focusConn then pcall(function() focusConn:Disconnect() end) end
+	setSprint(false, true)
+	pcall(function()
+		hum:Move(Vector3.zero, false)
+		if hrp and hrp.Parent then
+			hrp.AssemblyLinearVelocity = Vector3.new(0, hrp.AssemblyLinearVelocity.Y, 0)
+		end
+	end)
 	hum.AutoRotate = prevAutoRotate
 	return (Vector2.new(hrp.Position.X - targetPos.X, hrp.Position.Z - targetPos.Z)).Magnitude <= (radius + 2.5)
 end
 
 local function AutoFarm_Stop(reason)
 	pcall(function() RunService:UnbindFromRenderStep("DuckX_Walk") end)
+	releaseAllBackgroundInputs()
 	clearVehicleNoclip()
 	AutoState.enabled = false
 	AutoState.autoEat = false
@@ -2967,7 +3364,7 @@ local function openNearestVending(VendingReq, bypassOpts, minCost)
 		task.wait(0.15)
 	end
 	if exactPos and exactDist > 6.5 then
-		local okTP2, errTP2 = SafeTP(exactPos, bypassOpts or {})
+		local okTP2, errTP2 = moveNearTarget(exactPos, 4.5, bypassOpts or {})
 		if not okTP2 then return false, tostring(errTP2) end
 		hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
 		if hrp then
@@ -3009,32 +3406,44 @@ local function openNearestVending(VendingReq, bypassOpts, minCost)
 	return true, account, balance, receipt
 end
 
-local function AutoFarm_EnsureFishGear()
+local function AutoFarm_TopUpSupplies(minBaitThreshold, includeCoke)
 	if not RPSet2Request then return false, "no_rpset2" end
+	local minBait = math.max(1, tonumber(minBaitThreshold) or 1)
+	local wantCoke = includeCoke == true and AutoState.autoEat == true
 
-	if AutoFarm_Count("RodLv1") >= 1 and AutoFarm_Count("Balt") > 0 then
+	local curRod = AutoFarm_Count("RodLv1") >= 1
+	local curBait = AutoFarm_Count("Balt")
+	local curCoke = AutoFarm_Count("Coke")
+	local needCokeNow = wantCoke and curCoke <= 1 and curCoke < (AutoFarm_GetLimit("Coke") or 50)
+	if curRod and curBait >= minBait and not needCokeNow then
 		return true
 	end
 
 	local okRetry, errRetry = RetryUntil({
-		name = "EnsureFishGear",
+		name = "TopUpSupplies",
 		interval = 0.8,
 		action = function()
 			local bagRod = AutoFarm_Count("RodLv1") >= 1
 			local bagBait = AutoFarm_Count("Balt")
-			if bagRod and bagBait > 0 then
+			local bagCoke = AutoFarm_Count("Coke")
+			local maxCoke = AutoFarm_GetLimit("Coke") or 50
+			local needCoke = (wantCoke and bagCoke <= 1 and bagCoke < maxCoke) and math.min(maxCoke - bagCoke, 10) or 0
+			if bagRod and bagBait >= minBait and needCoke == 0 then
 				return true, "bag_ready"
 			end
 
-			RemoteGate.waitCooldown("fishState", 0.45)
-			local ok, st = pcall(function() return RPSet2Request:InvokeServer("fishState") end)
-			if not (ok and type(st) == "table" and st.ok ~= false and st.level ~= nil) then
-				return false, "fishState_busy"
+			local hasRod = bagRod
+			local baitCount = bagBait
+			if not bagRod or bagBait < minBait then
+				RemoteGate.waitCooldown("fishState", 0.45)
+				local ok, st = pcall(function() return RPSet2Request:InvokeServer("fishState") end)
+				if not (ok and type(st) == "table" and st.ok ~= false and st.level ~= nil) then
+					return false, "fishState_busy"
+				end
+				hasRod = bagRod or (((st.rods or {})[1] or {}).owned == true) or (tonumber(st.rodLevel) or 0) >= 1
+				baitCount = math.max(bagBait, tonumber(((st.baits or {})[1] or {}).count) or tonumber(st.bait) or 0)
 			end
-
-			local hasRod = bagRod or (((st.rods or {})[1] or {}).owned == true) or (tonumber(st.rodLevel) or 0) >= 1
-			local baitCount = math.max(bagBait, tonumber(((st.baits or {})[1] or {}).count) or tonumber(st.bait) or 0)
-			if hasRod and baitCount > 0 then
+			if hasRod and baitCount >= minBait and needCoke == 0 then
 				return true, "state_ready"
 			end
 
@@ -3043,7 +3452,8 @@ local function AutoFarm_EnsureFishGear()
 			if not VendingReq then return false, "no_vending_remote" end
 
 			AutoState.phase = "BUY_FISH_GEAR"
-			local minCost = (not hasRod and 500 or 0) + (baitCount <= 0 and 20 or 0)
+			AutoState.travelInfo = "กำลังแวะเติมอุปกรณ์/เหยื่อ/โค้ก..."
+			local minCost = (not hasRod and 500 or 0) + (baitCount < minBait and 20 or 0) + ((hasRod and baitCount >= minBait and needCoke > 0) and 100 or 0)
 			local okOpen, accountOrErr, balance, receipt = openNearestVending(VendingReq, { requireEnabled = true }, math.max(20, minCost))
 			if not okOpen then
 				closeVendingUI(VendingReq)
@@ -3060,35 +3470,51 @@ local function AutoFarm_EnsureFishGear()
 				end
 			end
 
-			local needBait = math.max(0, maxBait - baitCount)
+			local needBait = (baitCount < minBait) and math.max(0, maxBait - baitCount) or 0
 			if not hasRod and money < 500 then
 				closeVendingUI(VendingReq)
 				task.wait(1.7)
 				return false, "no_cash_for_rod"
 			end
-			if needBait > 0 and (money - (hasRod and 0 or 500)) < 20 then
+			if baitCount <= 0 and needBait > 0 and (money - (hasRod and 0 or 500)) < 20 then
 				closeVendingUI(VendingReq)
 				task.wait(1.7)
 				return false, "no_cash_for_bait"
+			end
+			if hasRod and baitCount > 0 and money < 20 and (needCoke <= 0 or money < 100) then
+				closeVendingUI(VendingReq)
+				return true, "has_min_gear"
 			end
 
 			local vc = safeRequire(Shared and Shared:FindFirstChild("VendingConfig"))
 			local maxPerTx = (vc and tonumber(vc.MaxQuantity)) or 99
 			local boughtAny = false
-			while running and AutoState.enabled and ((not hasRod) or (needBait > 0 and money >= 20)) do
+			while running and AutoState.enabled and ((not hasRod) or (needBait > 0 and money >= 20) or (needCoke > 0 and money >= 100)) do
 				local cart = {}
+				local slotsLeft = maxPerTx
 				if not hasRod then
 					table.insert(cart, { id = "RodLv1", qty = 1 })
 					money = money - 500
 					hasRod = true
+					slotsLeft = slotsLeft - 1
 				end
-				if needBait > 0 and money >= 20 then
+				if needBait > 0 and money >= 20 and slotsLeft > 0 then
 					local afford = math.floor(money / 20)
-					local buyQty = math.min(needBait, afford, maxPerTx)
+					local buyQty = math.min(needBait, afford, slotsLeft)
 					if buyQty > 0 then
 						table.insert(cart, { id = "Balt", qty = buyQty })
 						money = money - (buyQty * 20)
 						needBait = needBait - buyQty
+						slotsLeft = slotsLeft - buyQty
+					end
+				end
+				if needCoke > 0 and money >= 100 and slotsLeft > 0 then
+					local affordCoke = math.floor(money / 100)
+					local buyCoke = math.min(needCoke, affordCoke, slotsLeft)
+					if buyCoke > 0 then
+						table.insert(cart, { id = "Coke", qty = buyCoke })
+						money = money - (buyCoke * 100)
+						needCoke = needCoke - buyCoke
 					end
 				end
 				if #cart == 0 then break end
@@ -3102,6 +3528,9 @@ local function AutoFarm_EnsureFishGear()
 				if not (okBuy and type(resBuy) == "table" and resBuy.ok) then
 					if not boughtAny then
 						closeVendingUI(VendingReq)
+						if hasRod and AutoFarm_Count("Balt") > 0 then
+							return true, "has_min_gear"
+						end
 						return false, tostring(type(resBuy) == "table" and resBuy.msg or "vending_buy_failed")
 					end
 					break
@@ -3110,7 +3539,7 @@ local function AutoFarm_EnsureFishGear()
 			end
 
 			closeVendingUI(VendingReq)
-			task.wait(0.35)
+			task.wait(0.25)
 			return true, "bought"
 		end,
 		verify = function(ok, res)
@@ -3124,6 +3553,10 @@ local function AutoFarm_EnsureFishGear()
 		end,
 	})
 	return okRetry, errRetry
+end
+
+local function AutoFarm_EnsureFishGear()
+	return AutoFarm_TopUpSupplies(1, false)
 end
 
 local function AutoFarm_HasAnyFish()
@@ -3171,7 +3604,10 @@ local function AutoFarm_SellFish()
 			end
 
 			FarmSell_InvokeWithConfirm("sellAll", "fish")
-			task.wait(0.35)
+			local sellWait = os.clock() + 0.40
+			while os.clock() < sellWait and AutoFarm_HasAnyFish() do
+				task.wait(0.05)
+			end
 			if AutoFarm_HasAnyFish() then
 				for _, id in ipairs(FISH_IDS) do
 					if not (running and AutoState.enabled and AutoFarm_IsAlive()) then break end
@@ -3322,7 +3758,6 @@ local function AutoFarm_FishingTick()
 	end
 	if AutoFarm_CheckAndEat() then return end
 	if not AutoFarm_WaitReady(15, false) or not AutoState.enabled then return end
-	RefreshAllCoords()
 
 	if AutoFarm_IsFishFull() then
 		AutoState.phase = "FISH_SELL"
@@ -3374,13 +3809,6 @@ local function AutoFarm_FishingTick()
 		return
 	end
 
-	local okGear, gearErr = AutoFarm_EnsureFishGear()
-	if not okGear then
-		AutoState.lastError = tostring(gearErr)
-		task.wait(0.45)
-		return
-	end
-
 	local ch = LocalPlayer.Character
 	local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
 	local hum = ch and ch:FindFirstChildOfClass("Humanoid")
@@ -3390,6 +3818,26 @@ local function AutoFarm_FishingTick()
 	local inWater = (hum:GetState() == Enum.HumanoidStateType.Swimming) or (ch:GetAttribute("SaimaiInWater") == true)
 	local alreadyInFishZone = (fz and fz:IsA("BasePart")) and (not RPSet2Config or RPSet2Config.inFishingZone(hrp.Position)) and (not inWater) and hrp.Position.Y >= 632.0
 	local alreadyNearFishBridge = (not inWater) and hrp.Position.Y >= 632.0
+		and (Vector2.new(hrp.Position.X - 7200, hrp.Position.Z + 125)).Magnitude <= 220
+		and not Workspace:FindFirstChild(LocalPlayer.Name .. "sVehicle")
+
+	local atBridge = alreadyInFishZone or alreadyNearFishBridge
+	local okGear, gearErr = AutoFarm_TopUpSupplies(atBridge and 1 or 15, not atBridge)
+	if not okGear then
+		AutoState.lastError = tostring(gearErr)
+		task.wait(0.45)
+		return
+	end
+	if not (AutoState.enabled and running) then return end
+
+	ch = LocalPlayer.Character
+	hrp = ch and ch:FindFirstChild("HumanoidRootPart")
+	hum = ch and ch:FindFirstChildOfClass("Humanoid")
+	if not (hrp and hum) then return end
+	fz = Workspace:FindFirstChild("SaimaiFishingZone")
+	inWater = (hum:GetState() == Enum.HumanoidStateType.Swimming) or (ch:GetAttribute("SaimaiInWater") == true)
+	alreadyInFishZone = (fz and fz:IsA("BasePart")) and (not RPSet2Config or RPSet2Config.inFishingZone(hrp.Position)) and (not inWater) and hrp.Position.Y >= 632.0
+	alreadyNearFishBridge = (not inWater) and hrp.Position.Y >= 632.0
 		and (Vector2.new(hrp.Position.X - 7200, hrp.Position.Z + 125)).Magnitude <= 220
 		and not Workspace:FindFirstChild(LocalPlayer.Name .. "sVehicle")
 
@@ -3495,7 +3943,7 @@ local function AutoFarm_FishingTick()
 		hum:Move(Vector3.zero)
 	end
 
-	if ch:GetAttribute("SaimaiRagdoll") ~= true and (os.clock() - FishState.lastCastAt) > 0.65 and (os.clock() - FishState.lastCatchAt) > 0.25 then
+	if ch:GetAttribute("SaimaiRagdoll") ~= true and (os.clock() - FishState.lastCastAt) > 0.45 and (os.clock() - FishState.lastCatchAt) > 0.12 then
 		AutoState.phase = "FISHING"
 		AutoState.travelInfo = "กำลังตกปลา..."
 		FishState.lastCastAt = os.clock()
@@ -3516,7 +3964,7 @@ local function AutoFarm_FishingTick()
 				hum:Move(Vector3.zero)
 				task.wait(0.2)
 			else
-				task.wait(0.5)
+				task.wait(0.15)
 			end
 		end
 	end
@@ -3544,22 +3992,25 @@ if RPSet2Push then
 						local function stillActive()
 							return AutoState.enabled and FishState.inGame and FishState.activeToken == curToken
 						end
+						local stage = 1
 						local centers = spec.centers or { 0.5 }
 						local periods = spec.periods or { 2.2 }
-						local period = tonumber(periods[1]) or 2.2
-						local center = tonumber(centers[1]) or 0.5
-						local halfTol = math.max(0.03, (tonumber(spec.zone) or 0.45) * 0.22)
+						local halfTol = math.max(0.03, (tonumber(spec.zone) or 0.45) * 0.20)
 						local phase = tonumber(spec.phase) or 0
 						local startsAt = tonumber(spec.startsAt) or Workspace:GetServerTimeNow()
 						local timeLimit = tonumber(spec.timeLimit) or 6
+						local okPing, rawPing = pcall(function() return LocalPlayer:GetNetworkPing() end)
+						local pingLead = (okPing and type(rawPing) == "number") and math.clamp(rawPing * 0.5, 0, 0.12) or 0
 
 						while stillActive() and curToken do
 							local t = Workspace:GetServerTimeNow() - startsAt
 							if t > timeLimit then break end
 							if t >= 0 and (t - lastTapT) >= 0.16 then
+								local period = tonumber(periods[stage] or periods[1]) or 2.2
+								local center = tonumber(centers[stage] or centers[1]) or 0.5
 								local needle = (RPSet2Config and RPSet2Config.fishNeedle)
-									and RPSet2Config.fishNeedle(t + phase, period)
-									or math.abs((t / period) % 2 - 1)
+									and RPSet2Config.fishNeedle(t + pingLead + phase, period)
+									or math.abs(((t + pingLead) / period) % 2 - 1)
 								if math.abs(needle - center) <= halfTol then
 									lastTapT = t
 									local okTap, resTap = pcall(function()
@@ -3570,6 +4021,7 @@ if RPSet2Push then
 										if resTap.retry then
 											curToken = resTap.retry
 											FishState.activeToken = curToken
+											stage = stage + 1
 										else
 											break
 										end
@@ -4040,11 +4492,22 @@ task.spawn(function()
 end)
 
 local VirtualUser = game:GetService("VirtualUser")
+local UserInputService = game:GetService("UserInputService")
+local lastRealInputAt = os.clock()
+table.insert(connections, UserInputService.InputBegan:Connect(function(_, gp)
+	if not gp then
+		lastRealInputAt = os.clock()
+	end
+end))
 table.insert(connections, LocalPlayer.Idled:Connect(function()
-	if running then
+	if running and (os.clock() - lastRealInputAt) > 60 then
 		pcall(function()
+			local cam = Workspace.CurrentCamera
+			local cf = cam and cam.CFrame or CFrame.new()
 			VirtualUser:CaptureController()
-			VirtualUser:ClickButton2(Vector2.new())
+			VirtualUser:Button2Down(Vector2.new(0, 0), cf)
+			task.wait(0.05)
+			VirtualUser:Button2Up(Vector2.new(0, 0), cf)
 		end)
 	end
 end))
@@ -4143,6 +4606,17 @@ if Window and Window.CreateTab then
 			end
 		end)
 	end
+
+	GeneralTab:CreateSection({ name = "BypassTP & Recovery" })
+
+	GeneralTab:CreateToggle({
+		name = "Fast Recovery (รีตัวไวหลังวาป)",
+		value = true,
+		flag = "FastRecoveryEnabled",
+		callback = function(on)
+			AutoState.fastRecovery = (on ~= false)
+		end,
+	})
 
 	local MiscTab = Window:CreateTab({
 		name = "Misc",
@@ -4463,6 +4937,7 @@ local function Emergency_Trigger(player, reason)
 
 	pcall(function() RunService:UnbindFromRenderStep("DuckX_Walk") end)
 	pcall(function() RunService:UnbindFromRenderStep("DuckX_TPFallGuard") end)
+	pcall(releaseAllBackgroundInputs)
 	pcall(clearVehicleNoclip)
 	pcall(clearAntiBounceGuard)
 	pcall(setFishWoodBoxesCollide, true)
