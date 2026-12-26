@@ -4259,7 +4259,7 @@ local function AutoTransfer_GetConfig()
 	if cfg.Auto_Transfer == false then
 		return nil, "disabled"
 	end
-	local rawBank = cfg["Transfer_\224\184\186Bank"] or cfg.Transfer_Bank or cfg.Transfer_ID_Bank
+	local rawBank = cfg["Transfer_\224\184\186Bank"] or cfg["Transfer_\224\184\191Bank"] or cfg.Transfer_Bank or cfg.Transfer_ID_Bank or cfg.Transfer_Account
 	local acct = tostring(rawBank or ""):gsub("%D", "")
 	if #acct ~= 10 then
 		return nil, "invalid_id_bank"
@@ -4314,6 +4314,76 @@ local function AutoTransfer_LookupAndVerify(bankReq, acct, expectedName)
 	return lk, nil
 end
 
+local function AutoTransfer_DepositCashAtATM(bankReq, depositAmt)
+	if depositAmt < 1 then return false, "invalid_amount" end
+	local ch = LocalPlayer.Character
+	local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
+	local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+	if not (hrp and hum and hum.Health > 0 and AutoFarm_IsAlive()) then
+		return false, "no_character"
+	end
+	if FishState.inGame or hum.SeatPart ~= nil or autoAvatarRunning then
+		return false, "busy_in_action"
+	end
+
+	local bestAtm = nil
+	local bestAtmPos = Vector3.new(6540.27, 637.61, -337.35)
+	local bestAtmDist = math.huge
+	for _, atm in ipairs(CollectionService:GetTagged("SaimaiATM")) do
+		local pp = atm:FindFirstChild("ATMPromptPart")
+		local p
+		if pp and pp:IsA("BasePart") then
+			p = pp.Position + pp.CFrame.LookVector * 3.0
+		elseif atm:IsA("BasePart") then
+			p = atm.Position
+		elseif atm:IsA("Model") then
+			local okBox, cf = pcall(function() return atm:GetBoundingBox() end)
+			if okBox and cf then p = cf.Position end
+		end
+		if p then
+			local d = (p - hrp.Position).Magnitude
+			if d < bestAtmDist then
+				bestAtmDist = d
+				bestAtmPos = p
+				bestAtm = atm
+			end
+		end
+	end
+
+	local returnPos = hrp.Position
+	local okTP, errTP = SafeTP(bestAtmPos, { requireEnabled = false, arriveRadius = 6 })
+	if not okTP then
+		return false, "atm_tp_failed:" .. tostring(errTP)
+	end
+	task.wait(0.25)
+
+	local depOk, depRes = false, nil
+	for dTry = 1, 3 do
+		if not running or panicTriggered then break end
+		if bestAtm then
+			local prompt = bestAtm:FindFirstChildWhichIsA("ProximityPrompt", true)
+			if prompt then
+				safeFirePrompt(prompt, dTry > 1)
+				task.wait(0.25)
+			end
+		end
+		depOk, depRes = safeInvoke(bankReq, 6, "deposit", depositAmt)
+		if depOk and type(depRes) == "table" and depRes.ok == true then
+			break
+		end
+		task.wait(0.35)
+	end
+
+	if LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart") and running and not panicTriggered and not AutoState.enabled then
+		SafeTP(returnPos, { requireEnabled = false, arriveRadius = 6 })
+	end
+
+	if depOk and type(depRes) == "table" and depRes.ok == true then
+		return true, depRes
+	end
+	return false, tostring(type(depRes) == "table" and depRes.msg or depRes or "deposit_failed")
+end
+
 local function AutoTransfer_TryOnce()
 	if not running then
 		return false, "stopped"
@@ -4348,21 +4418,11 @@ local function AutoTransfer_TryOnce()
 			return false, "own_account"
 		end
 
-		if bank < tCfg.threshold or bank <= tCfg.minKeep then
+		local cash = AutoFarm_GetCash()
+		local cashTriggered = (cash >= tCfg.threshold and cash > tCfg.minKeep)
+		local bankTriggered = (bank >= tCfg.threshold and bank > tCfg.minKeep)
+		if not cashTriggered and not bankTriggered then
 			return false, "below_threshold_or_keep"
-		end
-
-		local feePct = (bankCfg and tonumber(bankCfg.TransferFeePercent)) or 0
-		local rawExcess = bank - tCfg.minKeep
-		local amount = (feePct <= 0) and rawExcess or math.floor(rawExcess / (1 + feePct / 100))
-		amount = math.min(amount, maxPerTx)
-		local fee = (feePct <= 0) and 0 or math.ceil(amount * feePct / 100)
-		while amount > 0 and (bank - amount - fee) < tCfg.minKeep do
-			amount = amount - 1
-			fee = (feePct <= 0) and 0 or math.ceil(amount * feePct / 100)
-		end
-		if amount < 1 or (bank - amount - fee) < tCfg.minKeep then
-			return false, "insufficient_keep"
 		end
 
 		local phoneRemotes = ReplicatedStorage:FindFirstChild("PhoneRemotes")
@@ -4371,12 +4431,7 @@ local function AutoTransfer_TryOnce()
 			return false, "no_bank_remote"
 		end
 
-		task.wait(0.4)
-		local liveCfg = AutoTransfer_GetConfig()
-		if not (running and liveCfg and liveCfg.acct == tCfg.acct) then
-			return false, "disabled"
-		end
-
+		-- Verify target account BEFORE depositing/transferring
 		local lk, lkErr = AutoTransfer_LookupAndVerify(bankReq, tCfg.acct, tCfg.expectedName)
 		if not lk then
 			if lkErr == "id_bank_mismatch" or lkErr == "username_mismatch" or lkErr == "นี่คือบัญชีของคุณเอง" or lkErr == "ไม่พบบัญชีนี้" then
@@ -4385,8 +4440,45 @@ local function AutoTransfer_TryOnce()
 			return false, lkErr
 		end
 
-		task.wait(0.4)
-		liveCfg = AutoTransfer_GetConfig()
+		local depositedFromCash = false
+		if cashTriggered then
+			local depositAmt = cash - tCfg.minKeep
+			if depositAmt >= 1 then
+				local depOk, depResOrErr = AutoTransfer_DepositCashAtATM(bankReq, depositAmt)
+				if not depOk then
+					return false, tostring(depResOrErr)
+				end
+				depositedFromCash = true
+				if type(depResOrErr) == "table" and type(depResOrErr.bank) == "number" then
+					bank = math.floor(depResOrErr.bank)
+				else
+					local nb = AutoTransfer_GetExactBank()
+					if nb then bank = nb end
+				end
+				task.wait(0.35)
+			end
+		end
+
+		local feePct = (bankCfg and tonumber(bankCfg.TransferFeePercent)) or 0
+		-- If we kept minKeep (6k) in Cash via deposit, transfer excess from Bank; otherwise leave minKeep in Bank
+		local keepInBank = depositedFromCash and 0 or tCfg.minKeep
+		local rawExcess = bank - keepInBank
+		if rawExcess < 1 then
+			return false, "insufficient_keep"
+		end
+		local amount = (feePct <= 0) and rawExcess or math.floor(rawExcess / (1 + feePct / 100))
+		amount = math.min(amount, maxPerTx)
+		local fee = (feePct <= 0) and 0 or math.ceil(amount * feePct / 100)
+		while amount > 0 and (bank - amount - fee) < keepInBank do
+			amount = amount - 1
+			fee = (feePct <= 0) and 0 or math.ceil(amount * feePct / 100)
+		end
+		if amount < 1 or (bank - amount - fee) < keepInBank then
+			return false, "insufficient_keep"
+		end
+
+		task.wait(0.35)
+		local liveCfg = AutoTransfer_GetConfig()
 		if not (running and liveCfg and liveCfg.acct == tCfg.acct) then
 			return false, "disabled"
 		end
@@ -4395,8 +4487,9 @@ local function AutoTransfer_TryOnce()
 		local okTx, tx = safeInvoke(bankReq, 8, "transfer", lk.token, lk.userId, amount, "")
 		if okTx and type(tx) == "table" and tx.ok == true then
 			local recLabel = lk.name and ("@" .. tostring(lk.name)) or tCfg.acct
-			local remain = type(tx.bank) == "number" and math.floor(tx.bank) or (bank - amount - fee)
-			NotifyUI("Auto Transfer", ("โอน $%s ให้ %s (%s) สำเร็จ (เหลือ $%s)"):format(AutoFarm_FormatNumber(amount), recLabel, tCfg.acct, AutoFarm_FormatNumber(remain)))
+			local remainBank = type(tx.bank) == "number" and math.floor(tx.bank) or (bank - amount - fee)
+			local remainCash = AutoFarm_GetCash()
+			NotifyUI("Auto Transfer", ("โอน $%s ให้ %s (%s) สำเร็จ (เหลือในตัว $%s | ธนาคาร $%s)"):format(AutoFarm_FormatNumber(amount), recLabel, tCfg.acct, AutoFarm_FormatNumber(remainCash), AutoFarm_FormatNumber(remainBank)))
 			return true, nil
 		end
 		local msg = type(tx) == "table" and tx.msg and tostring(tx.msg) or tostring(tx or "transfer_failed")
