@@ -3492,7 +3492,8 @@ walkAndSprintTo = function(targetPos, arriveRadius)
 	local activeMoveDir = Vector3.zero
 	local bindName = "DuckX_WalkAnim"
 	pcall(function() RunService:UnbindFromRenderStep(bindName) end)
-	RunService:BindToRenderStep(bindName, Enum.RenderPriority.Input.Value, function()
+	-- Bind after ControlModule (Input.Value) and before SaimaiCamera so MoveDirection stays > 0.12 for LocoWalk/LocoRun/LocoSprint animations
+	RunService:BindToRenderStep(bindName, Enum.RenderPriority.Input.Value + 5, function()
 		if not arrived and AutoState.enabled and running and AutoFarm_IsAlive() and hum and hum.Parent and activeMoveDir.Magnitude > 0.05 then
 			pcall(function() hum:Move(activeMoveDir, false) end)
 		end
@@ -3503,7 +3504,12 @@ walkAndSprintTo = function(targetPos, arriveRadius)
 		if not lastMoveGoal or (goalPos - lastMoveGoal).Magnitude > 0.75 or (now - lastMoveToAt) >= 1.0 then
 			lastMoveGoal = goalPos
 			lastMoveToAt = now
-			pcall(function() hum:MoveTo(goalPos) end)
+			pcall(function()
+				hum:MoveTo(goalPos)
+				if activeMoveDir.Magnitude > 0.05 then
+					hum:Move(activeMoveDir, false)
+				end
+			end)
 		end
 	end
 
