@@ -10,9 +10,53 @@ _duckEnv.DuckX_CONFIG = _duckEnv.DuckX_CONFIG or {
 	Transfer_At = 25000,
 	Transfer_Keep = 6000,
 	Auto_Reward = true,
+	Fpscap = 30,
 }
 
 local DUCKX_AVOID_FILE = "duckx_room_avoid.json"
+local DUCKX_FARM_RESUME_FILE = "duckx_farm_state.json"
+
+local function DuckX_SaveFarmResumeState(data)
+	if type(writefile) ~= "function" then return end
+	pcall(function()
+		local payload = {
+			resumeFarm = data and data.resumeFarm == true or false,
+			reason = data and tostring(data.reason or "") or "",
+			cycles = data and tonumber(data.cycles) or 0,
+			sessionElapsed = data and tonumber(data.sessionElapsed) or 0,
+			savedAt = os.time(),
+		}
+		writefile(DUCKX_FARM_RESUME_FILE, game:GetService("HttpService"):JSONEncode(payload))
+	end)
+end
+
+local function DuckX_LoadFarmResumeState()
+	if type(isfile) == "function" and type(readfile) == "function" and isfile(DUCKX_FARM_RESUME_FILE) then
+		local ok, raw = pcall(readfile, DUCKX_FARM_RESUME_FILE)
+		if ok and type(raw) == "string" and raw ~= "" then
+			local okDec, data = pcall(function()
+				return game:GetService("HttpService"):JSONDecode(raw)
+			end)
+			if okDec and type(data) == "table" and data.resumeFarm == true then
+				local savedAt = tonumber(data.savedAt) or 0
+				if savedAt > 0 and (os.time() - savedAt) <= 900 then
+					return data
+				end
+			end
+		end
+	end
+	return nil
+end
+
+local function DuckX_ClearFarmResumeState()
+	if type(delfile) == "function" and type(isfile) == "function" and isfile(DUCKX_FARM_RESUME_FILE) then
+		pcall(delfile, DUCKX_FARM_RESUME_FILE)
+	elseif type(writefile) == "function" then
+		pcall(function()
+			writefile(DUCKX_FARM_RESUME_FILE, "{}")
+		end)
+	end
+end
 
 local function DuckX_LoadRoomState()
 	local state = { lastRoomId = nil, avoided = {} }
@@ -343,6 +387,13 @@ local AutoState = {
 	isGliding = false,
 	travelInfo = "",
 	phase = "IDLE",
+	statusText = "Idle",
+	currentStep = "IDLE",
+	stepRetry = 0,
+	stepMaxRetries = 5,
+	sessionStartedAt = 0,
+	sessionBaseElapsed = 0,
+	isFatalStop = false,
 	cycles = 0,
 	lastError = "",
 	lastCashGain = 0,
@@ -352,6 +403,9 @@ local AutoState = {
 	lastNoCashEatAt = 0,
 	lastProgressAt = 0,
 }
+
+local RejoinLobbyAndResume
+local rejoinInProgress = false
 
 local Coords = {
 	sellerModel = nil,
@@ -431,11 +485,147 @@ function RemoteGate.waitCooldown(key, minGap)
 	RemoteGate.lastAt[key] = os.clock()
 end
 
+local ActionLock = {
+	owner = nil,
+	token = 0,
+	acquiredAt = 0,
+}
+
+function ActionLock.isBusy()
+	return ActionLock.owner ~= nil
+end
+
+function ActionLock.acquire(owner, timeoutSec)
+	local deadline = os.clock() + (tonumber(timeoutSec) or 25)
+	while running and not panicTriggered do
+		if ActionLock.owner == nil then
+			ActionLock.token = ActionLock.token + 1
+			ActionLock.owner = tostring(owner or "unknown")
+			ActionLock.acquiredAt = os.clock()
+			return ActionLock.token
+		end
+		if os.clock() >= deadline then
+			return nil
+		end
+		task.wait(0.05)
+	end
+	return nil
+end
+
+function ActionLock.release(token)
+	if token ~= nil and ActionLock.token == token then
+		ActionLock.owner = nil
+		ActionLock.acquiredAt = 0
+	end
+end
+
+function ActionLock.forceClear()
+	ActionLock.owner = nil
+	ActionLock.acquiredAt = 0
+end
+
+local StepRunner = {}
+
+function StepRunner.run(opts)
+	local maxAttempts = math.min(5, tonumber(opts.maxAttempts) or 5)
+	local interval = tonumber(opts.interval) or 0.65
+	local stepTimeout = tonumber(opts.stepTimeout) or 35
+	local reqEnabled = (opts.requireEnabled ~= false)
+	local reqAlive = (opts.requireAlive ~= false)
+
+	AutoState.currentStep = opts.name or "STEP"
+	if opts.statusText then
+		AutoState.statusText = opts.statusText
+	end
+	AutoState.stepRetry = 0
+	AutoState.stepMaxRetries = maxAttempts
+
+	if opts.precheck then
+		local okPre, pState, pReason = pcall(opts.precheck)
+		if okPre and pState == "DONE" then
+			AutoState.stepRetry = 0
+			AutoState.lastProgressAt = os.clock()
+			return true, "OK", pReason
+		elseif okPre and pState == "FATAL" then
+			AutoState.lastError = tostring(pReason or "fatal")
+			return false, "FATAL", pReason
+		end
+	end
+
+	local lastReason = "unknown"
+	for attempt = 1, maxAttempts do
+		if not running or panicTriggered or (reqEnabled and not AutoState.enabled) then
+			return false, "CANCELLED", "stopped"
+		end
+		if reqAlive and not AutoFarm_IsAlive() then
+			return false, "DEAD", "dead"
+		end
+
+		AutoState.stepRetry = attempt
+		AutoState.lastProgressAt = os.clock()
+		local attemptDeadline = os.clock() + stepTimeout
+		local execDone, execOk, execRes, execCode = false, false, nil, nil
+		local co = task.spawn(function()
+			execOk, execRes, execCode = pcall(opts.execute, attempt)
+			execDone = true
+		end)
+		while not execDone and running and not panicTriggered and (not reqEnabled or AutoState.enabled) and os.clock() < attemptDeadline do
+			if reqAlive and not AutoFarm_IsAlive() then
+				break
+			end
+			task.wait(0.05)
+		end
+
+		if not running or panicTriggered or (reqEnabled and not AutoState.enabled) then
+			pcall(task.cancel, co)
+			return false, "CANCELLED", "stopped"
+		end
+		if reqAlive and not AutoFarm_IsAlive() then
+			pcall(task.cancel, co)
+			return false, "DEAD", "dead"
+		end
+
+		if not execDone then
+			pcall(task.cancel, co)
+			lastReason = "step_timeout:" .. tostring(opts.name)
+		elseif not execOk then
+			lastReason = "exec_error:" .. tostring(execRes)
+		elseif execRes == "FATAL" or execCode == "FATAL" then
+			lastReason = tostring(execCode or execRes or "fatal")
+			return false, "FATAL", lastReason
+		else
+			local vOk, vCode = opts.verify()
+			if vOk then
+				AutoState.stepRetry = 0
+				AutoState.lastError = ""
+				AutoState.lastProgressAt = os.clock()
+				return true, "OK", vCode
+			end
+			lastReason = tostring(vCode or execCode or execRes or "verify_failed")
+			if vCode == "FATAL" then
+				return false, "FATAL", lastReason
+			end
+		end
+
+		AutoState.lastError = string.format("[%s %d/%d] %s", tostring(opts.name or "STEP"), attempt, maxAttempts, tostring(lastReason))
+		if attempt < maxAttempts then
+			if opts.recover then
+				pcall(opts.recover, attempt, lastReason)
+			end
+			if not sleepCancelable(interval + math.min(attempt * 0.25, 1.0), reqEnabled) then
+				return false, "CANCELLED", "stopped"
+			end
+		end
+	end
+
+	return false, "EXHAUSTED", lastReason
+end
+
 local function RetryUntil(opts)
 	local interval = tonumber(opts.interval) or 0.6
 	local reqEnabled = (opts.requireEnabled ~= false)
 	local reqAlive = (opts.requireAlive ~= false)
-	local maxAttempts = tonumber(opts.maxAttempts)
+	local maxAttempts = math.min(5, tonumber(opts.maxAttempts) or 5)
 	local attempt = 0
 	while running and not panicTriggered do
 		if reqEnabled and not AutoState.enabled then
@@ -1406,10 +1596,23 @@ local function SafeTP(targetPos, opts)
 			FastRecovery_Apply()
 
 			if ok and ch.Parent and hrp.Parent and hum.Health > 0 then
-				local groundRefY = findSafeGroundPos(ch, goalPos).Y
+				-- Strict post-TP settle check: ensure un-ragdolled, grounded, and no rubberband for 0.25s
+				local ragClearEnd = os.clock() + 1.0
+				while running and ch.Parent and hrp.Parent and hum.Health > 0 and ch:GetAttribute("SaimaiRagdoll") == true and os.clock() < ragClearEnd do
+					if opts.requireEnabled and not AutoState.enabled then break end
+					RunService.Heartbeat:Wait()
+				end
+				local stableEnd = os.clock() + (opts.skipVerify and 0.05 or 0.25)
+				while running and ch.Parent and hrp.Parent and hum.Health > 0 and os.clock() < stableEnd do
+					if opts.requireEnabled and not AutoState.enabled then break end
+					RunService.Heartbeat:Wait()
+				end
+				local groundHitCheck = raycastGroundForTP(ch, hrp.Position)
+				local groundRefY = groundHitCheck and (groundHitCheck.Position.Y + 3.0) or findSafeGroundPos(ch, goalPos).Y
 				local postDistXZ = (Vector2.new(hrp.Position.X - goalPos.X, hrp.Position.Z - goalPos.Z)).Magnitude
 				local acceptXZ = opts.arriveRadius and math.max(opts.arriveRadius + 0.75, 1.8) or 8.0
-				if (postDistXZ <= acceptXZ and math.abs(hrp.Position.Y - groundRefY) <= 5.0) or (opts.stopCheck and opts.stopCheck(hrp.Position)) then
+				local onGroundOk = (groundHitCheck ~= nil) or (math.abs(hrp.Position.Y - groundRefY) <= 4.5)
+				if ch:GetAttribute("SaimaiRagdoll") ~= true and onGroundOk and ((postDistXZ <= acceptXZ and math.abs(hrp.Position.Y - groundRefY) <= 4.5) or (opts.stopCheck and opts.stopCheck(hrp.Position))) then
 					AutoState.isGliding = false
 					AutoState.travelInfo = ""
 					return true
@@ -1624,6 +1827,9 @@ end
 local AutoFarm_CheckAndEat
 local AutoTransfer_RequestCheck
 local AutoTransfer_TryOnce
+local DrainSafeGapTasks
+local AutoRewards_IsEnabled
+local AutoRewards_TryOnce
 
 local function FarmSell_InvokeWithConfirm(action, arg1, arg2)
 	local ok, res
@@ -1937,14 +2143,16 @@ local function spawnFromOpenGui(gui, entry, oldVeh)
 	end)
 	task.wait(0.25)
 	closeGarageMenu(gui)
-	local deadline = os.clock() + 4.5
+	local deadline = os.clock() + 5.0
 	local vehName = LocalPlayer.Name .. "sVehicle"
 	while os.clock() < deadline and AutoState.enabled and running do
 		local veh = Workspace:FindFirstChild(vehName)
 		if veh and (veh ~= oldVeh or not isVehicleInWater(veh)) then
-			return veh
+			if veh:FindFirstChild("Scripts") and veh:FindFirstChildWhichIsA("VehicleSeat", true) then
+				return veh
+			end
 		end
-		task.wait(0.15)
+		task.wait(0.12)
 	end
 	local finalVeh = Workspace:FindFirstChild(vehName)
 	if finalVeh and not isVehicleInWater(finalVeh) then
@@ -2098,10 +2306,10 @@ end
 
 local function findAndSpawnFastestVehicle(forceRespawn)
 	local spawnedVeh = nil
-	RetryUntil({
+	local okSpawn, _, spawnErr = RetryUntil({
 		name = "SpawnVehicle",
 		interval = 0.8,
-		maxAttempts = 8,
+		maxAttempts = 5,
 		action = function()
 			local v, reason = findAndSpawnFastestVehicleOnce(forceRespawn)
 			if v and v.Parent then
@@ -2120,7 +2328,10 @@ local function findAndSpawnFastestVehicle(forceRespawn)
 			return false, tostring(res)
 		end,
 	})
-	return spawnedVeh
+	if okSpawn and spawnedVeh and spawnedVeh.Parent then
+		return spawnedVeh, nil
+	end
+	return nil, tostring(spawnErr or "spawn_failed")
 end
 
 local function getVehicleFuelPct(veh, fallback)
@@ -2174,7 +2385,7 @@ local function buyCarRepairKitIfMissing()
 				closeVendingUI(VendingReq)
 				return false, "insufficient_cash"
 			end
-			local okBuy, resBuy = safeInvoke(VendingReq, 6, "buy", { { id = "CarRepairKit", qty = 1 } }, accountOrErr, receipt)
+			local okBuy, resBuy = vendingBuyCart(VendingReq, { { id = "CarRepairKit", qty = 1 } }, accountOrErr, receipt)
 			closeVendingUI(VendingReq)
 			task.wait(0.15)
 			if (okBuy and type(resBuy) == "table" and resBuy.ok == true) or AutoFarm_Count("CarRepairKit") > 0 then
@@ -2403,13 +2614,44 @@ local function enterAndLockVehicle(veh)
 			and seat:FindFirstChild("SeatWeld") ~= nil
 	end
 
-	-- Clear any desynced client-only seat state before entering
-	if hum.SeatPart == seat and not isTrulySeated(hum) then
-		hum.Sit = false
-		task.wait(0.15)
+	local function hasClientControls()
+		local pg = LocalPlayer:FindFirstChild("PlayerGui")
+		if not pg then return false end
+		local prefix = veh.Name .. "_"
+		for _, gui in ipairs(pg:GetChildren()) do
+			if string.sub(gui.Name, 1, #prefix) == prefix and string.sub(gui.Name, -15) == "_ClientControls" then
+				if gui:FindFirstChild("Driver") then
+					return true
+				end
+			end
+		end
+		return false
 	end
 
-	if not isTrulySeated(hum) then
+	-- Wait for vehicle Scripts to finish replicating before attempting entry
+	local scriptsDeadline = os.clock() + 2.5
+	while os.clock() < scriptsDeadline and veh and veh.Parent and not veh:FindFirstChild("Scripts") and AutoState.enabled and running do
+		task.wait(0.08)
+	end
+
+	-- Clear any desynced or unmounted-control seat state before entering
+	if hum.SeatPart == seat then
+		if not isTrulySeated(hum) then
+			hum.Sit = false
+			task.wait(0.15)
+		elseif not hasClientControls() then
+			local ctrlWait = os.clock() + 0.8
+			while os.clock() < ctrlWait and not hasClientControls() and AutoState.enabled and running do
+				task.wait(0.08)
+			end
+			if not hasClientControls() then
+				hum.Sit = false
+				task.wait(0.2)
+			end
+		end
+	end
+
+	if not (isTrulySeated(hum) and hasClientControls()) then
 		local pp = seat:FindFirstChild("EndorsedVehicleProximityPromptV1", true)
 			or seat:FindFirstChildWhichIsA("ProximityPrompt", true)
 		local function getDoorPromptPos()
@@ -2487,12 +2729,24 @@ local function enterAndLockVehicle(veh)
 			while os.clock() < deadline and not isTrulySeated(hum) and AutoState.enabled and running do
 				task.wait(0.08)
 			end
-			if isTrulySeated(hum) then break end
+			if isTrulySeated(hum) then
+				-- Verify HyperDriver _ClientControls mounted (otherwise we got the bugged raw/old-gen VehicleSeat)
+				local ctrlDeadline = os.clock() + 1.8
+				while os.clock() < ctrlDeadline and not hasClientControls() and isTrulySeated(hum) and AutoState.enabled and running do
+					task.wait(0.08)
+				end
+				if hasClientControls() then
+					break
+				end
+				-- Eject from bugged unmounted seat and retry prompt entry
+				hum.Sit = false
+				task.wait(0.25)
+			end
 			task.wait(0.2)
 		end
 	end
 
-	if not isTrulySeated(hum) then return nil end
+	if not (isTrulySeated(hum) and hasClientControls()) then return nil end
 
 	-- Wait for HyperDriver & engine startup so key inputs register immediately
 	task.wait(0.35)
@@ -2797,9 +3051,12 @@ local function driveVehicleWithGpsTo(veh, seat, targetPos, stopRadius, storeMode
 	for _, k in ipairs({ "W", "S", "A", "D" }) do
 		fireDriveAction(k, false)
 	end
-	local engWait = os.clock() + 1.2
+	local engWait = os.clock() + 1.5
 	while os.clock() < engWait and veh and veh.Parent and veh:GetAttribute("EngineStarting") == true and AutoState.enabled and running do
 		task.wait(0.05)
+	end
+	if not (carMobileAction and carMobileAction:IsA("BindableEvent")) then
+		carMobileAction = LocalPlayer:FindFirstChild("SaimaiCarMobileAction")
 	end
 	stepVehicleNoclip(veh, seat)
 	buildRealtimeRoute(seat.Position, targetPos)
@@ -3702,11 +3959,28 @@ local function AutoFarm_Stop(reason)
 	pcall(function() RunService:UnbindFromRenderStep("DuckX_Walk") end)
 	releaseAllBackgroundInputs()
 	clearVehicleNoclip()
+	if AutoState.enabled and AutoState.sessionStartedAt > 0 then
+		AutoState.sessionBaseElapsed = (AutoState.sessionBaseElapsed or 0) + math.max(0, os.clock() - AutoState.sessionStartedAt)
+		AutoState.sessionStartedAt = 0
+	end
 	AutoState.enabled = false
 	AutoState.autoEat = false
 	AutoState.fastRecovery = false
 	AutoState.isGliding = false
 	AutoState.travelInfo = ""
+	AutoState.stepRetry = 0
+	AutoState.currentStep = "IDLE"
+	if reason == "user" or reason == "fatal" or reason == "cleanup" then
+		DuckX_ClearFarmResumeState()
+	end
+	if reason == "fatal" then
+		AutoState.isFatalStop = true
+		AutoState.statusText = "Stopped (Fatal)"
+	else
+		AutoState.isFatalStop = false
+		AutoState.statusText = "Idle"
+	end
+	ActionLock.forceClear()
 	clearAntiBounceGuard()
 	if (FishState.casting or FishState.inGame) and RPSet2Request then
 		pcall(function() RPSet2Request:InvokeServer("fishStop") end)
@@ -3718,16 +3992,30 @@ local function AutoFarm_Stop(reason)
 	AutoState.phase = "IDLE"
 end
 
-local function AutoFarm_Start()
+local function AutoFarm_Start(resumeData)
 	if game.PlaceId ~= 92008398898600 then
 		AutoState.lastError = "ต้องอยู่ในแมพ Roleplay (PlaceId 92008398898600)"
+		AutoState.statusText = "Wrong PlaceId"
+		AutoState.isFatalStop = true
 		AutoState.enabled = false
 		AutoState.autoEat = false
 		AutoState.fastRecovery = false
 		AutoState.phase = "IDLE"
 		return
 	end
+	DuckX_ClearFarmResumeState()
 	AutoState.lastError = ""
+	AutoState.isFatalStop = false
+	AutoState.stepRetry = 0
+	AutoState.currentStep = "PREP"
+	AutoState.statusText = "Starting..."
+	if type(resumeData) == "table" then
+		AutoState.cycles = tonumber(resumeData.cycles) or AutoState.cycles
+		AutoState.sessionBaseElapsed = tonumber(resumeData.sessionElapsed) or 0
+	elseif AutoState.sessionStartedAt == 0 then
+		AutoState.sessionBaseElapsed = 0
+	end
+	AutoState.sessionStartedAt = os.clock()
 	FishState.casting = false
 	FishState.inGame = false
 	FishState.activeToken = nil
@@ -3878,7 +4166,7 @@ local KNOWN_VENDING_POS = {
 }
 
 local function findNearestVendingStandPos(curPos)
-	local bestPos, bestDist, bestPP = nil, math.huge, nil
+	local bestPos, bestDist, bestPP, bestPPPos = nil, math.huge, nil, nil
 	for _, c in ipairs(Workspace:GetChildren()) do
 		if c.Name == "SaimaiVendingMachine" and c:IsA("Model") then
 			local ppPart = c:FindFirstChild("VendingPromptPart")
@@ -3890,10 +4178,11 @@ local function findNearestVendingStandPos(curPos)
 				bestDist = d
 				bestPos = stand
 				bestPP = pp
+				bestPPPos = ppPart and ppPart:IsA("BasePart") and ppPart.Position or pv.Position
 			end
 		end
 	end
-	if bestPos then return bestPos, bestDist, bestPP end
+	if bestPos then return bestPos, bestDist, bestPP, bestPPPos end
 	for _, p in ipairs(KNOWN_VENDING_POS) do
 		local d = (p - curPos).Magnitude
 		if d < bestDist then
@@ -3901,7 +4190,7 @@ local function findNearestVendingStandPos(curPos)
 			bestPos = p
 		end
 	end
-	return bestPos, bestDist, nil
+	return bestPos, bestDist, nil, bestPos
 end
 
 local function closeVendingUI(VendingReq)
@@ -3917,31 +4206,62 @@ local function closeVendingUI(VendingReq)
 	if blur then pcall(function() blur:Destroy() end) end
 end
 
+local function vendingBuyCart(VendingReq, cart, account, receipt)
+	local curReceipt = receipt
+	local lastOk, lastRes = false, nil
+	for buyTry = 1, 3 do
+		RemoteGate.waitCooldown("vendingReq", 0.72)
+		local okBuy, resBuy = safeInvoke(VendingReq, 6, "buy", cart, account, curReceipt)
+		RemoteGate.lastAt["vendingReq"] = os.clock()
+		lastOk, lastRes = okBuy, resBuy
+		if type(resBuy) == "table" and type(resBuy.receipt) == "string" then
+			curReceipt = resBuy.receipt
+		end
+		if okBuy and type(resBuy) == "table" and resBuy.ok == true then
+			return true, resBuy, curReceipt
+		end
+		local msg = type(resBuy) == "table" and tostring(resBuy.msg or "") or tostring(resBuy or "")
+		if msg:find("เร็วเกินไป", 1, true) and buyTry < 3 then
+			task.wait(0.95)
+		else
+			break
+		end
+	end
+	return false, lastRes, curReceipt
+end
+
 local function openNearestVending(VendingReq, bypassOpts, minCost)
 	local ch = LocalPlayer.Character
 	local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
 	if not hrp then return false, "no_char" end
 
-	local vendPos, vendDist, vendPP = findNearestVendingStandPos(hrp.Position)
+	local vendPos, vendDist, vendPP, vendPPPos = findNearestVendingStandPos(hrp.Position)
 	if not vendPos then return false, "no_vending_machine" end
 
-	if vendDist > 6.0 then
-		local okTP, errTP = SafeTP(vendPos, bypassOpts or {})
+	local tpOpts = {}
+	for k, v in pairs(bypassOpts or {}) do tpOpts[k] = v end
+	tpOpts.arriveRadius = math.min(tonumber(tpOpts.arriveRadius) or 3.5, 3.5)
+
+	local curDistToPP = vendPPPos and (hrp.Position - vendPPPos).Magnitude or vendDist
+	if curDistToPP > 5.8 or vendDist > 4.5 then
+		local okTP, errTP = SafeTP(vendPos, tpOpts)
 		if not okTP then return false, tostring(errTP) end
 	end
 
-	local exactPos, exactDist, exactPP = vendPos, vendDist, vendPP
+	local exactPos, exactDist, exactPP, exactPPPos = vendPos, vendDist, vendPP, vendPPPos
 	local waitStream = os.clock() + 2.5
 	while os.clock() < waitStream do
 		hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
 		if hrp then
-			exactPos, exactDist, exactPP = findNearestVendingStandPos(hrp.Position)
+			exactPos, exactDist, exactPP, exactPPPos = findNearestVendingStandPos(hrp.Position)
 			if exactPP then break end
 		end
 		task.wait(0.15)
 	end
-	if exactPos and exactDist > 6.5 then
-		local okTP2, errTP2 = moveNearTarget(exactPos, 4.5, bypassOpts or {})
+	hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+	local distToPP = (hrp and exactPPPos) and (hrp.Position - exactPPPos).Magnitude or exactDist
+	if exactPos and (distToPP > 6.2 or exactDist > 5.0) then
+		local okTP2, errTP2 = SafeTP(exactPos, tpOpts)
 		if not okTP2 then return false, tostring(errTP2) end
 		hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
 		if hrp then
@@ -3949,6 +4269,12 @@ local function openNearestVending(VendingReq, bypassOpts, minCost)
 		end
 	end
 	vendPP = exactPP or vendPP
+
+	ch = LocalPlayer.Character
+	local ragDeadline = os.clock() + 1.0
+	while ch and ch:GetAttribute("SaimaiRagdoll") == true and os.clock() < ragDeadline do
+		task.wait(0.05)
+	end
 
 	if vendPP then
 		for attempt = 1, 3 do
@@ -3961,11 +4287,16 @@ local function openNearestVending(VendingReq, bypassOpts, minCost)
 	local cash = AutoFarm_GetCash()
 	local bank = 0
 	local receipt = false
+	RemoteGate.waitCooldown("vendingReq", 0.55)
 	local okSt, vSt = safeInvoke(VendingReq, 6, "state")
+	RemoteGate.lastAt["vendingReq"] = os.clock()
 	if okSt and type(vSt) == "table" then
 		if type(vSt.cash) == "number" then cash = vSt.cash end
 		if type(vSt.bank) == "number" then bank = vSt.bank end
 		if type(vSt.receipt) == "string" then receipt = vSt.receipt end
+	end
+	if not receipt or receipt == "" then
+		return false, "vending_state_failed"
 	end
 
 	local req = tonumber(minCost) or 1
@@ -3995,17 +4326,31 @@ local function AutoFarm_TopUpSupplies(minBaitThreshold, includeCoke)
 		return true
 	end
 
-	local okRetry, errRetry = RetryUntil({
-		name = "TopUpSupplies",
-		interval = 0.8,
-		action = function()
+	local okRetry, errCode, errReason = StepRunner.run({
+		name = "BUY_GEAR",
+		statusText = "Buying Gear",
+		maxAttempts = 5,
+		interval = 0.75,
+		stepTimeout = 35,
+		precheck = function()
 			local bagRod = AutoFarm_Count("RodLv1") >= 1
 			local bagBait = AutoFarm_Count("Balt")
 			local bagCoke = AutoFarm_Count("Coke")
 			local maxCoke = AutoFarm_GetLimit("Coke") or 50
 			local needCoke = (wantCoke and bagCoke <= 1 and bagCoke < maxCoke) and math.min(maxCoke - bagCoke, 10) or 0
 			if bagRod and bagBait >= minBait and needCoke == 0 then
-				return true, "bag_ready"
+				return "DONE", "bag_ready"
+			end
+			return "RUN"
+		end,
+		execute = function()
+			local bagRod = AutoFarm_Count("RodLv1") >= 1
+			local bagBait = AutoFarm_Count("Balt")
+			local bagCoke = AutoFarm_Count("Coke")
+			local maxCoke = AutoFarm_GetLimit("Coke") or 50
+			local needCoke = (wantCoke and bagCoke <= 1 and bagCoke < maxCoke) and math.min(maxCoke - bagCoke, 10) or 0
+			if bagRod and bagBait >= minBait and needCoke == 0 then
+				return "OK", "bag_ready"
 			end
 
 			local hasRod = bagRod
@@ -4020,14 +4365,15 @@ local function AutoFarm_TopUpSupplies(minBaitThreshold, includeCoke)
 				baitCount = math.max(bagBait, tonumber(((st.baits or {})[1] or {}).count) or tonumber(st.bait) or 0)
 			end
 			if hasRod and baitCount >= minBait and needCoke == 0 then
-				return true, "state_ready"
+				return "OK", "state_ready"
 			end
 
 			local VendingFolder = ReplicatedStorage:FindFirstChild("SaimaiVending")
 			local VendingReq = VendingFolder and VendingFolder:FindFirstChild("Request")
-			if not VendingReq then return false, "no_vending_remote" end
+			if not VendingReq then return "FATAL", "no_vending_remote" end
 
 			AutoState.phase = "BUY_FISH_GEAR"
+			AutoState.statusText = "Buying Gear"
 			AutoState.travelInfo = "กำลังแวะเติมอุปกรณ์/เหยื่อ/โค้ก..."
 			local minCost = (not hasRod and 500 or 0) + (baitCount < minBait and 20 or 0) + ((hasRod and baitCount >= minBait and needCoke > 0) and 100 or 0)
 			local okOpen, accountOrErr, balance, receipt = openNearestVending(VendingReq, { requireEnabled = true }, math.max(20, minCost))
@@ -4049,17 +4395,15 @@ local function AutoFarm_TopUpSupplies(minBaitThreshold, includeCoke)
 			local needBait = (baitCount < minBait) and math.max(0, maxBait - baitCount) or 0
 			if not hasRod and money < 500 then
 				closeVendingUI(VendingReq)
-				task.wait(1.7)
-				return false, "no_cash_for_rod"
+				return "FATAL", "no_cash_for_rod"
 			end
 			if baitCount <= 0 and needBait > 0 and (money - (hasRod and 0 or 500)) < 20 then
 				closeVendingUI(VendingReq)
-				task.wait(1.7)
-				return false, "no_cash_for_bait"
+				return "FATAL", "no_cash_for_bait"
 			end
 			if hasRod and baitCount > 0 and money < 20 and (needCoke <= 0 or money < 100) then
 				closeVendingUI(VendingReq)
-				return true, "has_min_gear"
+				return "OK", "has_min_gear"
 			end
 
 			local vc = safeRequire(Shared and Shared:FindFirstChild("VendingConfig"))
@@ -4094,16 +4438,13 @@ local function AutoFarm_TopUpSupplies(minBaitThreshold, includeCoke)
 					end
 				end
 				if #cart == 0 then break end
-				RemoteGate.waitCooldown("vendingBuy", 0.55)
-				local okBuy, resBuy = safeInvoke(VendingReq, 6, "buy", cart, account, receipt)
-				if type(resBuy) == "table" and type(resBuy.receipt) == "string" then
-					receipt = resBuy.receipt
-				end
+				local okBuy, resBuy, nextReceipt = vendingBuyCart(VendingReq, cart, account, receipt)
+				receipt = nextReceipt
 				if not (okBuy and type(resBuy) == "table" and resBuy.ok) then
 					if not boughtAny then
 						closeVendingUI(VendingReq)
 						if hasRod and AutoFarm_Count("Balt") > 0 then
-							return true, "has_min_gear"
+							return "OK", "has_min_gear"
 						end
 						return false, tostring(type(resBuy) == "table" and resBuy.msg or "vending_buy_failed")
 					end
@@ -4114,19 +4455,20 @@ local function AutoFarm_TopUpSupplies(minBaitThreshold, includeCoke)
 
 			closeVendingUI(VendingReq)
 			task.wait(0.25)
-			return true, "bought"
+			return "OK", "bought"
 		end,
-		verify = function(ok, res)
-			if not ok then
-				return false, res
-			end
+		recover = function()
+			local VendingFolder = ReplicatedStorage:FindFirstChild("SaimaiVending")
+			closeVendingUI(VendingFolder and VendingFolder:FindFirstChild("Request"))
+		end,
+		verify = function()
 			if AutoFarm_Count("RodLv1") >= 1 and AutoFarm_Count("Balt") > 0 then
-				return true
+				return true, "verified"
 			end
 			return false, "gear_not_verified"
 		end,
 	})
-	return okRetry, errRetry
+	return okRetry, errCode, errReason
 end
 
 local function AutoFarm_EnsureFishGear()
@@ -4143,16 +4485,25 @@ local function AutoFarm_HasAnyFish()
 end
 
 local function AutoFarm_SellFish()
-	if not AutoFarm_HasAnyFish() then return true end
-	if not AutoFarm_WaitReady(10) then return false end
+	if not AutoFarm_HasAnyFish() then return true, "OK", "empty" end
+	if not AutoFarm_WaitReady(10) then return false, "EXHAUSTED", "not_ready" end
 
 	local cashBefore = AutoFarm_GetCash()
-	local okSell = RetryUntil({
-		name = "SellFish",
-		interval = 0.6,
-		action = function()
+	local okSell, sellCode, sellReason = StepRunner.run({
+		name = "SELL_FISH",
+		statusText = "Selling Fish",
+		maxAttempts = 5,
+		interval = 0.65,
+		stepTimeout = 30,
+		precheck = function()
 			if not AutoFarm_HasAnyFish() then
-				return true, "empty"
+				return "DONE", "empty"
+			end
+			return "RUN"
+		end,
+		execute = function()
+			if not AutoFarm_HasAnyFish() then
+				return "OK", "empty"
 			end
 			RefreshAllCoords()
 			local standPos = getNpcStandPos(Coords.sellerModel, Coords.sellerPos)
@@ -4178,7 +4529,7 @@ local function AutoFarm_SellFish()
 			end
 
 			FarmSell_InvokeWithConfirm("sellAll", "fish")
-			local sellWait = os.clock() + 0.40
+			local sellWait = os.clock() + 0.45
 			while os.clock() < sellWait and AutoFarm_HasAnyFish() do
 				task.wait(0.05)
 			end
@@ -4190,19 +4541,18 @@ local function AutoFarm_SellFish()
 					end
 				end
 			end
-			return true, "sold"
+			return "OK", "sold"
 		end,
-		verify = function(ok, res)
-			if not ok then return false, res end
+		verify = function()
 			if not AutoFarm_HasAnyFish() then
-				return true
+				return true, "empty"
 			end
 			return false, "fish_remaining_after_sell"
 		end,
 	})
 
 	if not okSell then
-		return false
+		return false, sellCode, sellReason
 	end
 
 	AutoState.lastCashGain = math.max(0, AutoFarm_GetCash() - cashBefore)
@@ -4212,7 +4562,7 @@ local function AutoFarm_SellFish()
 	end
 	if AutoTransfer_TryOnce then
 		for _ = 1, 2 do
-			local txOk, txErr = AutoTransfer_TryOnce()
+			local txOk, txErr = AutoTransfer_TryOnce(true)
 			if txOk or txErr == "disabled" or txErr == "stopped" or txErr == "below_threshold_or_keep" or txErr == "insufficient_keep"
 				or txErr == "invalid_id_bank" or txErr == "invalid_transfer_username" or txErr == "username_mismatch" or txErr == "id_bank_mismatch"
 				or txErr == "own_account" or txErr == "ไม่พบบัญชีนี้" or txErr == "นี่คือบัญชีของคุณเอง" then
@@ -4227,7 +4577,7 @@ local function AutoFarm_SellFish()
 	elseif AutoTransfer_RequestCheck then
 		AutoTransfer_RequestCheck("post_sell")
 	end
-	return true
+	return true, "OK", "sold"
 end
 
 local COKE_PRICE = 100
@@ -4265,20 +4615,25 @@ local function AutoFarm_BuyCokeFromVending()
 		return false, "bag_full_or_no_cash"
 	end
 
-	local okBuy, resBuy = safeInvoke(VendingReq, 6, "buy", { { id = "Coke", qty = qty } }, account, receipt)
+	local okBuy, resBuy = vendingBuyCart(VendingReq, { { id = "Coke", qty = qty } }, account, receipt)
 	closeVendingUI(VendingReq)
 	task.wait(0.05)
 	return okBuy and type(resBuy) == "table" and resBuy.ok == true
 end
 
-AutoFarm_CheckAndEat = function()
+AutoFarm_CheckAndEat = function(atBridge)
 	if not (AutoState.enabled and AutoState.autoEat and running and AutoFarm_IsAlive()) then
 		return false
 	end
-	if AutoFarm_GetHunger() >= 30 then
+	local curHunger = AutoFarm_GetHunger()
+	if curHunger >= 30 then
 		return false
 	end
-	if AutoFarm_Count("Coke") <= 0 and (os.clock() - (AutoState.lastNoCashEatAt or 0)) < 15 and AutoFarm_GetCash() < COKE_PRICE then
+	local hasCoke = AutoFarm_Count("Coke") > 0
+	if atBridge and not hasCoke and curHunger >= 10 then
+		return false
+	end
+	if not hasCoke and (os.clock() - (AutoState.lastNoCashEatAt or 0)) < 15 and AutoFarm_GetCash() < COKE_PRICE then
 		return false
 	end
 
@@ -4343,197 +4698,339 @@ AutoFarm_CheckAndEat = function()
 	return true
 end
 
+local function AutoFarm_HandlePipelineResult(ok, code, reason, stepName)
+	if ok then return true end
+	if code == "CANCELLED" or code == "DEAD" or not AutoState.enabled or not running or panicTriggered then
+		return false
+	end
+	if code == "FATAL" then
+		AutoState.lastError = tostring(reason or stepName or "fatal_error")
+		NotifyUI("Auto Farm หยุดทำงาน", AutoState.lastError, 6)
+		AutoFarm_Stop("fatal")
+		return false
+	end
+	if code == "EXHAUSTED" then
+		if RejoinLobbyAndResume then
+			RejoinLobbyAndResume(stepName, reason)
+		end
+		return false
+	end
+	return false
+end
+
 local function AutoFarm_FishingTick()
 	if not AutoFarm_IsAlive() then
 		AutoFarm_HandleDeath()
 		return
 	end
-	if AutoFarm_CheckAndEat() then return end
+
+	local ch0 = LocalPlayer.Character
+	local hrp0 = ch0 and ch0:FindFirstChild("HumanoidRootPart")
+	local hum0 = ch0 and ch0:FindFirstChildOfClass("Humanoid")
+	local fz0 = Workspace:FindFirstChild("SaimaiFishingZone")
+	local inWater0 = hum0 and ((hum0:GetState() == Enum.HumanoidStateType.Swimming) or (ch0 and ch0:GetAttribute("SaimaiInWater") == true))
+	local atBridgeNow = (hrp0 and not inWater0) and hrp0.Position.Y >= 632.0 and (
+		((fz0 and fz0:IsA("BasePart")) and (not RPSet2Config or RPSet2Config.inFishingZone(hrp0.Position)))
+		or ((Vector2.new(hrp0.Position.X - 7200, hrp0.Position.Z + 125)).Magnitude <= 220 and not Workspace:FindFirstChild(LocalPlayer.Name .. "sVehicle"))
+	) or false
+
+	if AutoFarm_CheckAndEat(atBridgeNow) then return end
 	if not AutoFarm_WaitReady(15, false) or not AutoState.enabled then return end
 
-	if AutoFarm_IsFishFull() then
-		AutoState.phase = "FISH_SELL"
-		clearAntiBounceGuard()
-		if FishState.casting or FishState.inGame then
-			safeInvoke(RPSet2Request, 4, "fishStop")
-			FishState.casting = false
-			FishState.inGame = false
-			FishState.activeToken = nil
-			task.wait(0.5)
+	local lockToken = ActionLock.acquire("AutoFarmTick", 20)
+	if not lockToken then return end
+	local okTick, tickErr = pcall(function()
+		if AutoFarm_IsFishFull() then
+			AutoState.phase = "FISH_SELL"
+			AutoState.statusText = "Selling Fish"
+			clearAntiBounceGuard()
+			if FishState.casting or FishState.inGame then
+				safeInvoke(RPSet2Request, 4, "fishStop")
+				FishState.casting = false
+				FishState.inGame = false
+				FishState.activeToken = nil
+				task.wait(0.5)
+			end
+			if FishState.currentSpot then
+				FishState.lastPillarIdx = FishState.currentSpot.pillarIdx or FishState.lastPillarIdx
+				FishState.currentSpot = nil
+			end
+			local okSell, sellCode, sellReason = AutoFarm_SellFish()
+			if not AutoFarm_HandlePipelineResult(okSell, sellCode, sellReason, "SELL_FISH") then
+				return
+			end
+			return
 		end
-		if FishState.currentSpot then
-			FishState.lastPillarIdx = FishState.currentSpot.pillarIdx or FishState.lastPillarIdx
-			FishState.currentSpot = nil
-		end
-		AutoFarm_SellFish()
-		return
-	end
 
-	if FishState.casting or FishState.inGame then
+		if FishState.casting or FishState.inGame then
+			local ch = LocalPlayer.Character
+			local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
+			local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+			if hrp and hum then
+				hum:Move(Vector3.zero)
+				hrp.AssemblyLinearVelocity = Vector3.new(0, hrp.AssemblyLinearVelocity.Y, 0)
+				hrp.AssemblyAngularVelocity = Vector3.zero
+			end
+			local fz = Workspace:FindFirstChild("SaimaiFishingZone")
+			local inWater = (not hum) or (hum:GetState() == Enum.HumanoidStateType.Swimming) or (ch:GetAttribute("SaimaiInWater") == true)
+			local outOfZone = (not hrp) or (not (fz and fz:IsA("BasePart"))) or (not (RPSet2Config and RPSet2Config.inFishingZone(hrp.Position))) or inWater
+			local drifted = hrp and FishState.currentSpot and FishState.currentSpot.stand and ((hrp.Position - FishState.currentSpot.stand).Magnitude > 3.5)
+			local missingGear = (AutoFarm_Count("RodLv1") < 1)
+			if outOfZone or drifted or missingGear then
+				FishState.casting = false
+				FishState.inGame = false
+				FishState.activeToken = nil
+				return
+			end
+			if FishState.casting and (os.clock() - FishState.lastCastAt) > 15 then
+				FishState.casting = false
+				return
+			elseif FishState.inGame and (os.clock() - FishState.lastCastAt) > 18 then
+				FishState.inGame = false
+				FishState.activeToken = nil
+				return
+			end
+			AutoState.phase = "FISHING"
+			AutoState.statusText = "Fishing"
+			AutoState.currentStep = "FISHING"
+			AutoState.travelInfo = "กำลังตกปลา..."
+			task.wait(0.1)
+			return
+		end
+
 		local ch = LocalPlayer.Character
 		local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
 		local hum = ch and ch:FindFirstChildOfClass("Humanoid")
-		if hrp and hum then
-			hum:Move(Vector3.zero)
-			hrp.AssemblyLinearVelocity = Vector3.new(0, hrp.AssemblyLinearVelocity.Y, 0)
-			hrp.AssemblyAngularVelocity = Vector3.zero
-		end
+		if not (hrp and hum) then return end
+
 		local fz = Workspace:FindFirstChild("SaimaiFishingZone")
-		local inWater = (not hum) or (hum:GetState() == Enum.HumanoidStateType.Swimming) or (ch:GetAttribute("SaimaiInWater") == true)
-		local outOfZone = (not hrp) or (not (fz and fz:IsA("BasePart"))) or (not (RPSet2Config and RPSet2Config.inFishingZone(hrp.Position))) or inWater
-		local drifted = hrp and FishState.currentSpot and FishState.currentSpot.stand and ((hrp.Position - FishState.currentSpot.stand).Magnitude > 3.5)
-		local missingGear = (AutoFarm_Count("RodLv1") < 1)
-		if outOfZone or drifted or missingGear then
-			FishState.casting = false
-			FishState.inGame = false
-			FishState.activeToken = nil
-			return
-		end
-		if FishState.casting and (os.clock() - FishState.lastCastAt) > 15 then
-			FishState.casting = false
-			return
-		elseif FishState.inGame and (os.clock() - FishState.lastCastAt) > 18 then
-			FishState.inGame = false
-			FishState.activeToken = nil
-			return
-		end
-		task.wait(0.1)
-		return
-	end
+		local inWater = (hum:GetState() == Enum.HumanoidStateType.Swimming) or (ch:GetAttribute("SaimaiInWater") == true)
+		local alreadyInFishZone = (fz and fz:IsA("BasePart")) and (not RPSet2Config or RPSet2Config.inFishingZone(hrp.Position)) and (not inWater) and hrp.Position.Y >= 632.0
+		local alreadyNearFishBridge = (not inWater) and hrp.Position.Y >= 632.0
+			and (Vector2.new(hrp.Position.X - 7200, hrp.Position.Z + 125)).Magnitude <= 220
+			and not Workspace:FindFirstChild(LocalPlayer.Name .. "sVehicle")
 
-	local ch = LocalPlayer.Character
-	local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
-	local hum = ch and ch:FindFirstChildOfClass("Humanoid")
-	if not (hrp and hum) then return end
-
-	local fz = Workspace:FindFirstChild("SaimaiFishingZone")
-	local inWater = (hum:GetState() == Enum.HumanoidStateType.Swimming) or (ch:GetAttribute("SaimaiInWater") == true)
-	local alreadyInFishZone = (fz and fz:IsA("BasePart")) and (not RPSet2Config or RPSet2Config.inFishingZone(hrp.Position)) and (not inWater) and hrp.Position.Y >= 632.0
-	local alreadyNearFishBridge = (not inWater) and hrp.Position.Y >= 632.0
-		and (Vector2.new(hrp.Position.X - 7200, hrp.Position.Z + 125)).Magnitude <= 220
-		and not Workspace:FindFirstChild(LocalPlayer.Name .. "sVehicle")
-
-	local atBridge = alreadyInFishZone or alreadyNearFishBridge
-	local okGear, gearErr = AutoFarm_TopUpSupplies(atBridge and 1 or 15, not atBridge)
-	if not okGear then
-		AutoState.lastError = tostring(gearErr)
-		task.wait(0.45)
-		return
-	end
-	if not (AutoState.enabled and running) then return end
-
-	ch = LocalPlayer.Character
-	hrp = ch and ch:FindFirstChild("HumanoidRootPart")
-	hum = ch and ch:FindFirstChildOfClass("Humanoid")
-	if not (hrp and hum) then return end
-	fz = Workspace:FindFirstChild("SaimaiFishingZone")
-	inWater = (hum:GetState() == Enum.HumanoidStateType.Swimming) or (ch:GetAttribute("SaimaiInWater") == true)
-	alreadyInFishZone = (fz and fz:IsA("BasePart")) and (not RPSet2Config or RPSet2Config.inFishingZone(hrp.Position)) and (not inWater) and hrp.Position.Y >= 632.0
-	alreadyNearFishBridge = (not inWater) and hrp.Position.Y >= 632.0
-		and (Vector2.new(hrp.Position.X - 7200, hrp.Position.Z + 125)).Magnitude <= 220
-		and not Workspace:FindFirstChild(LocalPlayer.Name .. "sVehicle")
-
-	if not alreadyInFishZone and not alreadyNearFishBridge then
-		-- Step 1: Check existing vehicle or spawn fastest car directly (no SafeZone hub detour)
-		local vehName = LocalPlayer.Name .. "sVehicle"
-		local veh = Workspace:FindFirstChild(vehName)
-		local forceRespawn = false
-		if veh and isVehicleInWater(veh) then
-			AutoState.travelInfo = "พบรถตกน้ำ กำลังไปพาวรถใหม่..."
-			if hum.SeatPart then
-				hum.Sit = false
-				task.wait(0.15)
-			end
-			veh = nil
-			forceRespawn = true
-		end
-		if not veh then
-			AutoState.phase = "PREP_CAR"
-			AutoState.travelInfo = "กำลังเช็ครถใน Garage & Impound..."
-			veh = findAndSpawnFastestVehicle(forceRespawn)
-		end
-
-		if not veh then
-			AutoState.lastError = "ไม่พบรถที่พาวได้ (Garage/Impound)"
-			task.wait(1.5)
-			return
-		end
-
-		-- Step 3: Check car health (<15% -> repair) and fuel (<20% -> refuel >= 80%)
-		if not ensureVehicleReady(veh) then
-			task.wait(1.5)
+		local atBridge = alreadyInFishZone or alreadyNearFishBridge
+		local okGear, gearCode, gearReason = AutoFarm_TopUpSupplies(atBridge and 1 or 15, not atBridge)
+		if not AutoFarm_HandlePipelineResult(okGear, gearCode, gearReason, "BUY_GEAR") then
 			return
 		end
 		if not (AutoState.enabled and running) then return end
 
-		-- Step 4: Enter car, lock car, Mark GPS & drive to Store near Fishing Zone
-		AutoState.phase = "DRIVE_TO_FISH"
-		local seat = enterAndLockVehicle(veh)
-		if not seat then
-			AutoState.lastError = "ขึ้นรถไม่สำเร็จ"
-			task.wait(1.0)
-			return
-		end
+		ch = LocalPlayer.Character
+		hrp = ch and ch:FindFirstChild("HumanoidRootPart")
+		hum = ch and ch:FindFirstChildOfClass("Humanoid")
+		if not (hrp and hum) then return end
+		fz = Workspace:FindFirstChild("SaimaiFishingZone")
+		inWater = (hum:GetState() == Enum.HumanoidStateType.Swimming) or (ch:GetAttribute("SaimaiInWater") == true)
+		alreadyInFishZone = (fz and fz:IsA("BasePart")) and (not RPSet2Config or RPSet2Config.inFishingZone(hrp.Position)) and (not inWater) and hrp.Position.Y >= 632.0
+		alreadyNearFishBridge = (not inWater) and hrp.Position.Y >= 632.0
+			and (Vector2.new(hrp.Position.X - 7200, hrp.Position.Z + 125)).Magnitude <= 220
+			and not Workspace:FindFirstChild(LocalPlayer.Name .. "sVehicle")
 
-		local fzCenter = (fz and fz:IsA("BasePart")) and fz.Position or Vector3.new(7267, 634, -112)
-		local storeModel = findNearestSpawnerByPrefix("Store", fzCenter, 300)
-		local storePos = storeModel and (storeModel:FindFirstChild("InteractionPart") and storeModel.InteractionPart.Position or storeModel:GetPivot().Position) or FISH_STORE_POS
+		if not alreadyInFishZone and not alreadyNearFishBridge then
+			local vehName = LocalPlayer.Name .. "sVehicle"
+			local fzCenter = (fz and fz:IsA("BasePart")) and fz.Position or Vector3.new(7267, 634, -112)
+			local storeModel = findNearestSpawnerByPrefix("Store", fzCenter, 300)
+			local storePos = storeModel and (storeModel:FindFirstChild("InteractionPart") and storeModel.InteractionPart.Position or storeModel:GetPivot().Position) or FISH_STORE_POS
 
-		local carStored = false
-		for driveAttempt = 1, 4 do
-			if not (AutoState.enabled and running and AutoFarm_IsAlive()) then return end
-			local curVeh = Workspace:FindFirstChild(vehName)
-			if not curVeh then
-				carStored = true
-				break
-			end
-			if isVehicleInWater(curVeh) then
-				AutoState.travelInfo = "รถตกน้ำ! กำลังกลับไปพาวรถใหม่..."
-				local curCh = LocalPlayer.Character
-				local curHum = curCh and curCh:FindFirstChildOfClass("Humanoid")
-				if curHum and curHum.SeatPart then curHum.Sit = false end
-				task.wait(0.4)
+			-- Stage 2: Spawn & verify vehicle (with Scripts & not in water)
+			local okPrep, prepCode, prepReason = StepRunner.run({
+				name = "PREP_CAR",
+				statusText = "Spawning Car",
+				maxAttempts = 5,
+				interval = 0.8,
+				stepTimeout = 45,
+				precheck = function()
+					local ex = Workspace:FindFirstChild(vehName)
+					if ex and ex:FindFirstChild("Scripts") and ex:FindFirstChildWhichIsA("VehicleSeat", true) and not isVehicleInWater(ex) then
+						return "DONE", "existing"
+					end
+					return "RUN"
+				end,
+				execute = function()
+					AutoState.phase = "PREP_CAR"
+					AutoState.travelInfo = "กำลังเช็ครถใน Garage & Impound..."
+					local existing = Workspace:FindFirstChild(vehName)
+					local forceRespawn = existing ~= nil and isVehicleInWater(existing)
+					if forceRespawn and hum.SeatPart then
+						hum.Sit = false
+						task.wait(0.15)
+					end
+					local v, reason = findAndSpawnFastestVehicleOnce(forceRespawn)
+					if v and v.Parent then
+						return "OK", "spawned"
+					end
+					if reason == "no_owned_cars" then
+						return "FATAL", "ไม่พบรถที่ครอบครอง (Garage/Impound)"
+					end
+					return false, tostring(reason or "spawn_failed")
+				end,
+				verify = function()
+					local cur = Workspace:FindFirstChild(vehName)
+					if cur and cur.Parent and cur:FindFirstChild("Scripts") and cur:FindFirstChildWhichIsA("VehicleSeat", true) and not isVehicleInWater(cur) then
+						return true, "verified"
+					end
+					return false, "vehicle_not_ready"
+				end,
+			})
+			if not AutoFarm_HandlePipelineResult(okPrep, prepCode, prepReason, "PREP_CAR") then
 				return
 			end
-			local curSeat = enterAndLockVehicle(curVeh)
-			if not curSeat then
-				AutoState.lastError = "ขึ้นรถไม่สำเร็จ กำลังลองใหม่..."
-				task.wait(0.5)
-			else
-				local okDrive, driveReason = driveVehicleWithGpsTo(curVeh, curSeat, storePos, 9.5, storeModel)
-				if not (AutoState.enabled and running) then return end
-				if not okDrive and driveReason == "IN_WATER" then
-					AutoState.travelInfo = "รถตกน้ำ! กำลังกลับไปพาวรถใหม่..."
+
+			-- Stage 3: Health & Fuel Gate
+			local okReady, readyCode, readyReason = StepRunner.run({
+				name = "READY_CAR",
+				statusText = "Checking Car",
+				maxAttempts = 5,
+				interval = 0.7,
+				stepTimeout = 50,
+				precheck = function()
+					local cur = Workspace:FindFirstChild(vehName)
+					if cur and getVehicleHealthPct(cur, FishState.cachedCarEngPct) >= 15 and getVehicleFuelPct(cur, FishState.cachedCarFuelPct) >= 20 then
+						return "DONE", "car_ready"
+					end
+					return "RUN"
+				end,
+				execute = function()
+					local cur = Workspace:FindFirstChild(vehName)
+					if not cur then return false, "vehicle_missing" end
+					if not ensureVehicleReady(cur) then
+						if AutoState.lastError:find("เงิน", 1, true) or AutoState.lastError == "insufficient_cash" then
+							return "FATAL", AutoState.lastError
+						end
+						return false, AutoState.lastError ~= "" and AutoState.lastError or "car_prep_failed"
+					end
+					return "OK", "ready"
+				end,
+				verify = function()
+					local cur = Workspace:FindFirstChild(vehName)
+					if not (cur and cur.Parent) then return false, "vehicle_missing" end
+					if isVehicleInWater(cur) then return false, "vehicle_in_water" end
+					if getVehicleHealthPct(cur, FishState.cachedCarEngPct) < 15 then return false, "car_low_hp" end
+					if getVehicleFuelPct(cur, FishState.cachedCarFuelPct) < 20 then return false, "car_low_fuel" end
+					return true, "verified"
+				end,
+			})
+			if not AutoFarm_HandlePipelineResult(okReady, readyCode, readyReason, "READY_CAR") then
+				return
+			end
+
+			-- Stage 4-6: Enter/Lock + Drive to Store + Store & Verify Absent
+			AutoState.phase = "DRIVE_TO_FISH"
+			local okDriveStore, dsCode, dsReason = StepRunner.run({
+				name = "DRIVE_AND_STORE",
+				statusText = "Go to Fishing (Car)",
+				maxAttempts = 5,
+				interval = 0.5,
+				stepTimeout = 75,
+				precheck = function()
+					if not Workspace:FindFirstChild(vehName) then
+						return "DONE", "already_stored"
+					end
+					return "RUN"
+				end,
+				execute = function()
+					local curVeh = Workspace:FindFirstChild(vehName)
+					if not curVeh then return "OK", "already_stored" end
+					if isVehicleInWater(curVeh) then
+						return false, "IN_WATER"
+					end
+					local curSeat = enterAndLockVehicle(curVeh)
+					if not curSeat then
+						return false, "enter_or_lock_failed"
+					end
+					storeModel = storeModel and storeModel.Parent and storeModel or findNearestSpawnerByPrefix("Store", fzCenter, 300)
+					storePos = storeModel and (storeModel:FindFirstChild("InteractionPart") and storeModel.InteractionPart.Position or storeModel:GetPivot().Position) or FISH_STORE_POS
+
+					local okDrive, driveReason = driveVehicleWithGpsTo(curVeh, curSeat, storePos, 9.5, storeModel)
+					if not (AutoState.enabled and running) then return false, "stopped" end
+					if not okDrive and driveReason == "IN_WATER" then
+						return false, "IN_WATER"
+					end
+					if not Workspace:FindFirstChild(vehName) or (okDrive and driveReason == "STORED") then
+						return "OK", "stored"
+					end
+					local nearStoreNow = curSeat and curSeat.Parent and ((Vector2.new(curSeat.Position.X - storePos.X, curSeat.Position.Z - storePos.Z)).Magnitude <= 65)
+					if okDrive or nearStoreNow then
+						AutoState.travelInfo = "กำลังเก็บรถเข้าการาจ..."
+						local okStore, storeReason = storeVehicleAtNearestStore(storeModel, curVeh, curSeat, storePos)
+						if okStore or not Workspace:FindFirstChild(vehName) then
+							return "OK", "stored"
+						end
+						return false, tostring(storeReason or "store_failed")
+					end
+					return false, tostring(driveReason or "drive_failed")
+				end,
+				recover = function(_, reason)
 					local curCh = LocalPlayer.Character
 					local curHum = curCh and curCh:FindFirstChildOfClass("Humanoid")
-					if curHum and curHum.SeatPart then curHum.Sit = false end
-					task.wait(0.4)
-					return
-				end
-				if (okDrive and driveReason == "STORED") or not Workspace:FindFirstChild(vehName) then
-					carStored = true
-					break
-				end
-				local nearStoreNow = curSeat and curSeat.Parent and ((Vector2.new(curSeat.Position.X - storePos.X, curSeat.Position.Z - storePos.Z)).Magnitude <= 65)
-				if okDrive or nearStoreNow then
-					AutoState.travelInfo = "กำลังเก็บรถเข้าการาจ..."
-					local okStore, storeReason = storeVehicleAtNearestStore(storeModel, curVeh, curSeat, storePos)
-					if okStore or not Workspace:FindFirstChild(vehName) then
-						carStored = true
-						break
+					if curHum and curHum.SeatPart then
+						curHum.Sit = false
+						task.wait(0.2)
 					end
-					if storeReason == "IN_WATER" then
-						AutoState.travelInfo = "รถตกน้ำระหว่างเก็บรถ! กำลังกลับไปพาวรถใหม่..."
-						task.wait(0.4)
-						return
+					if reason == "IN_WATER" then
+						findAndSpawnFastestVehicleOnce(true)
 					end
-				end
-				AutoState.travelInfo = string.format("ขับ/เก็บรถไม่สำเร็จ กำลังลองใหม่ (%d/4)...", driveAttempt)
-				task.wait(0.35)
+				end,
+				verify = function()
+					local curHum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+					if not Workspace:FindFirstChild(vehName) and (not curHum or curHum.SeatPart == nil) then
+						return true, "stored"
+					end
+					return false, "vehicle_still_spawned"
+				end,
+			})
+			if not AutoFarm_HandlePipelineResult(okDriveStore, dsCode, dsReason, "DRIVE_AND_STORE") then
+				return
 			end
-		end
-		if not carStored and Workspace:FindFirstChild(vehName) then
-			return
+
+			-- Stage 7: Strict Walk+Sprint ONLY to uncrowded Bridge spot (NO SafeTP cheat!)
+			AutoState.phase = "WALK_TO_FISH"
+			local okWalk, walkCode, walkReason = StepRunner.run({
+				name = "WALK_TO_BRIDGE",
+				statusText = "Walking to Bridge",
+				maxAttempts = 5,
+				interval = 0.45,
+				stepTimeout = 35,
+				execute = function()
+					local wCh = LocalPlayer.Character
+					local wHrp = wCh and wCh:FindFirstChild("HumanoidRootPart")
+					if not wHrp then return false, "no_hrp" end
+					local standPos, waterPos = pickNearestUncrowdedBridgeSpot(wHrp.Position)
+					FishState.currentSpot = { stand = standPos, water = waterPos }
+					local walked = walkAndSprintTo(standPos, 2.5)
+					if walked then return "OK", "arrived" end
+					return false, "walk_blocked"
+				end,
+				recover = function()
+					FishState.currentSpot = nil
+				end,
+				verify = function()
+					local wCh = LocalPlayer.Character
+					local wHrp = wCh and wCh:FindFirstChild("HumanoidRootPart")
+					local wHum = wCh and wCh:FindFirstChildOfClass("Humanoid")
+					local spot = FishState.currentSpot
+					if not (wHrp and wHum and spot and spot.stand) then
+						return false, "missing_spot"
+					end
+					local inW = (wHum:GetState() == Enum.HumanoidStateType.Swimming) or (wCh:GetAttribute("SaimaiInWater") == true)
+					if inW or wHrp.Position.Y < 632.0 then
+						return false, "not_on_bridge"
+					end
+					local dXZ = (Vector2.new(wHrp.Position.X - spot.stand.X, wHrp.Position.Z - spot.stand.Z)).Magnitude
+					if dXZ > 3.5 then
+						return false, string.format("too_far_%.1f", dXZ)
+					end
+					if RPSet2Config and not RPSet2Config.inFishingZone(wHrp.Position) then
+						return false, "outside_fishing_zone"
+					end
+					return true, "arrived"
+				end,
+			})
+			if not AutoFarm_HandlePipelineResult(okWalk, walkCode, walkReason, "WALK_TO_BRIDGE") then
+				return
+			end
 		end
 
 		ch = LocalPlayer.Character
@@ -4541,86 +5038,85 @@ local function AutoFarm_FishingTick()
 		hum = ch and ch:FindFirstChildOfClass("Humanoid")
 		if not (hrp and hum) then return end
 
-		AutoState.phase = "WALK_TO_FISH"
-		local reachedSpot = false
-		for wTry = 1, 3 do
-			if not (AutoState.enabled and running and AutoFarm_IsAlive()) then return end
-			local standPos, waterPos = pickNearestUncrowdedBridgeSpot(hrp.Position)
-			FishState.currentSpot = { stand = standPos, water = waterPos }
-			if walkAndSprintTo(standPos, 2.5) then
-				reachedSpot = true
-				break
-			end
-			ch = LocalPlayer.Character
-			hrp = ch and ch:FindFirstChild("HumanoidRootPart")
-			if not hrp then return end
-			if (Vector2.new(hrp.Position.X - standPos.X, hrp.Position.Z - standPos.Z)).Magnitude <= 3.5 then
-				reachedSpot = true
-				break
+		if (not FishState.currentSpot or not FishState.currentSpot.stand) or isSpotCrowded(hrp.Position, 4.5) then
+			local okRepick, repickCode, repickReason = StepRunner.run({
+				name = "WALK_TO_BRIDGE",
+				statusText = "Walking to Spot",
+				maxAttempts = 5,
+				interval = 0.4,
+				stepTimeout = 35,
+				execute = function()
+					local sPos, wPos = pickNearestUncrowdedBridgeSpot(hrp.Position)
+					FishState.currentSpot = { stand = sPos, water = wPos }
+					if (Vector2.new(hrp.Position.X - sPos.X, hrp.Position.Z - sPos.Z)).Magnitude <= 3.0 then
+						return "OK", "already_here"
+					end
+					if walkAndSprintTo(sPos, 2.5) then
+						return "OK", "arrived"
+					end
+					return false, "walk_blocked"
+				end,
+				verify = function()
+					local rHrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+					local spot = FishState.currentSpot
+					if not (rHrp and spot and spot.stand) then return false, "missing_spot" end
+					if (Vector2.new(rHrp.Position.X - spot.stand.X, rHrp.Position.Z - spot.stand.Z)).Magnitude <= 3.5 then
+						return true, "arrived"
+					end
+					return false, "spot_not_reached"
+				end,
+			})
+			if not AutoFarm_HandlePipelineResult(okRepick, repickCode, repickReason, "WALK_TO_BRIDGE") then
+				return
 			end
 		end
-		if not reachedSpot and FishState.currentSpot and FishState.currentSpot.stand and AutoState.enabled and running and AutoFarm_IsAlive() then
-			SafeTP(FishState.currentSpot.stand, { requireEnabled = true, arriveRadius = 2.5 })
+
+		local standPos = FishState.currentSpot.stand
+		local waterPos = FishState.currentSpot.water
+
+		local lookTarget = Vector3.new(waterPos.X, hrp.Position.Y, waterPos.Z)
+		local dir = lookTarget - hrp.Position
+		if dir.Magnitude > 0.1 and hrp.CFrame.LookVector:Dot(dir.Unit) < 0.95 then
+			hrp.CFrame = CFrame.lookAt(hrp.Position, hrp.Position + dir.Unit)
+			hum:Move(Vector3.zero)
 		end
-		if not (AutoState.enabled and running) then return end
-	end
 
-	ch = LocalPlayer.Character
-	hrp = ch and ch:FindFirstChild("HumanoidRootPart")
-	hum = ch and ch:FindFirstChildOfClass("Humanoid")
-	if not (hrp and hum) then return end
-
-	if (not FishState.currentSpot or not FishState.currentSpot.stand) or isSpotCrowded(hrp.Position, 4.5) then
-		local sPos, wPos = pickNearestUncrowdedBridgeSpot(hrp.Position)
-		FishState.currentSpot = { stand = sPos, water = wPos }
-		if (Vector2.new(hrp.Position.X - sPos.X, hrp.Position.Z - sPos.Z)).Magnitude > 3.0 then
-			AutoState.phase = "WALK_TO_FISH"
-			local walked = walkAndSprintTo(sPos, 2.5)
-			if not walked and AutoState.enabled and running and AutoFarm_IsAlive() then
-				hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
-				if hrp and (Vector2.new(hrp.Position.X - sPos.X, hrp.Position.Z - sPos.Z)).Magnitude > 3.5 then
-					SafeTP(sPos, { requireEnabled = true, arriveRadius = 2.5 })
+		if ch:GetAttribute("SaimaiRagdoll") ~= true and (os.clock() - FishState.lastCastAt) > 0.45 and (os.clock() - FishState.lastCatchAt) > 0.12 then
+			AutoState.phase = "FISHING"
+			AutoState.statusText = "Fishing"
+			AutoState.currentStep = "FISHING"
+			AutoState.travelInfo = "กำลังตกปลา..."
+			FishState.lastCastAt = os.clock()
+			local okCast, res = safeInvoke(RPSet2Request, 6, "fishCast")
+			if okCast and type(res) == "table" and res.ok then
+				FishState.casting = true
+				AutoState.lastError = ""
+				AutoState.lastProgressAt = os.clock()
+			elseif type(res) == "table" and res.msg then
+				AutoState.lastError = tostring(res.msg)
+				local m = tostring(res.msg)
+				if m:find("ริมน้ำ", 1, true) or m:find("ศาลาริมน้ำ", 1, true) then
+					local sPos, wPos = pickNearestUncrowdedBridgeSpot(hrp.Position)
+					FishState.currentSpot = { stand = sPos, water = wPos }
+					walkAndSprintTo(sPos, 2.5)
+				elseif m:find("เดินมาจุดตกปลา", 1, true) then
+					hum:Move(Vector3.new(1, 0, 0))
+					task.wait(0.12)
+					hum:Move(Vector3.zero)
+					task.wait(0.2)
+				else
+					task.wait(0.15)
 				end
 			end
-			if not (AutoState.enabled and running) then return end
 		end
-	end
-	local standPos = FishState.currentSpot.stand
-	local waterPos = FishState.currentSpot.water
+		task.wait(0.05)
+	end)
 
-	local lookTarget = Vector3.new(waterPos.X, hrp.Position.Y, waterPos.Z)
-	local dir = lookTarget - hrp.Position
-	if dir.Magnitude > 0.1 and hrp.CFrame.LookVector:Dot(dir.Unit) < 0.95 then
-		hrp.CFrame = CFrame.lookAt(hrp.Position, hrp.Position + dir.Unit)
-		hum:Move(Vector3.zero)
+	ActionLock.release(lockToken)
+	DrainSafeGapTasks()
+	if not okTick then
+		AutoState.lastError = tostring(tickErr)
 	end
-
-	if ch:GetAttribute("SaimaiRagdoll") ~= true and (os.clock() - FishState.lastCastAt) > 0.45 and (os.clock() - FishState.lastCatchAt) > 0.12 then
-		AutoState.phase = "FISHING"
-		AutoState.travelInfo = "กำลังตกปลา..."
-		FishState.lastCastAt = os.clock()
-		local okCast, res = safeInvoke(RPSet2Request, 6, "fishCast")
-		if okCast and type(res) == "table" and res.ok then
-			FishState.casting = true
-			AutoState.lastError = ""
-		elseif type(res) == "table" and res.msg then
-			AutoState.lastError = tostring(res.msg)
-			local m = tostring(res.msg)
-			if m:find("ริมน้ำ", 1, true) or m:find("ศาลาริมน้ำ", 1, true) then
-				local sPos, wPos = pickNearestUncrowdedBridgeSpot(hrp.Position)
-				FishState.currentSpot = { stand = sPos, water = wPos }
-				walkAndSprintTo(sPos, 2.5)
-			elseif m:find("เดินมาจุดตกปลา", 1, true) then
-				hum:Move(Vector3.new(1, 0, 0))
-				task.wait(0.12)
-				hum:Move(Vector3.zero)
-				task.wait(0.2)
-			else
-				task.wait(0.15)
-			end
-		end
-	end
-	task.wait(0.05)
 end
 
 if RPSet2Push then
@@ -4791,9 +5287,28 @@ local function AutoTransfer_LookupAndVerify(bankReq, acct, expectedName)
 	return lk, nil
 end
 
-AutoTransfer_TryOnce = function()
+local rewardDeferred = false
+local transferDeferred = false
+
+DrainSafeGapTasks = function()
+	if not running or panicTriggered or ActionLock.isBusy() then return end
+	if rewardDeferred and AutoRewards_IsEnabled and AutoRewards_IsEnabled() then
+		rewardDeferred = false
+		task.spawn(AutoRewards_TryOnce)
+	end
+	if transferDeferred and AutoTransfer_TryOnce then
+		transferDeferred = false
+		task.spawn(AutoTransfer_TryOnce, false)
+	end
+end
+
+AutoTransfer_TryOnce = function(allowDuringLock)
 	if not running then
 		return false, "stopped"
+	end
+	if not allowDuringLock and ActionLock.isBusy() then
+		transferDeferred = true
+		return false, "deferred"
 	end
 	local tCfg, cfgErr = AutoTransfer_GetConfig()
 	if not tCfg then
@@ -4907,7 +5422,7 @@ local function AutoRewards_Notify(msg)
 	NotifyUI("Auto Reward", msg)
 end
 
-local function AutoRewards_IsEnabled()
+AutoRewards_IsEnabled = function()
 	local cfg = _duckEnv and _duckEnv.DuckX_CONFIG
 	if type(cfg) == "table" then
 		if cfg.Auto_Reward ~= nil then
@@ -4920,10 +5435,14 @@ local function AutoRewards_IsEnabled()
 	return true
 end
 
-local function AutoRewards_TryOnce()
+AutoRewards_TryOnce = function()
 	if not running or panicTriggered then return false, "stopped" end
 	if not AutoRewards_IsEnabled() then
 		return false, "disabled"
+	end
+	if ActionLock.isBusy() then
+		rewardDeferred = true
+		return false, "deferred"
 	end
 	if rewardClaimBusy then
 		rewardRetryPending = true
@@ -5171,7 +5690,7 @@ if Window and Window.CreateTab then
 
 	GeneralTab:CreateSection({ name = "Auto Farm (Fishing)" })
 
-	GeneralTab:CreateToggle({
+	local AutoFarmToggle = GeneralTab:CreateToggle({
 		name = "Auto Farm",
 		value = false,
 		flag = "AutoFarmEnabled",
@@ -5183,6 +5702,61 @@ if Window and Window.CreateTab then
 			end
 		end,
 	})
+
+	local function formatFarmClock(totalSec)
+		local s = math.max(0, math.floor(tonumber(totalSec) or 0))
+		local hrs = math.floor(s / 3600)
+		local mins = math.floor((s % 3600) / 60)
+		local secs = s % 60
+		if hrs > 0 then
+			return string.format("%02d:%02d:%02d", hrs, mins, secs)
+		end
+		return string.format("%02d:%02d", mins, secs)
+	end
+
+	local StatusDisplay = GeneralTab.CreateText and GeneralTab:CreateText({
+		name = "Farm Status",
+		icon = "lucide:activity",
+		text = "Status : Idle\nTime : 00:00\nCycles : 0 | Retry : 0/5",
+	}) or nil
+
+	if StatusDisplay then
+		local lastStatusStr = ""
+		task.spawn(function()
+			while running do
+				local elapsed = AutoState.sessionBaseElapsed or 0
+				if AutoState.enabled and AutoState.sessionStartedAt > 0 then
+					elapsed = elapsed + math.max(0, os.clock() - AutoState.sessionStartedAt)
+				end
+				local statusStr = AutoState.statusText ~= "" and AutoState.statusText or AutoState.phase
+				if AutoState.travelInfo ~= "" and AutoState.enabled then
+					statusStr = statusStr .. " (" .. AutoState.travelInfo .. ")"
+				end
+				local lines = {
+					"Status : " .. tostring(statusStr),
+					"Time : " .. formatFarmClock(elapsed) .. "  |  Cycles : " .. tostring(AutoState.cycles or 0),
+					string.format("Step : %s  |  Retry : %d/%d", tostring(AutoState.currentStep or "IDLE"), tonumber(AutoState.stepRetry) or 0, tonumber(AutoState.stepMaxRetries) or 5),
+				}
+				if AutoState.lastError ~= "" then
+					table.insert(lines, "Error : " .. tostring(AutoState.lastError))
+				end
+				local rendered = table.concat(lines, "\n")
+				if rendered ~= lastStatusStr then
+					lastStatusStr = rendered
+					pcall(function()
+						StatusDisplay:Set(rendered)
+					end)
+				end
+				task.wait(0.4)
+			end
+		end)
+	end
+
+	getgenv()._DuckXSetFarmToggle = function(val)
+		if AutoFarmToggle and AutoFarmToggle.Set then
+			pcall(function() AutoFarmToggle:Set(val == true) end)
+		end
+	end
 
 	local cachedCash = AutoFarm_GetCash()
 	local cachedBank = 0
@@ -5350,18 +5924,23 @@ task.spawn(function()
 				releaseAllBackgroundInputs()
 				task.wait(0.6)
 			else
+				local stallLimit = (AutoState.phase == "FISHING") and 35 or 90
 				if AutoState.phase ~= lastWatchPhase or FishState.inGame or (os.clock() - FishState.lastCatchAt) < 25 then
 					lastWatchPhase = AutoState.phase
 					phaseSince = os.clock()
 					AutoState.lastProgressAt = os.clock()
-				elseif (os.clock() - phaseSince) > 120 and (os.clock() - (AutoState.lastProgressAt or 0)) > 120 then
-					-- Mobile/PC anti-stall watchdog: recover cleanly if a phase ever stalls > 120s
+				elseif (os.clock() - phaseSince) > stallLimit and (os.clock() - (AutoState.lastProgressAt or 0)) > stallLimit then
+					-- Mobile/PC anti-stall watchdog: recover cleanly without waiting 120s
 					FishState.casting = false
 					FishState.inGame = false
 					FishState.activeToken = nil
+					if AutoState.phase == "FISHING" then
+						FishState.currentSpot = nil
+					end
 					AutoState.isEating = false
 					AutoState.isGliding = false
 					AutoState.lastError = "รีเซ็ตระบบอัตโนมัติ (Watchdog)"
+					ActionLock.forceClear()
 					releaseAllBackgroundInputs()
 					phaseSince = os.clock()
 					AutoState.lastProgressAt = os.clock()
@@ -5588,6 +6167,66 @@ local function Emergency_RealmShift()
 		end)
 		task.wait(2.5)
 	end
+end
+
+RejoinLobbyAndResume = function(stepName, reason)
+	if rejoinInProgress or panicTriggered then return end
+	rejoinInProgress = true
+	running = false
+	local elapsed = AutoState.sessionBaseElapsed or 0
+	if AutoState.sessionStartedAt > 0 then
+		elapsed = elapsed + math.max(0, os.clock() - AutoState.sessionStartedAt)
+	end
+	AutoState.enabled = false
+	AutoState.autoEat = false
+	AutoState.fastRecovery = false
+	AutoState.isGliding = false
+	AutoState.phase = "REJOIN"
+	AutoState.statusText = "Rejoining Lobby..."
+	AutoState.travelInfo = "กำลังกลับ Lobby เพื่อรีจอยเข้าห้องใหม่..."
+	AutoState.lastError = string.format("Rejoin [%s]: %s", tostring(stepName or "?"), tostring(reason or "retry_exhausted"))
+
+	DuckX_SaveFarmResumeState({
+		resumeFarm = true,
+		reason = AutoState.lastError,
+		cycles = AutoState.cycles or 0,
+		sessionElapsed = elapsed,
+	})
+	NotifyUI("Rejoin Lobby", "ขั้นตอน " .. tostring(stepName) .. " ล้มเหลวครบ 5 ครั้ง กำลังกลับ Lobby...", 5)
+
+	pcall(function() RunService:UnbindFromRenderStep("DuckX_Walk") end)
+	pcall(function() RunService:UnbindFromRenderStep("DuckX_TPFallGuard") end)
+	pcall(releaseAllBackgroundInputs)
+	pcall(clearVehicleNoclip)
+	pcall(clearAntiBounceGuard)
+	pcall(setBridgePillarsCollide, true)
+	ActionLock.forceClear()
+	FishState.casting = false
+	FishState.inGame = false
+	FishState.activeToken = nil
+
+	if RPSet2Request then
+		task.spawn(function()
+			pcall(function() RPSet2Request:InvokeServer("fishStop") end)
+		end)
+	end
+
+	task.spawn(function()
+		local qtp = (type(queue_on_teleport) == "function" and queue_on_teleport)
+			or (type(syn) == "table" and type(syn.queue_on_teleport) == "function" and syn.queue_on_teleport)
+		if qtp and type(readfile) == "function" and type(isfile) == "function" and isfile("Saimai Town.luau") then
+			local okR, src = pcall(readfile, "Saimai Town.luau")
+			if okR and type(src) == "string" and src ~= "" then
+				pcall(qtp, src)
+			end
+		end
+		for _ = 1, 5 do
+			pcall(function()
+				TeleportService:Teleport(LOBBY_PLACE_ID, LocalPlayer)
+			end)
+			task.wait(2.5)
+		end
+	end)
 end
 
 local function Emergency_Trigger(player, reason)
@@ -5851,6 +6490,10 @@ local function AutoAvatar_Run(force)
 		return false, "no_character"
 	end
 
+	local avatarLock = ActionLock.acquire("AutoAvatar", 25)
+	if not avatarLock then
+		return false, "action_locked"
+	end
 	autoAvatarRunning = true
 	local returnPos = hrp.Position
 	local initCam = workspace.CurrentCamera
@@ -5915,6 +6558,7 @@ local function AutoAvatar_Run(force)
 				SafeTP(returnPos, { requireEnabled = false })
 			end
 			autoAvatarRunning = false
+			ActionLock.release(avatarLock)
 			return false, "insufficient_cash"
 		end
 	end
@@ -6024,6 +6668,7 @@ local function AutoAvatar_Run(force)
 	end
 	restoreAvatarCamera()
 	autoAvatarRunning = false
+	ActionLock.release(avatarLock)
 
 	if not okAll then
 		return false, tostring(outErr)
@@ -6050,7 +6695,7 @@ AutoAvatar_ShouldWaitOrRun = function()
 end
 
 table.insert(connections, LocalPlayer:GetAttributeChangedSignal("Cash"):Connect(function()
-	if not running or panicTriggered or autoAvatarRunning or AutoState.enabled then return end
+	if not running or panicTriggered or autoAvatarRunning or AutoState.enabled or ActionLock.isBusy() then return end
 	if (tonumber(LocalPlayer:GetAttribute("Cash")) or 0) >= 1000 then
 		task.spawn(function()
 			pcall(AutoAvatar_Run, false)
@@ -6075,12 +6720,52 @@ task.spawn(function()
 	if running and not panicTriggered then
 		AutoTransfer_RequestCheck("startup")
 	end
+	-- 4) Auto-Resume Farm after Lobby Rejoin (if saved)
+	if running and not panicTriggered and game.PlaceId == 92008398898600 then
+		local resumeData = DuckX_LoadFarmResumeState()
+		if resumeData then
+			if getgenv and type(getgenv()._DuckXSetFarmToggle) == "function" then
+				getgenv()._DuckXSetFarmToggle(true)
+			end
+			if not AutoState.enabled then
+				AutoFarm_Start(resumeData)
+			else
+				AutoState.cycles = tonumber(resumeData.cycles) or AutoState.cycles
+				AutoState.sessionBaseElapsed = tonumber(resumeData.sessionElapsed) or AutoState.sessionBaseElapsed
+			end
+		end
+	end
 end)
 
-local function FPSBoost_Start()
-	if type(setfpscap) == "function" then
-		pcall(setfpscap, 60)
+local function getConfiguredFpsCap()
+	local cfg = (_duckEnv and _duckEnv.DuckX_CONFIG)
+		or (type(getgenv) == "function" and getgenv().DuckX_CONFIG)
+		or _G.DuckX_CONFIG
+	local raw = type(cfg) == "table" and (cfg.Fpscap or cfg.fpscap or cfg.FPSCap or cfg.FpsCap) or nil
+	local n = tonumber(raw)
+	if n and n >= 0 then
+		return math.floor(n)
 	end
+	return 30
+end
+
+local function applyFpsLock()
+	local capFn = (type(setfpscap) == "function" and setfpscap)
+		or (type(set_fps_cap) == "function" and set_fps_cap)
+	if not capFn then return end
+	local fps = getConfiguredFpsCap()
+	pcall(capFn, fps)
+end
+
+local function FPSBoost_Start()
+	applyFpsLock()
+	task.spawn(function()
+		while running and not panicTriggered do
+			task.wait(5)
+			if not running or panicTriggered then break end
+			applyFpsLock()
+		end
+	end)
 
 	pcall(function()
 		local r = settings().Rendering
