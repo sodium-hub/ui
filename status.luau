@@ -3580,11 +3580,9 @@ do
                     local cv = drv:FindFirstChild("CarValue")
                     local lvg = gui:FindFirstChild("LocalVehicleGui")
                     local ag = lvg and lvg:FindFirstChild("ActiveGui")
-                    local sf = ag and ag:FindFirstChild("SpeedoFrame")
-                    if cv and cv.Value == veh and ag and ag:IsA("ScreenGui") and ag.Enabled == true and (not sf or sf.Visible == false) then
-                        if LocalPlayer:FindFirstChild("SaimaiCarMobileAction") ~= nil then
-                            return true
-                        end
+                    -- Do not require SpeedoFrame.Visible == false: on mobile / fallback HUDs SpeedoFrame can stay visible while Driver works normally.
+                    if cv and cv.Value == veh and ag and ag:IsA("ScreenGui") and ag.Enabled == true then
+                        return true
                     end
                 end
             end
@@ -3863,6 +3861,7 @@ do
         local carMobileAction = LocalPlayer:FindFirstChild("SaimaiCarMobileAction") or LocalPlayer:WaitForChild("SaimaiCarMobileAction", 2)
         local actionMap = { W = "Car_Gas", S = "Car_Brake", A = "Car_Left", D = "Car_Right" }
         local keyState = { W = false, S = false, A = false, D = false }
+        local lastKeyResyncAt = 0
 
         local function fireDriveAction(k, down)
             if not (carMobileAction and carMobileAction.Parent) then
@@ -3877,8 +3876,14 @@ do
 
         local function setDriveKeys(w, s, a, d)
             local desired = { W = w == true, S = s == true, A = a == true, D = d == true }
+            local nowResync = os.clock()
+            local shouldResync = (nowResync - lastKeyResyncAt) >= 0.25
+            if shouldResync then
+                lastKeyResyncAt = nowResync
+            end
             for k, v in pairs(desired) do
-                if keyState[k] ~= v then
+                -- Re-sync active keys periodically in case MobileControls releases touches or HyperDriver connects late.
+                if keyState[k] ~= v or (shouldResync and v == true) then
                     keyState[k] = v
                     fireDriveAction(k, v)
                 end
