@@ -1446,11 +1446,12 @@ local FishState = {
 	cachedCarSpeed = nil,
 	cachedCarEngPct = 100,
 	cachedCarFuelPct = 100,
-	cachedBestCar = nil,
-	hasScannedBothSpawners = false,
 }
 
 local SAFEZONE_HUB_POS = Vector3.new(6550.91015625, 638.7188110351562, -341.051025390625)
+local SAFEZONE_GARAGE_POS = Vector3.new(6449.4, 635.7, -277.4)
+local SAFEZONE_IMPOUND_POS = Vector3.new(6509.1, 635.6, -277.5)
+local FISH_STORE_POS = Vector3.new(7122.25, 635.90, -150.45)
 local KNOWN_FUEL_POS = {
 	Vector3.new(5116.0, 635.5, -2496.5),
 	Vector3.new(5143.0, 635.5, -387.0),
@@ -1487,10 +1488,10 @@ local function parseRichNumber(txt)
 	return num and tonumber(num) or nil
 end
 
-local function findNearestSpawnerByPrefix(prefix, refPos)
+local function findNearestSpawnerByPrefix(prefix, refPos, maxDist)
 	local vs = Workspace:FindFirstChild("Vehicle_Spawners")
 	if not vs then return nil end
-	local best, bestDist = nil, math.huge
+	local best, bestDist = nil, maxDist or math.huge
 	for _, m in ipairs(vs:GetChildren()) do
 		if m:IsA("Model") and m.Name:sub(1, #prefix) == prefix then
 			local pos = m:GetPivot().Position
@@ -1636,7 +1637,42 @@ local function readSpawnerMenuEntries(gui, spawnerModel, guiName, sourceType)
 	return list
 end
 
-local function spawnFromOpenGui(gui, entry)
+local function isVehicleInWater(veh, seat)
+	if not (veh and veh.Parent) then return false end
+	local s = seat or veh:FindFirstChildWhichIsA("VehicleSeat", true)
+	local pos = (s and s.Position) or veh:GetPivot().Position
+	if pos.Y < 632.5 then
+		return true
+	end
+	if veh:GetAttribute("SaimaiInWater") == true or veh:GetAttribute("InWater") == true then
+		return true
+	end
+	local ch = LocalPlayer.Character
+	local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+	if hum and hum.SeatPart == s then
+		if ch:GetAttribute("SaimaiInWater") == true or hum:GetState() == Enum.HumanoidStateType.Swimming then
+			return true
+		end
+	end
+	local okW, inWaterVoxel = pcall(function()
+		local r = Region3.new(pos - Vector3.new(2, 2, 2), pos + Vector3.new(2, 2, 2)):ExpandToGrid(4)
+		local mats = Workspace.Terrain:ReadVoxels(r, 4)
+		local sx, sy, sz = mats.Size.X, mats.Size.Y, mats.Size.Z
+		for x = 1, sx do
+			for y = 1, sy do
+				for z = 1, sz do
+					if mats[x][y][z] == Enum.Material.Water then
+						return true
+					end
+				end
+			end
+		end
+		return false
+	end)
+	return okW and inWaterVoxel == true
+end
+
+local function spawnFromOpenGui(gui, entry, oldVeh)
 	if not gui or not entry then
 		closeGarageMenu(gui)
 		return nil
@@ -1656,12 +1692,16 @@ local function spawnFromOpenGui(gui, entry)
 	local vehName = LocalPlayer.Name .. "sVehicle"
 	while os.clock() < deadline and AutoState.enabled and running do
 		local veh = Workspace:FindFirstChild(vehName)
-		if veh then
+		if veh and (veh ~= oldVeh or not isVehicleInWater(veh)) then
 			return veh
 		end
 		task.wait(0.15)
 	end
-	return Workspace:FindFirstChild(vehName)
+	local finalVeh = Workspace:FindFirstChild(vehName)
+	if finalVeh and not isVehicleInWater(finalVeh) then
+		return finalVeh
+	end
+	return nil
 end
 
 local function scanSpawnerCatalog(spawnerModel, guiName, sourceType)
@@ -1673,115 +1713,92 @@ local function scanSpawnerCatalog(spawnerModel, guiName, sourceType)
 	return list
 end
 
-local function spawnSelectedVehicle(entry)
+local function spawnSelectedVehicle(entry, oldVeh)
 	local gui = openSpawnerMenu(entry.spawner, entry.guiName)
 	if not gui then return nil end
-	return spawnFromOpenGui(gui, entry)
+	return spawnFromOpenGui(gui, entry, oldVeh)
 end
 
 local function getSpawnerMeta(sourceType)
 	if sourceType == "impound" then
-		return findNearestSpawnerByPrefix("Impound", SAFEZONE_HUB_POS), "Vehicle Impound", "impound"
+		return findNearestSpawnerByPrefix("Impound", SAFEZONE_HUB_POS, 250), "Vehicle Impound", "impound", SAFEZONE_IMPOUND_POS
 	end
-	return findNearestSpawnerByPrefix("Spawner", SAFEZONE_HUB_POS), "Vehicle Spawner", "garage"
+	return findNearestSpawnerByPrefix("Spawner", SAFEZONE_HUB_POS, 250), "Vehicle Spawner", "garage", SAFEZONE_GARAGE_POS
 end
 
-local function findAndSpawnFastestVehicle()
+local function ensureSpawnerNear(sourceType)
+	local sp, gName, src, fallbackPos = getSpawnerMeta(sourceType)
+	if sp then
+		return sp, gName, src
+	end
+	-- Target spawner not streamed in yet; SafeTP straight to its known coordinates and wait for streaming
+	local okTP = SafeTP(fallbackPos + Vector3.new(0, 3, 0), { requireEnabled = true, arriveRadius = 8 })
+	if not okTP or not AutoState.enabled then return nil, gName, src end
+	local deadline = os.clock() + 3.0
+	while os.clock() < deadline and AutoState.enabled and running do
+		sp = getSpawnerMeta(sourceType)
+		if sp then return sp, gName, src end
+		task.wait(0.15)
+	end
+	return getSpawnerMeta(sourceType)
+end
+
+local function findAndSpawnFastestVehicle(forceRespawn)
 	local vehName = LocalPlayer.Name .. "sVehicle"
 	local existing = Workspace:FindFirstChild(vehName)
-	if existing then return existing end
+	if existing and not forceRespawn and not isVehicleInWater(existing) then
+		return existing
+	end
+	local oldSunkenVeh = (existing and isVehicleInWater(existing)) and existing or nil
+	if oldSunkenVeh then
+		local ch = LocalPlayer.Character
+		local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+		if hum and hum.SeatPart then
+			hum.Sit = false
+			task.wait(0.15)
+		end
+	end
 
 	local allCars = {}
 	local openSource, openGui = nil, nil
 
-	-- Fast path: reuse cached fastest car's spawner in 1 teleport
-	local cached = FishState.cachedBestCar
-	if cached and cached.source and cached.spawnId then
-		local sp, gName, src = getSpawnerMeta(cached.source)
-		if sp then
-			AutoState.travelInfo = string.format("กำลังพาวรถ %s (%.0f km/h)...", cached.name or "Car", cached.speed or 0)
-			local gui = openSpawnerMenu(sp, gName)
-			if gui then
-				local entries = readSpawnerMenuEntries(gui, sp, gName, src)
-				for _, e in ipairs(entries) do
-					table.insert(allCars, e)
-					if e.spawnId == cached.spawnId and e.interactable then
-						local veh = spawnFromOpenGui(gui, e)
-						if veh then
-							FishState.cachedCarSpeed = e.speed
-							FishState.cachedCarEngPct = e.eng
-							FishState.cachedCarFuelPct = e.gas
-							FishState.cachedBestCar = e
-							return veh
-						end
-					end
-				end
-				-- Cached car moved or not interactable here; close and scan the other spawner
-				closeGarageMenu(gui)
-				task.wait(0.2)
-				local otherSrc = (src == "garage") and "impound" or "garage"
-				local osp, ogName, osrc = getSpawnerMeta(otherSrc)
-				if osp then
-					local ogui = openSpawnerMenu(osp, ogName)
-					if ogui then
-						for _, e in ipairs(readSpawnerMenuEntries(ogui, osp, ogName, osrc)) do
-							table.insert(allCars, e)
-						end
-						openSource = osrc
-						openGui = ogui
-					end
-				end
-			end
+	-- Scan Garage (Spawner) nearest to SAFEZONE_HUB_POS
+	local gsp, ggName, gsrc = ensureSpawnerNear("garage")
+	if oldSunkenVeh and Workspace:FindFirstChild(vehName) == oldSunkenVeh then
+		local storeNear = findNearestSpawnerByPrefix("Store", SAFEZONE_HUB_POS, 250)
+		local vga = ReplicatedStorage:FindFirstChild("VehicleGarageAction")
+		if storeNear and vga then
+			pcall(function() vga:FireServer("store", storeNear) end)
+			task.wait(0.35)
 		end
-	else
-		-- First-run smart scan: check Garage first, then Impound only if needed
-		local gsp, ggName, gsrc = getSpawnerMeta("garage")
-		if gsp then
-			local ggui = openSpawnerMenu(gsp, ggName)
-			if ggui then
-				local gEntries = readSpawnerMenuEntries(ggui, gsp, ggName, gsrc)
-				for _, e in ipairs(gEntries) do
-					table.insert(allCars, e)
-				end
-				local hasGarageInteractable = false
-				for _, e in ipairs(gEntries) do
-					if e.interactable then
-						hasGarageInteractable = true
-						break
-					end
-				end
-				if not hasGarageInteractable or not FishState.hasScannedBothSpawners then
-					closeGarageMenu(ggui)
-					task.wait(0.2)
-					local isp, igName, isrc = getSpawnerMeta("impound")
-					if isp then
-						local igui = openSpawnerMenu(isp, igName)
-						if igui then
-							for _, e in ipairs(readSpawnerMenuEntries(igui, isp, igName, isrc)) do
-								table.insert(allCars, e)
-							end
-							openSource = isrc
-							openGui = igui
-						end
-					end
-					FishState.hasScannedBothSpawners = true
-				else
-					openSource = gsrc
-					openGui = ggui
-				end
+	end
+	if gsp then
+		local ggui = openSpawnerMenu(gsp, ggName)
+		if ggui then
+			for _, e in ipairs(readSpawnerMenuEntries(ggui, gsp, ggName, gsrc)) do
+				table.insert(allCars, e)
 			end
-		else
-			local isp, igName, isrc = getSpawnerMeta("impound")
-			if isp then
-				local igui = openSpawnerMenu(isp, igName)
-				if igui then
-					for _, e in ipairs(readSpawnerMenuEntries(igui, isp, igName, isrc)) do
-						table.insert(allCars, e)
-					end
-					openSource = isrc
-					openGui = igui
-				end
+			openSource = gsrc
+			openGui = ggui
+		end
+	end
+
+	-- Scan Impound nearest to SAFEZONE_HUB_POS
+	local isp, igName, isrc = ensureSpawnerNear("impound")
+	if isp then
+		if openGui then
+			closeGarageMenu(openGui)
+			openGui = nil
+			openSource = nil
+			task.wait(0.2)
+		end
+		local igui = openSpawnerMenu(isp, igName)
+		if igui then
+			for _, e in ipairs(readSpawnerMenuEntries(igui, isp, igName, isrc)) do
+				table.insert(allCars, e)
 			end
+			openSource = isrc
+			openGui = igui
 		end
 	end
 
@@ -1796,7 +1813,7 @@ local function findAndSpawnFastestVehicle()
 			AutoState.travelInfo = string.format("กำลังพาวรถ %s (%.0f km/h)...", entry.name, entry.speed)
 			local veh
 			if openGui and openSource == entry.source then
-				veh = spawnFromOpenGui(openGui, entry)
+				veh = spawnFromOpenGui(openGui, entry, oldSunkenVeh)
 				openGui = nil
 			else
 				if openGui then
@@ -1804,20 +1821,18 @@ local function findAndSpawnFastestVehicle()
 					openGui = nil
 					task.wait(0.2)
 				end
-				veh = spawnSelectedVehicle(entry)
+				veh = spawnSelectedVehicle(entry, oldSunkenVeh)
 			end
 			if veh then
 				FishState.cachedCarSpeed = entry.speed
 				FishState.cachedCarEngPct = entry.eng
 				FishState.cachedCarFuelPct = entry.gas
-				FishState.cachedBestCar = entry
 				return veh
 			end
 		end
 	end
 
 	if openGui then closeGarageMenu(openGui) end
-	FishState.cachedBestCar = nil
 	return nil
 end
 
@@ -2203,15 +2218,30 @@ local function driveVehicleWithGpsTo(veh, seat, targetPos, stopRadius, storeMode
 	local lastPulseAt = 0
 	local lastStoreTryAt = 0
 	local lastNoclipAt = 0
+	local lastGpsResetAt = os.clock()
 	local minDistSeen = math.huge
+	local fellInWater = false
 	local deadline = os.clock() + 90
 
 	while AutoState.enabled and running and AutoFarm_IsAlive() and hum and hum.SeatPart == seat and Workspace:FindFirstChild(vehName) and os.clock() < deadline do
+		if isVehicleInWater(veh, seat) then
+			fellInWater = true
+			break
+		end
 		if (os.clock() - lastNoclipAt) >= 0.08 then
 			lastNoclipAt = os.clock()
 			stepVehicleNoclip(veh, seat)
 		end
 		local pos = seat.Position
+		-- Resolve Store4 exact InteractionPart position as soon as it streams in
+		if not (storeModel and storeModel.Parent) then
+			storeModel = findNearestSpawnerByPrefix("Store", targetPos, 250)
+			if storeModel then
+				local ip = storeModel:FindFirstChild("InteractionPart")
+				targetPos = ip and ip.Position or storeModel:GetPivot().Position
+			end
+		end
+
 		local distXZ = (Vector2.new(pos.X - targetPos.X, pos.Z - targetPos.Z)).Magnitude
 		if distXZ < minDistSeen then
 			minDistSeen = distXZ
@@ -2219,7 +2249,7 @@ local function driveVehicleWithGpsTo(veh, seat, targetPos, stopRadius, storeMode
 		AutoState.travelInfo = string.format("กำลังขับรถไปจุดเก็บรถ (%.0f studs)", distXZ)
 
 		-- Try storing immediately once inside Store4 range
-		if storeModel and distXZ <= 16.5 and (os.clock() - lastStoreTryAt) > 0.35 then
+		if storeModel and distXZ <= 15.5 and (os.clock() - lastStoreTryAt) > 0.25 then
 			lastStoreTryAt = os.clock()
 			if vga then
 				pcall(function() vga:FireServer("store", storeModel) end)
@@ -2230,15 +2260,20 @@ local function driveVehicleWithGpsTo(veh, seat, targetPos, stopRadius, storeMode
 			break
 		end
 
-		-- Overshoot guard: if we got within 45 studs and then started moving away (> +10 studs), brake hard and reset
-		local speed = seat.AssemblyLinearVelocity.Magnitude
-		if minDistSeen < 45 and distXZ > (minDistSeen + 10) and speed > 8 then
-			setDriveKeys(false, true, false, false)
-			local bd = os.clock() + 0.6
-			while os.clock() < bd and seat.AssemblyLinearVelocity.Magnitude > 5 and hum.SeatPart == seat do
-				task.wait(0.05)
-			end
+		local horizVel = Vector3.new(seat.AssemblyLinearVelocity.X, 0, seat.AssemblyLinearVelocity.Z)
+		local speed = horizVel.Magnitude
+
+		-- Pinpoint final-approach velocity clamp (prevents sliding past Store4)
+		if distXZ <= 28 and speed > 22 then
+			local capped = horizVel.Unit * 22
+			seat.AssemblyLinearVelocity = Vector3.new(capped.X, seat.AssemblyLinearVelocity.Y, capped.Z)
+			speed = 22
+		end
+
+		-- Overshoot guard: if we passed target within 35 studs and are moving away, stop cleanly
+		if minDistSeen < 35 and distXZ > (minDistSeen + 6) and speed > 6 then
 			setDriveKeys(false, false, false, false)
+			seat.AssemblyLinearVelocity = Vector3.new(0, seat.AssemblyLinearVelocity.Y, 0)
 			minDistSeen = (Vector2.new(seat.Position.X - targetPos.X, seat.Position.Z - targetPos.Z)).Magnitude
 		end
 
@@ -2246,6 +2281,11 @@ local function driveVehicleWithGpsTo(veh, seat, targetPos, stopRadius, storeMode
 		local nextWp = targetPos
 		if distXZ > 85 and gpsRoute and type(gpsRoute.path3) == "function" then
 			local path = gpsRoute.path3()
+			if (not path or #path < 2) and (os.clock() - lastGpsResetAt) > 2.0 then
+				lastGpsResetAt = os.clock()
+				LocalPlayer:SetAttribute("SaimaiWaypointX", targetPos.X)
+				LocalPlayer:SetAttribute("SaimaiWaypointZ", targetPos.Z)
+			end
 			if type(path) == "table" and #path >= 2 then
 				local bestIdx, bestD = 1, math.huge
 				for i, wp in ipairs(path) do
@@ -2282,9 +2322,22 @@ local function driveVehicleWithGpsTo(veh, seat, targetPos, stopRadius, storeMode
 						d = true
 					end
 				else
-					local hardBrake = (distXZ < 38 and speed > 18) or (distXZ < 78 and speed > 34)
-					local coastSlow = (distXZ < 130 and speed > 52)
-					local sharpTurnSlow = (math.abs(dotRight) > 0.65 and speed > 68)
+					-- Progressive speed envelope so fast cars decelerate smoothly and stop in 1 pass
+					local maxCruise = 999
+					if distXZ < 18 then
+						maxCruise = 11
+					elseif distXZ < 40 then
+						maxCruise = 18
+					elseif distXZ < 85 then
+						maxCruise = 32
+					elseif distXZ < 150 then
+						maxCruise = 55
+					elseif distXZ < 240 then
+						maxCruise = 85
+					end
+					local hardBrake = speed > (maxCruise + 10)
+					local coastSlow = speed > maxCruise
+					local sharpTurnSlow = (math.abs(dotRight) > 0.65 and speed > 62)
 					if hardBrake then
 						s = true
 					else
@@ -2324,56 +2377,85 @@ local function driveVehicleWithGpsTo(veh, seat, targetPos, stopRadius, storeMode
 			stuckSince = nil
 		end
 
-		task.wait(0.05)
+		task.wait(0.03)
 	end
 
-	-- Brake on arrival so vehicle stops dead inside Store prompt range
-	if seat and seat.Parent and seat.AssemblyLinearVelocity.Magnitude > 5 then
-		setDriveKeys(false, true, false, false)
-		local brakeDeadline = os.clock() + 0.75
-		while os.clock() < brakeDeadline and seat.AssemblyLinearVelocity.Magnitude > 4 do
-			task.wait(0.05)
-		end
+	-- Dead-stop on arrival so vehicle parks squarely inside Store4 range
+	if seat and seat.Parent then
+		seat.AssemblyLinearVelocity = Vector3.new(0, seat.AssemblyLinearVelocity.Y, 0)
 	end
 	setDriveKeys(false, false, false, false)
 	clearVehicleNoclip()
 	LocalPlayer:SetAttribute("SaimaiWaypointX", nil)
 	LocalPlayer:SetAttribute("SaimaiWaypointZ", nil)
 
-	if not Workspace:FindFirstChild(vehName) then
-		return true
+	if fellInWater then
+		if hum and hum.SeatPart then
+			hum.Sit = false
+		end
+		return false, "IN_WATER"
 	end
-	local finalDist = (Vector2.new(seat.Position.X - targetPos.X, seat.Position.Z - targetPos.Z)).Magnitude
-	return finalDist <= (stopRadius + 4)
+	if not Workspace:FindFirstChild(vehName) then
+		if minDistSeen <= 22 then
+			return true, "STORED"
+		end
+		return false, "CAR_LOST"
+	end
+	if minDistSeen <= 20 and hum and hum.SeatPart ~= seat then
+		local storeWait = os.clock() + 0.55
+		while os.clock() < storeWait and Workspace:FindFirstChild(vehName) do
+			task.wait(0.05)
+		end
+		if not Workspace:FindFirstChild(vehName) then
+			return true, "STORED"
+		end
+	end
+	local finalDist = (seat and seat.Parent) and (Vector2.new(seat.Position.X - targetPos.X, seat.Position.Z - targetPos.Z)).Magnitude or math.huge
+	if finalDist <= math.max(stopRadius + 4, 17) then
+		return true, "ARRIVED"
+	end
+	return false, "FAILED"
 end
 
 local function storeVehicleAtNearestStore(storeModel, veh, seat, storePos)
 	local vehName = LocalPlayer.Name .. "sVehicle"
 	if not Workspace:FindFirstChild(vehName) then return true end
-	if not storeModel then return false end
 
 	local vga = ReplicatedStorage:FindFirstChild("VehicleGarageAction")
-	local targetPos = storePos or (storeModel:FindFirstChild("InteractionPart") and storeModel.InteractionPart.Position) or storeModel:GetPivot().Position
+	local targetPos = storePos or (storeModel and ((storeModel:FindFirstChild("InteractionPart") and storeModel.InteractionPart.Position) or storeModel:GetPivot().Position)) or FISH_STORE_POS
+	if not (storeModel and storeModel.Parent) then
+		storeModel = findNearestSpawnerByPrefix("Store", targetPos, 250)
+	end
+	if not storeModel then return false end
 
 	for attempt = 1, 6 do
 		if not (AutoState.enabled and running and AutoFarm_IsAlive()) then break end
-		if not Workspace:FindFirstChild(vehName) then return true end
+		local curVeh = Workspace:FindFirstChild(vehName)
+		if not curVeh then return true end
 
 		local curSeat = seat
 		if not (curSeat and curSeat.Parent) then
-			local curVeh = Workspace:FindFirstChild(vehName)
-			curSeat = curVeh and curVeh:FindFirstChildWhichIsA("VehicleSeat", true)
+			curSeat = curVeh:FindFirstChildWhichIsA("VehicleSeat", true)
+		end
+		if isVehicleInWater(curVeh, curSeat) then
+			local ch = LocalPlayer.Character
+			local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+			if hum and hum.SeatPart then hum.Sit = false end
+			return false, "IN_WATER"
 		end
 		if curSeat then
 			local ch = LocalPlayer.Character
 			local hum = ch and ch:FindFirstChildOfClass("Humanoid")
 			if hum and hum.SeatPart ~= curSeat then
-				enterAndLockVehicle(Workspace:FindFirstChild(vehName))
+				enterAndLockVehicle(curVeh)
 			end
 			local distXZ = (Vector2.new(curSeat.Position.X - targetPos.X, curSeat.Position.Z - targetPos.Z)).Magnitude
 			if distXZ > 15.5 then
 				AutoState.travelInfo = string.format("เลยจุดเก็บรถ (%.0f studs) กำลังถอย/ขับกลับไปเก็บ (รอบ %d/6)...", distXZ, attempt)
-				driveVehicleWithGpsTo(Workspace:FindFirstChild(vehName), curSeat, targetPos, 11.5, storeModel)
+				local okDrv, drvReason = driveVehicleWithGpsTo(Workspace:FindFirstChild(vehName), curSeat, targetPos, 11.5, storeModel)
+				if not okDrv and drvReason == "IN_WATER" then
+					return false, "IN_WATER"
+				end
 			end
 		end
 
@@ -3307,21 +3389,28 @@ local function AutoFarm_FishingTick()
 	local fz = Workspace:FindFirstChild("SaimaiFishingZone")
 	local inWater = (hum:GetState() == Enum.HumanoidStateType.Swimming) or (ch:GetAttribute("SaimaiInWater") == true)
 	local alreadyInFishZone = (fz and fz:IsA("BasePart")) and (not RPSet2Config or RPSet2Config.inFishingZone(hrp.Position)) and (not inWater) and hrp.Position.Y >= 632.0
+	local alreadyNearFishBridge = (not inWater) and hrp.Position.Y >= 632.0
+		and (Vector2.new(hrp.Position.X - 7200, hrp.Position.Z + 125)).Magnitude <= 220
+		and not Workspace:FindFirstChild(LocalPlayer.Name .. "sVehicle")
 
-	if not alreadyInFishZone then
-		-- Step 1: SafeTP to SafeZone hub first
-		AutoState.phase = "TP_TO_SAFEZONE"
-		AutoState.travelInfo = "กำลังวาปไปจุด SafeZone..."
-		local okSafe = SafeTP(SAFEZONE_HUB_POS, { requireEnabled = true, arriveRadius = 6 })
-		if not okSafe or not AutoState.enabled then return end
-
-		-- Step 2: Check existing vehicle or spawn fastest car (cached 1-TP fast path + smart scan)
+	if not alreadyInFishZone and not alreadyNearFishBridge then
+		-- Step 1: Check existing vehicle or spawn fastest car directly (no SafeZone hub detour)
 		local vehName = LocalPlayer.Name .. "sVehicle"
 		local veh = Workspace:FindFirstChild(vehName)
+		local forceRespawn = false
+		if veh and isVehicleInWater(veh) then
+			AutoState.travelInfo = "พบรถตกน้ำ กำลังไปพาวรถใหม่..."
+			if hum.SeatPart then
+				hum.Sit = false
+				task.wait(0.15)
+			end
+			veh = nil
+			forceRespawn = true
+		end
 		if not veh then
 			AutoState.phase = "PREP_CAR"
 			AutoState.travelInfo = "กำลังเช็ครถใน Garage & Impound..."
-			veh = findAndSpawnFastestVehicle()
+			veh = findAndSpawnFastestVehicle(forceRespawn)
 		end
 
 		if not veh then
@@ -3347,15 +3436,28 @@ local function AutoFarm_FishingTick()
 		end
 
 		local fzCenter = (fz and fz:IsA("BasePart")) and fz.Position or Vector3.new(7267, 634, -112)
-		local storeModel = findNearestSpawnerByPrefix("Store", fzCenter)
-		local storePos = storeModel and (storeModel:FindFirstChild("InteractionPart") and storeModel.InteractionPart.Position or storeModel:GetPivot().Position) or Vector3.new(7122.25, 635.90, -150.45)
+		local storeModel = findNearestSpawnerByPrefix("Store", fzCenter, 300)
+		local storePos = storeModel and (storeModel:FindFirstChild("InteractionPart") and storeModel.InteractionPart.Position or storeModel:GetPivot().Position) or FISH_STORE_POS
 
-		driveVehicleWithGpsTo(veh, seat, storePos, 11.5, storeModel)
+		local okDrive, driveReason = driveVehicleWithGpsTo(veh, seat, storePos, 9.5, storeModel)
 		if not (AutoState.enabled and running) then return end
+		if not okDrive then
+			AutoState.travelInfo = (driveReason == "IN_WATER") and "รถตกน้ำ! กำลังกลับไปพาวรถใหม่..." or "ขับรถไม่สำเร็จ กำลังพาวรถใหม่..."
+			local curCh = LocalPlayer.Character
+			local curHum = curCh and curCh:FindFirstChildOfClass("Humanoid")
+			if curHum and curHum.SeatPart then curHum.Sit = false end
+			task.wait(0.4)
+			return
+		end
 
 		-- Step 5: Store vehicle immediately (with retry/reverse if overshot) and Walk+Sprint to bridge spot
 		AutoState.travelInfo = "กำลังเก็บรถเข้าการาจ..."
-		storeVehicleAtNearestStore(storeModel, veh, seat, storePos)
+		local okStore, storeReason = storeVehicleAtNearestStore(storeModel, veh, seat, storePos)
+		if not okStore and storeReason == "IN_WATER" then
+			AutoState.travelInfo = "รถตกน้ำระหว่างเก็บรถ! กำลังกลับไปพาวรถใหม่..."
+			task.wait(0.4)
+			return
+		end
 
 		ch = LocalPlayer.Character
 		hrp = ch and ch:FindFirstChild("HumanoidRootPart")
