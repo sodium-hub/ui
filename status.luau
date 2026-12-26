@@ -118,7 +118,9 @@ local function DuckX_PickNextRoomId(startId, avoidedMap, maxRoomId)
 end
 
 local function DuckX_AutoJoinConfiguredRoom()
-	local cfg = _duckEnv.DuckX_CONFIG
+	local cfg = (_duckEnv and _duckEnv.DuckX_CONFIG)
+		or (type(getgenv) == "function" and getgenv().DuckX_CONFIG)
+		or _G.DuckX_CONFIG
 	if type(cfg) ~= "table" then return end
 
 	local rawType = cfg.room_type
@@ -141,14 +143,19 @@ local function DuckX_AutoJoinConfiguredRoom()
 
 	local ReplicatedStorage = game:GetService("ReplicatedStorage")
 	local Players = game:GetService("Players")
+	local lpDeadline = os.clock() + 15.0
 	local LocalPlayer = Players.LocalPlayer
+	while not LocalPlayer and os.clock() < lpDeadline do
+		task.wait(0.1)
+		LocalPlayer = Players.LocalPlayer
+	end
 	if not LocalPlayer then return end
 
 	if game.PlaceId == 92008398898600 or ReplicatedStorage:GetAttribute("SaimaiPlaceMode") == "Roleplay" then
 		return
 	end
 
-	local roomRemote = ReplicatedStorage:WaitForChild("SaimaiRoomRemote", 12)
+	local roomRemote = ReplicatedStorage:WaitForChild("SaimaiRoomRemote", 25)
 	if not (roomRemote and roomRemote:IsA("RemoteEvent")) then
 		return
 	end
@@ -157,7 +164,7 @@ local function DuckX_AutoJoinConfiguredRoom()
 		if ReplicatedStorage:GetAttribute("SaimaiPlaceMode") == "Roleplay" or game.PlaceId == 92008398898600 then
 			return false
 		end
-		if LocalPlayer:GetAttribute("SaimaiInLobby") == true or game.PlaceId == 94073499984480 then
+		if LocalPlayer:GetAttribute("SaimaiInLobby") == true then
 			return true
 		end
 		local pg = LocalPlayer:FindFirstChild("PlayerGui")
@@ -285,11 +292,13 @@ local function DuckX_AutoJoinConfiguredRoom()
 			roomState.lastRoomId = picked
 			DuckX_SaveRoomState(roomState)
 			local rpJoinErr = false
-			local joinWaitUntil = os.clock() + 25.0
+			local gotRetry = false
+			local joinWaitUntil = os.clock() + 12.0
 			local errConn = roomRemote.OnClientEvent:Connect(function(ev, data)
 				if ev == "rpError" then
 					rpJoinErr = true
 				elseif ev == "rpRetry" and type(data) == "table" then
+					gotRetry = true
 					local sec = tonumber(data.seconds) or 5
 					joinWaitUntil = math.max(joinWaitUntil, os.clock() + sec + 10.0)
 				end
@@ -311,7 +320,9 @@ local function DuckX_AutoJoinConfiguredRoom()
 	end
 end
 
-pcall(DuckX_AutoJoinConfiguredRoom)
+task.spawn(function()
+	pcall(DuckX_AutoJoinConfiguredRoom)
+end)
 
 local Rayfield = loadstring(game:HttpGet("https://sirius.menu/gen2"))()
 
