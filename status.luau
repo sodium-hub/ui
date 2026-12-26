@@ -280,10 +280,13 @@ do
         return roomId
     end
 
-    function K.PickNextRoomId(startId, avoidedMap)
-        local base = math.clamp(math.floor(tonumber(startId) or 100), 100, 150)
-        for offset = 0, 50 do
-            local candidate = 100 + ((base - 100 + offset) % 51)
+    function K.PickNextRoomId(startId, avoidedMap, maxRoomId)
+        local minId = 100
+        local maxId = math.max(150, tonumber(maxRoomId) or 150)
+        local span = (maxId - minId) + 1
+        local base = math.clamp(math.floor(tonumber(startId) or minId), minId, maxId)
+        for offset = 0, span - 1 do
+            local candidate = minId + ((base - minId + offset) % span)
             if not avoidedMap[tostring(candidate)] then
                 return candidate
             end
@@ -291,20 +294,68 @@ do
         return nil
     end
 
-    local function isJoinableRpRoom(info)
-        if type(info) ~= "table" then return false, 0 end
-        if info.canJoin ~= true or info.locked == true or info.online == false then
-            return false, 0
+    local function hasRoomAdminOrStaff(info, staffRooms, roomId)
+        if staffRooms and roomId and staffRooms[roomId] then
+            return true
         end
-        if info.adminSlot == true or info.agencySlot == true or info.story == true or info.darkWork == true then
-            return false, 0
+        if type(info) ~= "table" then return false end
+        return info.adminSlot == true
+            or info.agencySlot == true
+            or info.story == true
+            or info.darkWork == true
+            or info.hasAdmin == true
+            or info.hasStaff == true
+            or (tonumber(info.adminCount) or 0) > 0
+            or (tonumber(info.staffCount) or 0) > 0
+    end
+
+    local function isJoinableRpRoom(info, staffRooms, fullUntil)
+        if type(info) ~= "table" then return false, 0, false end
+        local rid = tonumber(info.id) or tonumber(info.roomId)
+        local hasStaff = hasRoomAdminOrStaff(info, staffRooms, rid)
+        if hasStaff then
+            return false, 0, true
         end
-        if (tonumber(info.adminCount) or 0) > 0 or (tonumber(info.staffCount) or 0) > 0 or info.hasAdmin == true or info.hasStaff == true then
-            return false, 0
+        if fullUntil and rid and (fullUntil[rid] or 0) > os.clock() then
+            return false, tonumber(info.max) or 90, false
+        end
+        if info.unknown == true or info.canJoin ~= true or info.locked == true or info.online == false then
+            return false, 0, false
         end
         local cnt = tonumber(info.actual) or tonumber(info.count) or tonumber(info.players) or tonumber(info.playerCount) or 0
         local maxP = tonumber(info.max) or tonumber(info.maxPlayers) or 90
-        return cnt < maxP, cnt
+        return cnt < maxP, cnt, false
+    end
+
+    local function buildRpRoomIndex(data)
+        local byId = {}
+        local staffRooms = {}
+        if type(data) ~= "table" then return byId, staffRooms, 150 end
+
+        if type(data.staff) == "table" then
+            for _, st in ipairs(data.staff) do
+                if type(st) == "table" then
+                    local rid = tonumber(st.roomId)
+                    if rid and rid > 0 then
+                        staffRooms[rid] = true
+                    end
+                end
+            end
+        end
+
+        local maxSeenId = 150
+        if type(data.rooms) == "table" then
+            for k, info in pairs(data.rooms) do
+                if type(info) == "table" then
+                    local rid = tonumber(info.id) or tonumber(info.roomId) or tonumber(k)
+                    if rid and rid > 0 then
+                        byId[rid] = info
+                        if rid > maxSeenId then maxSeenId = rid end
+                    end
+                end
+            end
+        end
+        return byId, staffRooms, maxSeenId
     end
 
     function K.AutoJoinConfiguredRoom()
@@ -331,7 +382,10 @@ do
             return
         end
 
-        local function isRoomMenuOpen()
+        local function isInLobbyState()
+            if ReplicatedStorage:GetAttribute("SaimaiPlaceMode") == "Roleplay" then
+                return false
+            end
             if LocalPlayer:GetAttribute("SaimaiInLobby") == true then
                 return true
             end
@@ -340,83 +394,138 @@ do
             return (rb ~= nil and rb:IsA("ScreenGui") and rb.Enabled == true)
         end
 
-        local detectDeadline = os.clock() + 8.0
-        while os.clock() < detectDeadline and not isRoomMenuOpen() do
+        local detectDeadline = os.clock() + 6.0
+        while os.clock() < detectDeadline and not isInLobbyState() do
             if ReplicatedStorage:GetAttribute("SaimaiPlaceMode") == "Roleplay" then
                 return
             end
-            task.wait(0.15)
+            RunService.Heartbeat:Wait()
         end
-        if not isRoomMenuOpen() then
+        if not isInLobbyState() then
             return
         end
 
-        while LocalPlayer.Parent do
-            if ReplicatedStorage:GetAttribute("SaimaiPlaceMode") == "Roleplay" or LocalPlayer:GetAttribute("SaimaiInLobby") ~= true then
+        local fullUntil = {}
+        local lastRoomsSnapshot = nil
+        local snapshotSeq = 0
+        local lastJoinOutcome = nil -- { type = "error"|"retry"|"tp_failed", roomId = ..., full = ..., locked = ..., seconds = ..., seq = ... }
+        local outcomeSeq = 0
+
+        local remoteConn = roomRemote.OnClientEvent:Connect(function(ev, data)
+            if ev == "rpRoomsData" and type(data) == "table" and type(data.rooms) == "table" then
+                lastRoomsSnapshot = data
+                snapshotSeq += 1
+            elseif ev == "rpError" and type(data) == "table" then
+                outcomeSeq += 1
+                lastJoinOutcome = {
+                    type = "error",
+                    roomId = tonumber(data.roomId),
+                    full = data.full == true,
+                    locked = data.locked == true,
+                    joining = data.joining == true,
+                    seq = outcomeSeq,
+                }
+            elseif ev == "rpRetry" and type(data) == "table" then
+                outcomeSeq += 1
+                lastJoinOutcome = {
+                    type = "retry",
+                    roomId = tonumber(data.roomId),
+                    seconds = tonumber(data.seconds) or 0,
+                    seq = outcomeSeq,
+                }
+            end
+        end)
+
+        local tpFailConn = TeleportService.TeleportInitFailed:Connect(function()
+            outcomeSeq += 1
+            lastJoinOutcome = { type = "tp_failed", seq = outcomeSeq }
+        end)
+
+        local function cleanupJoinConns()
+            pcall(function() remoteConn:Disconnect() end)
+            pcall(function() tpFailConn:Disconnect() end)
+        end
+
+        while LocalPlayer.Parent and isInLobbyState() do
+            local reqSeq = snapshotSeq
+            pcall(function() roomRemote:FireServer("rpRooms") end)
+
+            local waitDeadline = os.clock() + 3.5
+            while snapshotSeq == reqSeq and os.clock() < waitDeadline and isInLobbyState() do
+                RunService.Heartbeat:Wait()
+            end
+
+            if not isInLobbyState() then
+                cleanupJoinConns()
                 return
             end
 
+            local data = lastRoomsSnapshot
+            local byId, staffRooms, maxSeenId = buildRpRoomIndex(data)
             local roomState = K.LoadRoomState()
-            local effectiveTargetId = nil
-            if targetRoomId then
-                effectiveTargetId = K.PickNextRoomId(targetRoomId, roomState.avoided)
-                if not effectiveTargetId then
-                    roomState.avoided = {}
-                    K.SaveRoomState(roomState)
-                    effectiveTargetId = targetRoomId
+            local avoidedChanged = false
+
+            -- Pre-mark any room confirmed to have staff/admin in this snapshot
+            for rid in pairs(staffRooms) do
+                if not roomState.avoided[tostring(rid)] then
+                    roomState.avoided[tostring(rid)] = os.time() + AVOID_DURATION_SEC
+                    avoidedChanged = true
                 end
             end
 
-            local done, joinErr, targetReady, targetInfo = false, false, false, nil
-            local candidates = {}
-            local conn = roomRemote.OnClientEvent:Connect(function(ev, data)
-                if ev == "rpRoomsData" and type(data) == "table" and type(data.rooms) == "table" then
-                    if effectiveTargetId then
-                        local info = data.rooms[effectiveTargetId] or data.rooms[tostring(effectiveTargetId)]
-                        targetInfo = info
-                        targetReady = isJoinableRpRoom(info)
-                    else
-                        for roomId = 100, 150 do
-                            if not roomState.avoided[tostring(roomId)] then
-                                local info = data.rooms[roomId] or data.rooms[tostring(roomId)]
-                                local ok, cnt = isJoinableRpRoom(info)
-                                if ok then
-                                    table.insert(candidates, { id = roomId, count = cnt or 0 })
-                                end
+            local picked = nil
+            local waitDelay = 0.45
+
+            if data and data.status == "unknown" then
+                waitDelay = 0.35
+            elseif targetRoomId then
+                local startScan = K.PickNextRoomId(targetRoomId, roomState.avoided, maxSeenId)
+                if not startScan then
+                    roomState.avoided = {}
+                    avoidedChanged = true
+                    startScan = targetRoomId
+                end
+
+                local minId = 100
+                local maxId = math.max(150, maxSeenId)
+                local span = (maxId - minId) + 1
+                local base = math.clamp(math.floor(startScan), minId, maxId)
+
+                for offset = 0, span - 1 do
+                    local candidate = minId + ((base - minId + offset) % span)
+                    if not roomState.avoided[tostring(candidate)] then
+                        local info = byId[candidate]
+                        local ok, _, hasStaff = isJoinableRpRoom(info, staffRooms, fullUntil)
+                        if hasStaff then
+                            roomState.avoided[tostring(candidate)] = os.time() + AVOID_DURATION_SEC
+                            avoidedChanged = true
+                        elseif ok then
+                            picked = candidate
+                            break
+                        else
+                            -- Target room exists and is full/offline without admin: wait & retry target room instead of hopping away unless it's locked
+                            if type(info) == "table" and info.locked ~= true and info.online ~= false then
+                                waitDelay = 0.5
+                                break
                             end
                         end
                     end
-                    done = true
-                elseif ev == "rpError" then
-                    joinErr = true
-                    done = true
                 end
-            end)
-
-            pcall(function() roomRemote:FireServer("rpRooms") end)
-            local waitDeadline = os.clock() + 5.0
-            while not done and not joinErr and os.clock() < waitDeadline do
-                task.wait(0.1)
-            end
-            pcall(function() conn:Disconnect() end)
-
-            local picked = nil
-            if not joinErr then
-                if effectiveTargetId then
-                    if targetReady then
-                        picked = effectiveTargetId
-                    elseif type(targetInfo) == "table" and (
-                        targetInfo.adminSlot == true
-                        or targetInfo.agencySlot == true
-                        or targetInfo.hasAdmin == true
-                        or targetInfo.hasStaff == true
-                        or (tonumber(targetInfo.adminCount) or 0) > 0
-                        or (tonumber(targetInfo.staffCount) or 0) > 0
-                    ) then
-                        roomState.avoided[tostring(effectiveTargetId)] = os.time() + AVOID_DURATION_SEC
-                        K.SaveRoomState(roomState)
+            else
+                local candidates = {}
+                for roomId = 100, math.max(150, maxSeenId) do
+                    if not roomState.avoided[tostring(roomId)] then
+                        local info = byId[roomId]
+                        local ok, cnt, hasStaff = isJoinableRpRoom(info, staffRooms, fullUntil)
+                        if hasStaff then
+                            roomState.avoided[tostring(roomId)] = os.time() + AVOID_DURATION_SEC
+                            avoidedChanged = true
+                        elseif ok then
+                            table.insert(candidates, { id = roomId, count = cnt or 0 })
+                        end
                     end
-                elseif #candidates > 0 then
+                end
+                if #candidates > 0 then
                     table.sort(candidates, function(a, b)
                         if a.count ~= b.count then return a.count < b.count end
                         return a.id < b.id
@@ -425,31 +534,52 @@ do
                 end
             end
 
+            if avoidedChanged then
+                K.SaveRoomState(roomState)
+            end
+
             if picked then
                 roomState.lastRoomId = picked
                 K.SaveRoomState(roomState)
-                local rpJoinErr = false
-                local errConn = roomRemote.OnClientEvent:Connect(function(ev)
-                    if ev == "rpError" then
-                        rpJoinErr = true
-                    end
-                end)
+
+                local joinOutcomeSeq = outcomeSeq
                 pcall(function()
                     roomRemote:FireServer("rpJoin", { roomId = picked })
                 end)
-                local joinDeadline = os.clock() + 6.0
-                while os.clock() < joinDeadline and not rpJoinErr do
-                    if ReplicatedStorage:GetAttribute("SaimaiPlaceMode") == "Roleplay" or LocalPlayer:GetAttribute("SaimaiInLobby") ~= true then
-                        pcall(function() errConn:Disconnect() end)
-                        return
+
+                local joinDeadline = os.clock() + 8.0
+                while os.clock() < joinDeadline and isInLobbyState() do
+                    if outcomeSeq ~= joinOutcomeSeq and lastJoinOutcome then
+                        local out = lastJoinOutcome
+                        if out.type == "error" and (not out.roomId or out.roomId == picked) then
+                            if out.full then
+                                fullUntil[picked] = os.clock() + 12
+                            end
+                            waitDelay = 0.15
+                            break
+                        elseif out.type == "tp_failed" then
+                            waitDelay = 0.25
+                            break
+                        elseif out.type == "retry" and (not out.roomId or out.roomId == picked) then
+                            local extra = math.clamp(out.seconds or 0, 0, 4.0)
+                            if extra > 0 then
+                                joinDeadline = math.max(joinDeadline, os.clock() + extra + 2.0)
+                            end
+                            joinOutcomeSeq = outcomeSeq
+                        end
                     end
-                    task.wait(0.2)
+                    RunService.Heartbeat:Wait()
                 end
-                pcall(function() errConn:Disconnect() end)
             end
 
-            task.wait(1.5)
+            if not isInLobbyState() then
+                cleanupJoinConns()
+                return
+            end
+            task.wait(waitDelay)
         end
+
+        cleanupJoinConns()
     end
 end
 
@@ -1310,14 +1440,29 @@ do
         end
 
         if hum.SeatPart ~= nil then
+            local seatVeh = hum.SeatPart.Parent
+            local lvsMod = seatVeh and seatVeh:FindFirstChild("Scripts") and seatVeh.Scripts:FindFirstChild("LocalVehicleSeating")
+            if lvsMod then
+                pcall(function() require(lvsMod).ExitSeat() end)
+            end
             local carEv = LocalPlayer:FindFirstChild("SaimaiCarMobileAction")
             if carEv and carEv:IsA("BindableEvent") then
                 pcall(function() carEv:Fire("Car_Exit", true) end)
             end
-            hum.Sit = false
+            if hum.SeatPart ~= nil then
+                hum.Jump = true
+                pcall(function() hum:ChangeState(Enum.HumanoidStateType.Jumping) end)
+            end
             local unseatEnd = os.clock() + 0.35
             while os.clock() < unseatEnd and hum.SeatPart ~= nil do
                 task.wait(0.03)
+            end
+            if hum.SeatPart ~= nil then
+                hum.Sit = false
+                local fbEnd = os.clock() + 0.2
+                while os.clock() < fbEnd and hum.SeatPart ~= nil do
+                    task.wait(0.03)
+                end
             end
         end
 
@@ -3116,7 +3261,7 @@ do
                 local oldSunkenVeh = (existing and (forceRespawn or K.IsVehicleInWater(existing))) and existing or nil
                 if oldSunkenVeh then
                     local hum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
-                    if hum and hum.SeatPart then hum.Sit = false; task.wait(0.15) end
+                    if hum and hum.SeatPart then K.CleanExitAndResetControls(oldSunkenVeh, hum) end
                 end
 
                 local allCars, openSource, openGui, readOk = {}, nil, nil, false
@@ -3449,18 +3594,45 @@ do
 
     function K.CleanExitAndResetControls(veh, hum)
         pcall(function() RunService:UnbindFromRenderStep("SaimaiCarWalkDrive") end)
-        local scr = veh and veh:FindFirstChild("Scripts")
+        local scr = (veh and veh:FindFirstChild("Scripts"))
+            or (hum and hum.SeatPart and hum.SeatPart.Parent and hum.SeatPart.Parent:FindFirstChild("Scripts"))
         local lvsMod = scr and scr:FindFirstChild("LocalVehicleSeating")
         if hum and hum.SeatPart ~= nil then
             if lvsMod then
                 pcall(function() require(lvsMod).ExitSeat() end)
                 local tExit = os.clock() + 0.35
-                while os.clock() < tExit and hum.SeatPart ~= nil do task.wait(0.05) end
+                while os.clock() < tExit and hum.SeatPart ~= nil do task.wait(0.04) end
             end
-            if hum.SeatPart ~= nil then hum.Sit = false end
+            if hum.SeatPart ~= nil then
+                local carEv = LocalPlayer:FindFirstChild("SaimaiCarMobileAction")
+                if carEv and carEv:IsA("BindableEvent") then
+                    pcall(function() carEv:Fire("Car_Exit", true) end)
+                end
+                hum.Jump = true
+                pcall(function() hum:ChangeState(Enum.HumanoidStateType.Jumping) end)
+                local tJump = os.clock() + 0.25
+                while os.clock() < tJump and hum.SeatPart ~= nil do task.wait(0.04) end
+            end
+            if hum.SeatPart ~= nil then
+                hum.Sit = false
+                local tSit = os.clock() + 0.2
+                while os.clock() < tSit and hum.SeatPart ~= nil do task.wait(0.04) end
+            end
         end
-        task.wait(0.55)
         local pg = LocalPlayer:FindFirstChild("PlayerGui")
+        local function hasClientControls()
+            if not pg then return false end
+            for _, gui in ipairs(pg:GetChildren()) do
+                if gui:IsA("ScreenGui") and string.sub(gui.Name, -15) == "_ClientControls" then
+                    return true
+                end
+            end
+            return false
+        end
+        local waitCleanup = os.clock() + 0.55
+        while os.clock() < waitCleanup and hasClientControls() do
+            task.wait(0.05)
+        end
         if pg and hum and hum.SeatPart == nil then
             for _, gui in ipairs(pg:GetChildren()) do
                 if gui:IsA("ScreenGui") and string.sub(gui.Name, -15) == "_ClientControls" then
@@ -3530,8 +3702,9 @@ do
 
                 local promptPos = getDoorPromptPos()
                 local distDoor = (hrp.Position - promptPos).Magnitude
-                if distDoor > 14 then
-                    K.SafeTP(promptPos + Vector3.new(0, 2.0, 0), { requireEnabled = true, arriveRadius = 5 })
+                local maxPromptDist = math.min((pp and pp.MaxActivationDistance) or 8, 6.2)
+                if distDoor > 55 then
+                    K.SafeTP(promptPos + Vector3.new(0, 2.0, 0), { requireEnabled = true, arriveRadius = 15 })
                     ch = LocalPlayer.Character
                     hum = ch and ch:FindFirstChildOfClass("Humanoid")
                     hrp = ch and ch:FindFirstChild("HumanoidRootPart")
@@ -3544,10 +3717,13 @@ do
                     distDoor = (hrp.Position - promptPos).Magnitude
                 end
 
-                if distDoor > 5.2 or (hrp.Position - seat.Position).Magnitude < 3.0 or hrp.Position.Y < (seat.Position.Y + 0.2) then
-                    ch:PivotTo(CFrame.new(promptPos + Vector3.new(0, 2.0, 0)))
-                    K.ZeroVelocity(ch, hrp)
-                    task.wait(0.18)
+                if distDoor > maxPromptDist then
+                    K.WalkAndSprintTo(promptPos, math.max(3.0, maxPromptDist - 1.5))
+                    ch = LocalPlayer.Character
+                    hum = ch and ch:FindFirstChildOfClass("Humanoid")
+                    hrp = ch and ch:FindFirstChild("HumanoidRootPart")
+                    if not (ch and hum and hrp) then return nil end
+                    promptPos = getDoorPromptPos()
                 end
 
                 if veh:GetAttribute("Lock") == true then
@@ -4056,7 +4232,7 @@ do
         if vehBroken then return false, "BROKEN" end
         if driverLost then return false, "DRIVER_LOST" end
         if fellInWater then
-            if hum and hum.SeatPart then hum.Sit = false end
+            if hum and hum.SeatPart then K.CleanExitAndResetControls(veh, hum) end
             return false, "IN_WATER"
         end
         if storedInstant or not Workspace:FindFirstChild(vehName) then
@@ -4096,7 +4272,7 @@ do
             local curSeat = (seat and seat.Parent) and seat or curVeh:FindFirstChildWhichIsA("VehicleSeat", true)
             if K.IsVehicleInWater(curVeh, curSeat) then
                 local hum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
-                if hum and hum.SeatPart then hum.Sit = false end
+                if hum and hum.SeatPart then K.CleanExitAndResetControls(curVeh, hum) end
                 return false, "IN_WATER"
             end
             if curSeat then
@@ -4120,7 +4296,7 @@ do
 
         if not Workspace:FindFirstChild(vehName) then return true end
         local hum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
-        if hum and hum.SeatPart then hum.Sit = false; task.wait(0.1) end
+        if hum and hum.SeatPart then K.CleanExitAndResetControls(Workspace:FindFirstChild(vehName), hum) end
         return Workspace:FindFirstChild(vehName) == nil
     end
 
@@ -4179,8 +4355,8 @@ do
             if not curVeh then carStored = true; break end
             if K.IsVehicleInWater(curVeh) then
                 local curHum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
-                if curHum and curHum.SeatPart then curHum.Sit = false end
-                task.wait(0.4)
+                if curHum and curHum.SeatPart then K.CleanExitAndResetControls(curVeh, curHum) end
+                task.wait(0.25)
                 return false
             end
             local curSeat = K.EnterAndLockVehicle(curVeh)
@@ -4194,8 +4370,8 @@ do
                     if not K.EnsureVehicleReady(curVeh) then K.fish.forceRespawnNext = true; return false end
                 elseif not okDrive and driveReason == "IN_WATER" then
                     local curHum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
-                    if curHum and curHum.SeatPart then curHum.Sit = false end
-                    task.wait(0.4)
+                    if curHum and curHum.SeatPart then K.CleanExitAndResetControls(curVeh, curHum) end
+                    task.wait(0.25)
                     return false
                 end
                 if (okDrive and driveReason == "STORED") or not Workspace:FindFirstChild(vehName) then
