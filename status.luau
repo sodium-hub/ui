@@ -4684,9 +4684,14 @@ else
 	warn("[Saimai_Farm_Ore] Rayfield Gen2 Window not found — running headless API at getgenv().SaimaiAutoFarmOre")
 end
 
+local AutoAvatar_ShouldWaitOrRun
+
 task.spawn(function()
 	while running do
 		if AutoState.enabled then
+			if AutoAvatar_ShouldWaitOrRun then
+				pcall(AutoAvatar_ShouldWaitOrRun)
+			end
 			local ok, err = pcall(AutoFarm_FishingTick)
 			if not ok then
 				AutoState.lastError = tostring(err)
@@ -5012,11 +5017,384 @@ task.spawn(function()
 	end
 end)
 
+local function AutoAvatar_ParseOutfit()
+	local raw = LocalPlayer:GetAttribute("SaimaiOutfitJson")
+	if type(raw) ~= "string" or raw == "" then
+		return nil
+	end
+	local ok, decoded = pcall(function()
+		return game:GetService("HttpService"):JSONDecode(raw)
+	end)
+	if ok and type(decoded) == "table" then
+		return decoded
+	end
+	return nil
+end
+
+local function AutoAvatar_IsUndressed(dressingConfig)
+	local st = AutoAvatar_ParseOutfit()
+	if type(st) ~= "table" then
+		return true
+	end
+	if (tonumber(st.shirt) or 0) ~= 0 then return false end
+	if (tonumber(st.pants) or 0) ~= 0 then return false end
+	if (tonumber(st.waistAcc) or 0) ~= 0 then return false end
+	local multiKeys = { "hat", "faceAcc", "neckAcc", "backAcc" }
+	for _, k in ipairs(multiKeys) do
+		if type(dressingConfig.getSlotList) == "function" then
+			local list = dressingConfig.getSlotList(st, k)
+			if type(list) == "table" and #list > 0 then
+				return false
+			end
+		else
+			if (tonumber(st[k]) or 0) ~= 0 then return false end
+			local lf = dressingConfig.getListFieldName and dressingConfig.getListFieldName(k)
+			if lf and type(st[lf]) == "table" and #st[lf] > 0 then
+				return false
+			end
+		end
+	end
+	return true
+end
+
+local function AutoAvatar_BuildRandomState(dressingConfig, baseState)
+	local st = type(dressingConfig.defaultState) == "function" and dressingConfig.defaultState() or {}
+	if type(baseState) == "table" then
+		if baseState.gender == "female" or baseState.gender == "male" then
+			st.gender = baseState.gender
+		end
+		st.skin = tonumber(baseState.skin) or 0
+		st.face = tonumber(baseState.face) or 0
+		st.hair = tonumber(baseState.hair) or 0
+		st.hairColor = tonumber(baseState.hairColor) or 0
+	end
+
+	local gender = (st.gender == "female") and "female" or "male"
+	local function pickRand(key)
+		local cnt = type(dressingConfig.getPresetCount) == "function" and dressingConfig.getPresetCount(key, gender) or 0
+		if cnt and cnt > 0 then
+			return math.random(1, cnt)
+		end
+		return 0
+	end
+
+	-- Exclude gangShirt / gangPants; randomize all standard ClothingStore slots (1 item per slot)
+	st.shirt = pickRand("shirt")
+	st.pants = pickRand("pants")
+	st.waistAcc = pickRand("waistAcc")
+
+	local hatId = pickRand("hat")
+	st.hat = hatId
+	st.hats = hatId > 0 and { hatId } or {}
+
+	local faceAccId = pickRand("faceAcc")
+	st.faceAcc = faceAccId
+	st.faceAccs = faceAccId > 0 and { faceAccId } or {}
+
+	local neckAccId = pickRand("neckAcc")
+	st.neckAcc = neckAccId
+	st.neckAccs = neckAccId > 0 and { neckAccId } or {}
+
+	local backAccId = pickRand("backAcc")
+	st.backAcc = backAccId
+	st.backAccs = backAccId > 0 and { backAccId } or {}
+
+	if type(dressingConfig.sanitizeState) == "function" then
+		return dressingConfig.sanitizeState(st)
+	end
+	return st
+end
+
+local function AutoAvatar_FindNearestClothingStore(fromPos)
+	local candidates = {}
+	for _, child in ipairs(workspace:GetChildren()) do
+		if child:IsA("Model") and child.Name:sub(1, 14) == "ClothingStore_" then
+			local ok, cf = pcall(function()
+				return child:GetBoundingBox()
+			end)
+			if ok and cf then
+				table.insert(candidates, cf.Position)
+			end
+		end
+	end
+	if #candidates == 0 then
+		candidates = {
+			Vector3.new(6304.25, 640.60, -1572.84),
+			Vector3.new(5635.08, 627.13, 1324.08),
+		}
+	end
+	local bestPos = candidates[1]
+	local bestDist = math.huge
+	for _, p in ipairs(candidates) do
+		local d = (p - fromPos).Magnitude
+		if d < bestDist then
+			bestDist = d
+			bestPos = p
+		end
+	end
+	return bestPos
+end
+
+local autoAvatarRunning = false
+local function AutoAvatar_Run(force)
+	if autoAvatarRunning or not running or panicTriggered then
+		return false, "busy_or_stopped"
+	end
+	if game.PlaceId ~= 92008398898600 then
+		return false, "wrong_place"
+	end
+	if LocalPlayer:GetAttribute("SaimaiDead") == true then
+		return false, "dead"
+	end
+
+	local sharedFolder = ReplicatedStorage:FindFirstChild("Shared")
+	local dcMod = sharedFolder and sharedFolder:FindFirstChild("DressingConfig")
+	local dressingRemote = ReplicatedStorage:FindFirstChild("SaimaiDressingRemote")
+	if not (dcMod and dressingRemote and dressingRemote:IsA("RemoteFunction")) then
+		return false, "missing_dressing_refs"
+	end
+	local okCfg, dressingConfig = pcall(require, dcMod)
+	if not (okCfg and type(dressingConfig) == "table") then
+		return false, "bad_dressing_config"
+	end
+
+	if not force and not AutoAvatar_IsUndressed(dressingConfig) then
+		return false, "already_dressed"
+	end
+
+	local price = tonumber(dressingConfig.DressPrice) or 1000
+	local curCash = AutoFarm_GetCash()
+	local needWithdraw = 0
+	if curCash < price then
+		local need = price - curCash
+		local bankBal = AutoFarm_GetBank()
+		if bankBal < need then
+			return false, "insufficient_cash"
+		end
+		needWithdraw = need
+	end
+
+	local ch = LocalPlayer.Character
+	local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
+	local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+	if not (hrp and hum and hum.Health > 0) then
+		return false, "no_character"
+	end
+
+	autoAvatarRunning = true
+	local returnPos = hrp.Position
+	local initCam = workspace.CurrentCamera
+	local savedFOV = initCam and initCam.FieldOfView or 70
+	local savedCamType = (initCam and initCam.CameraType ~= Enum.CameraType.Scriptable) and initCam.CameraType or Enum.CameraType.Custom
+
+	if needWithdraw > 0 then
+		local bestAtm = nil
+		local bestAtmPos = Vector3.new(6540.27, 637.61, -337.35)
+		local bestAtmDist = math.huge
+		for _, atm in ipairs(CollectionService:GetTagged("SaimaiATM")) do
+			local pp = atm:FindFirstChild("ATMPromptPart")
+			local p
+			if pp and pp:IsA("BasePart") then
+				p = pp.Position + pp.CFrame.LookVector * 3.0
+			elseif atm:IsA("BasePart") then
+				p = atm.Position
+			elseif atm:IsA("Model") then
+				local okBox, cf = pcall(function() return atm:GetBoundingBox() end)
+				if okBox and cf then p = cf.Position end
+			end
+			if p then
+				local d = (p - returnPos).Magnitude
+				if d < bestAtmDist then
+					bestAtmDist = d
+					bestAtmPos = p
+					bestAtm = atm
+				end
+			end
+		end
+		local atmOk = SafeTP(bestAtmPos, { requireEnabled = false })
+		if atmOk then
+			task.wait(0.25)
+			if bestAtm then
+				local prompt = bestAtm:FindFirstChildWhichIsA("ProximityPrompt", true)
+				if prompt and type(fireproximityprompt) == "function" then
+					pcall(fireproximityprompt, prompt)
+					task.wait(0.3)
+				end
+			end
+			local phoneRemotes = ReplicatedStorage:FindFirstChild("PhoneRemotes")
+			local bankReq = phoneRemotes and phoneRemotes:FindFirstChild("BankRequest")
+			if bankReq and bankReq:IsA("RemoteFunction") then
+				pcall(function()
+					return bankReq:InvokeServer("withdraw", needWithdraw)
+				end)
+				task.wait(0.25)
+			end
+		end
+		if AutoFarm_GetCash() < price then
+			if LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart") and running and not panicTriggered then
+				SafeTP(returnPos, { requireEnabled = false })
+			end
+			autoAvatarRunning = false
+			return false, "insufficient_cash"
+		end
+	end
+
+	local function restoreAvatarCamera()
+		local waitEnd = os.clock() + 1.0
+		while LocalPlayer:GetAttribute("SaimaiDressingOpen") == true and os.clock() < waitEnd do
+			task.wait(0.05)
+		end
+		if LocalPlayer:GetAttribute("SaimaiDressingOpen") == true then
+			pcall(function() LocalPlayer:SetAttribute("SaimaiDressingOpen", false) end)
+		end
+		local cam = workspace.CurrentCamera
+		if cam then
+			cam.CameraType = savedCamType
+			cam.FieldOfView = savedFOV
+			local curHum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+			if curHum then
+				cam.CameraSubject = curHum
+			end
+		end
+	end
+
+	local okAll, outErr = pcall(function()
+		local curHrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+		if not curHrp then
+			error("lost_hrp")
+		end
+		if type(dressingConfig.isInZone) ~= "function" or not dressingConfig.isInZone(curHrp.Position) then
+			local storePos = AutoAvatar_FindNearestClothingStore(curHrp.Position)
+			if (curHrp.Position - storePos).Magnitude > 10 then
+				local tpOk, tpErr = SafeTP(storePos, { requireEnabled = false })
+				if not tpOk then
+					error("tp_store_failed:" .. tostring(tpErr))
+				end
+				task.wait(0.35)
+			end
+			curHrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+			if not curHrp then
+				error("lost_hrp")
+			end
+			if type(dressingConfig.isInZone) == "function" and not dressingConfig.isInZone(curHrp.Position) then
+				local tag = dressingConfig.ExtraZoneTag or "SaimaiDressingZone"
+				local bestZone, bestD = nil, math.huge
+				for _, z in ipairs(CollectionService:GetTagged(tag)) do
+					if z:IsA("BasePart") then
+						local d = (z.Position - curHrp.Position).Magnitude
+						if d < bestD then
+							bestD = d
+							bestZone = z
+						end
+					end
+				end
+				if bestZone then
+					local zOk, zErr = SafeTP(bestZone.Position, { requireEnabled = false })
+					if not zOk then
+						error("tp_zone_failed:" .. tostring(zErr))
+					end
+					task.wait(0.2)
+				end
+			end
+		end
+
+		local openOk, openRes
+		for attempt = 1, 3 do
+			openOk, openRes = pcall(function()
+				return dressingRemote:InvokeServer("open")
+			end)
+			if openOk and type(openRes) == "table" and openRes.ok == true then
+				break
+			end
+			local msg = type(openRes) == "table" and tostring(openRes.msg or "") or ""
+			if msg:find("ซ้ำ") then
+				pcall(function() dressingRemote:InvokeServer("cancel") end)
+				task.wait(1.6)
+			elseif msg:find("ถี่") then
+				task.wait(1.6)
+			else
+				break
+			end
+		end
+		if not (openOk and type(openRes) == "table" and openRes.ok == true) then
+			pcall(function() dressingRemote:InvokeServer("cancel") end)
+			restoreAvatarCamera()
+			error("open_failed:" .. tostring(type(openRes) == "table" and openRes.msg or openRes))
+		end
+
+		task.wait(0.8)
+		local newState = AutoAvatar_BuildRandomState(dressingConfig, AutoAvatar_ParseOutfit())
+		local confOk, confRes
+		for cAttempt = 1, 3 do
+			confOk, confRes = pcall(function()
+				return dressingRemote:InvokeServer("confirm", newState)
+			end)
+			if confOk and type(confRes) == "table" and (confRes.ok == true or confRes.noRetry == true) then
+				break
+			end
+			local cMsg = type(confRes) == "table" and tostring(confRes.msg or "") or ""
+			task.wait(cMsg:find("ถี่") and 1.6 or 0.3)
+		end
+		if not (confOk and type(confRes) == "table" and confRes.ok == true) then
+			pcall(function() dressingRemote:InvokeServer("cancel") end)
+			restoreAvatarCamera()
+			error("confirm_failed:" .. tostring(type(confRes) == "table" and confRes.msg or confRes))
+		end
+	end)
+
+	restoreAvatarCamera()
+	if LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart") and running and not panicTriggered then
+		SafeTP(returnPos, { requireEnabled = false })
+	end
+	restoreAvatarCamera()
+	autoAvatarRunning = false
+
+	if not okAll then
+		return false, tostring(outErr)
+	end
+	return true
+end
+
+AutoAvatar_ShouldWaitOrRun = function()
+	while autoAvatarRunning and running and not panicTriggered do
+		task.wait(0.1)
+	end
+	if not running or panicTriggered or game.PlaceId ~= 92008398898600 then return end
+	if LocalPlayer:GetAttribute("SaimaiDead") == true then return end
+	local sharedFolder = ReplicatedStorage:FindFirstChild("Shared")
+	local dcMod = sharedFolder and sharedFolder:FindFirstChild("DressingConfig")
+	local okCfg, dc = pcall(require, dcMod)
+	if not (okCfg and type(dc) == "table") then return end
+	if not AutoAvatar_IsUndressed(dc) then return end
+	local price = tonumber(dc.DressPrice) or 1000
+	if AutoFarm_GetCash() >= price or (AutoFarm_GetCash() + AutoFarm_GetBank()) >= price then
+		pcall(AutoAvatar_Run, false)
+	end
+end
+
+table.insert(connections, LocalPlayer:GetAttributeChangedSignal("Cash"):Connect(function()
+	if not running or panicTriggered or autoAvatarRunning or AutoState.enabled then return end
+	if (tonumber(LocalPlayer:GetAttribute("Cash")) or 0) >= 1000 then
+		task.spawn(function()
+			pcall(AutoAvatar_Run, false)
+		end)
+	end
+end))
+
 task.spawn(function()
 	task.wait(1.5)
+	-- 1) Prioritize Auto Random Avatar first
+	if running and not panicTriggered then
+		pcall(AutoAvatar_Run, false)
+	end
+	-- 2) Run Auto Rewards, then re-check Auto Avatar immediately if rewards gave enough cash
 	if running and not panicTriggered and AutoRewards_IsEnabled() then
 		pcall(AutoRewards_TryOnce)
+		if running and not panicTriggered then
+			pcall(AutoAvatar_Run, false)
+		end
 	end
+	-- 3) Proceed to Auto Transfer
 	if running and not panicTriggered then
 		AutoTransfer_RequestCheck("startup")
 	end
@@ -5030,6 +5408,9 @@ if getgenv then
 		RefreshCoords = RefreshAllCoords,
 		GetCoords = function() return Coords end,
 		GetState = function() return AutoState end,
+		RunAutoAvatar = AutoAvatar_Run,
+		IsUndressed = AutoAvatar_IsUndressed,
+		BuildRandomOutfit = AutoAvatar_BuildRandomState,
 	}
 
 	getgenv()._SaimaiFarmOreCleanup = function()
