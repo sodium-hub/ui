@@ -2660,7 +2660,7 @@ local function driveVehicleWithGpsTo(veh, seat, targetPos, stopRadius, storeMode
 				fireDriveAction(k, v)
 			end
 		end
-		if seat and seat.Parent and (not (carMobileAction and carMobileAction:IsA("BindableEvent")) or seat.AssemblyLinearVelocity.Magnitude < 1.2) then
+		if seat and seat.Parent and (not (carMobileAction and carMobileAction:IsA("BindableEvent")) or seat.AssemblyLinearVelocity.Magnitude < 5.0) then
 			seat.Throttle = (desired.W and 1 or 0) - (desired.S and 1 or 0)
 			seat.Steer = (desired.D and 1 or 0) - (desired.A and 1 or 0)
 		end
@@ -2732,8 +2732,10 @@ local function driveVehicleWithGpsTo(veh, seat, targetPos, stopRadius, storeMode
 						startIdx = idx
 					end
 				end
-				for idx = math.min(#gpsPath, startIdx + 1), #gpsPath do
-					table.insert(pts, gpsPath[idx])
+				if bestD <= 95 then
+					for idx = math.min(#gpsPath, startIdx + 1), #gpsPath do
+						table.insert(pts, gpsPath[idx])
+					end
 				end
 			end
 		end
@@ -2778,6 +2780,7 @@ local function driveVehicleWithGpsTo(veh, seat, targetPos, stopRadius, storeMode
 	local ch = LocalPlayer.Character
 	local hum = ch and ch:FindFirstChildOfClass("Humanoid")
 	local stuckSince = nil
+	local stuckCount = 0
 	local lastPulseAt = 0
 	local lastStoreTryAt = 0
 	local lastNoclipAt = 0
@@ -2790,6 +2793,15 @@ local function driveVehicleWithGpsTo(veh, seat, targetPos, stopRadius, storeMode
 	local prevLoopClk = os.clock()
 	local deadline = os.clock() + 90
 
+	-- Reset HyperDriver mobile input state and wait for engine startup before driving
+	for _, k in ipairs({ "W", "S", "A", "D" }) do
+		fireDriveAction(k, false)
+	end
+	local engWait = os.clock() + 1.2
+	while os.clock() < engWait and veh and veh.Parent and veh:GetAttribute("EngineStarting") == true and AutoState.enabled and running do
+		task.wait(0.05)
+	end
+	stepVehicleNoclip(veh, seat)
 	buildRealtimeRoute(seat.Position, targetPos)
 
 	while AutoState.enabled and running and AutoFarm_IsAlive() and hum and hum.SeatPart == seat and Workspace:FindFirstChild(vehName) and os.clock() < deadline do
@@ -2906,7 +2918,7 @@ local function driveVehicleWithGpsTo(veh, seat, targetPos, stopRadius, storeMode
 
 			local activeWp = routePoints[wpIdx]
 			local distToActive = activeWp and (Vector2.new(activeWp.X - pos.X, activeWp.Z - pos.Z)).Magnitude or 0
-			if distToActive > 55 and (nowClk - lastRouteAt) >= 2.0 then
+			if distToActive > 95 and wpIdx < #routePoints and (nowClk - lastRouteAt) >= 2.0 then
 				refreshRoadFilter()
 				buildRealtimeRoute(pos, targetPos)
 				activeWp = routePoints[wpIdx]
@@ -3028,24 +3040,34 @@ local function driveVehicleWithGpsTo(veh, seat, targetPos, stopRadius, storeMode
 		end
 		setDriveKeys(w, s, a, d)
 
-		if seat.AssemblyLinearVelocity.Magnitude < 2.5 then
-			if (w or s) and (nowClk - (lastPulseAt or 0)) > 0.45 then
-				lastPulseAt = nowClk
-				if w then
-					fireDriveAction("W", false)
-					task.wait(0.03)
-					fireDriveAction("W", true)
-				elseif s then
-					fireDriveAction("S", false)
-					task.wait(0.03)
-					fireDriveAction("S", true)
-				end
+		if speed < 6.0 and (w or s) and (nowClk - (lastPulseAt or 0)) > 0.40 then
+			lastPulseAt = nowClk
+			if w then
+				fireDriveAction("W", false)
+				task.wait(0.02)
+				fireDriveAction("W", true)
+			elseif s then
+				fireDriveAction("S", false)
+				task.wait(0.02)
+				fireDriveAction("S", true)
 			end
+		end
+
+		if seat.AssemblyLinearVelocity.Magnitude < 2.5 then
 			if not stuckSince then
 				stuckSince = nowClk
-			elseif nowClk - stuckSince > 1.3 then
-				setDriveKeys(false, true, not keyState.A, keyState.A)
-				task.wait(0.60)
+			elseif nowClk - stuckSince > 1.1 then
+				stuckCount = stuckCount + 1
+				stepVehicleNoclip(veh, seat)
+				local unstickForward = keyState.S and not keyState.W
+				setDriveKeys(unstickForward, not unstickForward, not keyState.A, keyState.A)
+				task.wait(0.55)
+				if stuckCount >= 2 and seat and seat.Parent then
+					local wpVec = Vector3.new(nextWp.X - seat.Position.X, 0, nextWp.Z - seat.Position.Z)
+					local wpDir = (wpVec.Magnitude > 0.5) and wpVec.Unit or seat.CFrame.LookVector
+					seat.AssemblyLinearVelocity = wpDir * 24 + Vector3.new(0, 6, 0)
+					stuckCount = 0
+				end
 				stuckSince = nil
 				if distXZ > 65 and (os.clock() - lastRouteAt) >= 1.5 then
 					refreshRoadFilter()
@@ -3054,6 +3076,9 @@ local function driveVehicleWithGpsTo(veh, seat, targetPos, stopRadius, storeMode
 			end
 		else
 			stuckSince = nil
+			if speed >= 6.0 then
+				stuckCount = 0
+			end
 		end
 
 		RunService.Heartbeat:Wait()
@@ -4489,18 +4514,21 @@ local function AutoFarm_FishingTick()
 					carStored = true
 					break
 				end
-				AutoState.travelInfo = "กำลังเก็บรถเข้าการาจ..."
-				local okStore, storeReason = storeVehicleAtNearestStore(storeModel, curVeh, curSeat, storePos)
-				if okStore or not Workspace:FindFirstChild(vehName) then
-					carStored = true
-					break
+				local nearStoreNow = curSeat and curSeat.Parent and ((Vector2.new(curSeat.Position.X - storePos.X, curSeat.Position.Z - storePos.Z)).Magnitude <= 65)
+				if okDrive or nearStoreNow then
+					AutoState.travelInfo = "กำลังเก็บรถเข้าการาจ..."
+					local okStore, storeReason = storeVehicleAtNearestStore(storeModel, curVeh, curSeat, storePos)
+					if okStore or not Workspace:FindFirstChild(vehName) then
+						carStored = true
+						break
+					end
+					if storeReason == "IN_WATER" then
+						AutoState.travelInfo = "รถตกน้ำระหว่างเก็บรถ! กำลังกลับไปพาวรถใหม่..."
+						task.wait(0.4)
+						return
+					end
 				end
-				if storeReason == "IN_WATER" then
-					AutoState.travelInfo = "รถตกน้ำระหว่างเก็บรถ! กำลังกลับไปพาวรถใหม่..."
-					task.wait(0.4)
-					return
-				end
-				AutoState.travelInfo = string.format("เก็บรถไม่สำเร็จ กำลังขับไปเก็บใหม่ (%d/4)...", driveAttempt)
+				AutoState.travelInfo = string.format("ขับ/เก็บรถไม่สำเร็จ กำลังลองใหม่ (%d/4)...", driveAttempt)
 				task.wait(0.35)
 			end
 		end
