@@ -23,6 +23,16 @@ end
 -- ============================================================================
 -- 1. Configuration & Constants
 -- ============================================================================
+local CONFIG_DEFAULTS = {
+    room_type = { "Roleplay" },
+    room_number = 122,
+    Auto_Transfer = true,
+    Transfer_At = 25000,
+    Transfer_Keep = 6000,
+    Auto_Reward = true,
+    Fpscap = 60,
+    Notifications = true,
+}
 
 if type(_duckEnv.DuckX_CONFIG) ~= "table" then
     _duckEnv.DuckX_CONFIG = {}
@@ -450,8 +460,13 @@ pcall(K.AutoJoinConfiguredRoom)
 -- ============================================================================
 do
     function K.StartFPSBoost()
+        local cfg = getCfg()
+        local fpsCap = tonumber(cfg.Fpscap or cfg.FPSCap or cfg.fpscap)
+        if fpsCap == nil then
+            fpsCap = 60
+        end
         if type(setfpscap) == "function" then
-            pcall(setfpscap, 60)
+            pcall(setfpscap, fpsCap)
         end
 
         pcall(function()
