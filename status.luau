@@ -3115,7 +3115,7 @@ do
             local dir = diffXZ.Unit
             local waistHit = Workspace:Spherecast(Vector3.new(pA.X, pA.Y + 2.8, pA.Z), 1.15, dir * distXZ, obsParams)
             if waistHit and waistHit.Normal.Y < 0.55 then return false end
-            local shinHit = Workspace:Spherecast(Vector3.new(pA.X, pA.Y + 1.4, pA.Z), 0.75, dir * distXZ, obsParams)
+            local shinHit = Workspace:Spherecast(Vector3.new(pA.X, pA.Y + 1.1, pA.Z), 0.75, dir * distXZ, obsParams)
             if shinHit and shinHit.Normal.Y < 0.55 then return false end
 
             local steps = math.max(2, math.ceil(distXZ / 4.0))
@@ -3355,7 +3355,7 @@ do
         RunService:BindToRenderStep(bindName, Enum.RenderPriority.Input.Value + 5, driveMoveStep)
         local hbMoveConn = RunService.Heartbeat:Connect(driveMoveStep)
 
-        local function blendMoveDir(targetDir, dt)
+        local function blendMoveDir(targetDir, dt, snapClose)
             if targetDir.Magnitude < 0.05 then
                 smoothDir = Vector3.zero
                 return Vector3.zero
@@ -3367,7 +3367,11 @@ do
             end
             local dot = math.clamp(smoothDir:Dot(targetDir), -1, 1)
             local ang = math.deg(math.acos(dot))
-            local rate = (ang > 65) and 14.0 or 10.5
+            if snapClose and ang > 40 then
+                smoothDir = targetDir
+                return smoothDir
+            end
+            local rate = (ang > 25) and 32.0 or 20.0
             local alpha = 1 - math.exp(-rate * math.clamp(dt, 0.005, 0.1))
             local blended = smoothDir:Lerp(targetDir, alpha)
             if blended.Magnitude > 0.01 then
@@ -3380,13 +3384,14 @@ do
 
         local function getPurePursuitTarget(curPos, totalDist)
             if #waypoints < 2 then return targetPos end
+            local p2 = Vector2.new(curPos.X, curPos.Z)
             while segIdx < #waypoints - 1 do
                 local nextPt = waypoints[segIdx + 1].Position
-                local toNext = Vector2.new(nextPt.X - curPos.X, nextPt.Z - curPos.Z)
+                local next2 = Vector2.new(nextPt.X, nextPt.Z)
                 local prevPt = waypoints[segIdx].Position
-                local segVec = Vector2.new(nextPt.X - prevPt.X, nextPt.Z - prevPt.Z)
-                local pastEnd = (segVec.Magnitude > 0.2) and (segVec.Unit:Dot(Vector2.new(curPos.X, curPos.Z) - Vector2.new(nextPt.X, nextPt.Z)) >= -1.2)
-                if (toNext.Magnitude <= 3.2 or pastEnd) and math.abs((curPos.Y - 2.5) - nextPt.Y) <= 5.0 then
+                local segVec = next2 - Vector2.new(prevPt.X, prevPt.Z)
+                local pastEnd = (segVec.Magnitude > 0.2) and (segVec.Unit:Dot(p2 - next2) >= 0.3)
+                if ((next2 - p2).Magnitude <= 2.5 or pastEnd) and math.abs((curPos.Y - 2.5) - nextPt.Y) <= 5.0 then
                     segIdx = segIdx + 1
                 else
                     break
@@ -3397,36 +3402,30 @@ do
             local b = waypoints[segIdx + 1].Position
             local a2 = Vector2.new(a.X, a.Z)
             local b2 = Vector2.new(b.X, b.Z)
-            local p2 = Vector2.new(curPos.X, curPos.Z)
             local ab = b2 - a2
             local abLen = ab.Magnitude
-            local proj2 = b2
-            local remOnSeg = 0
+            local proj2, remOnSeg = b2, 0
             if abLen > 0.1 then
                 local t = math.clamp((p2 - a2):Dot(ab) / (abLen * abLen), 0, 1)
                 proj2 = a2 + ab * t
                 remOnSeg = abLen * (1 - t)
             end
 
-            local lookahead = math.clamp(totalDist * 0.65, 3.0, 8.5)
-            if remOnSeg >= lookahead and abLen > 0.1 then
-                local pt2 = proj2 + ab.Unit * lookahead
-                return Vector3.new(pt2.X, b.Y, pt2.Y)
-            end
-
-            local left = lookahead - remOnSeg
-            local idx = segIdx + 1
-            while idx < #waypoints do
-                local p1 = waypoints[idx].Position
-                local pN = waypoints[idx + 1].Position
+            -- Walk straight down the current segment; cut corners lightly (~2.5 studs) only right before turning
+            if remOnSeg > 2.6 and abLen > 0.1 then
+                local straightPt = proj2 + ab.Unit * math.min(remOnSeg, 8.0)
+                return Vector3.new(straightPt.X, b.Y, straightPt.Y)
+            elseif segIdx + 1 < #waypoints then
+                local cornerCut = 2.5
+                local left = math.max(0.5, cornerCut - remOnSeg)
+                local p1 = waypoints[segIdx + 1].Position
+                local pN = waypoints[segIdx + 2].Position
                 local seg2 = Vector2.new(pN.X - p1.X, pN.Z - p1.Z)
-                local sLen = seg2.Magnitude
-                if sLen >= left and sLen > 0.1 then
-                    local pt2 = Vector2.new(p1.X, p1.Z) + seg2.Unit * left
-                    return Vector3.new(pt2.X, pN.Y, pt2.Y)
+                if seg2.Magnitude > 0.1 then
+                    local cutPt = Vector2.new(p1.X, p1.Z) + seg2.Unit * math.min(left, seg2.Magnitude)
+                    return Vector3.new(cutPt.X, pN.Y, cutPt.Y)
                 end
-                left = left - sLen
-                idx = idx + 1
+                return pN
             end
             return waypoints[#waypoints].Position
         end
@@ -3507,17 +3506,31 @@ do
 
             local lastWp = waypoints[#waypoints] and waypoints[#waypoints].Position or targetPos
             local distToLastWp = Vector2.new(lastWp.X - curPos.X, lastWp.Z - curPos.Z).Magnitude
-            local pursuitPt = ((segIdx >= #waypoints - 1 and distToLastWp <= 4.5) or (totalDist <= 6.5 and isSegmentSafeAndClear(curPos - Vector3.new(0, 2.5, 0), targetPos)))
+            local pursuitPt = ((segIdx >= #waypoints - 1 and distToLastWp <= 4.0) or (totalDist <= 5.5 and isSegmentSafeAndClear(curPos - Vector3.new(0, 2.5, 0), targetPos)))
                 and targetPos
                 or getPurePursuitTarget(curPos, totalDist)
 
             local lookDiff = Vector3.new(pursuitPt.X - curPos.X, 0, pursuitPt.Z - curPos.Z)
+            local snapClose = (totalDist <= 6.5)
             if lookDiff.Magnitude > 0.05 then
                 local desiredDir = lookDiff.Unit
-                local mv = computeSteeredDir(curPos, desiredDir, math.min(lookDiff.Magnitude, totalDist), hasValidPath)
-                activeMoveDir = blendMoveDir(mv, dt)
+                local mv = desiredDir
+                local checkDist = math.min(lookDiff.Magnitude, 3.2)
+                if not isHeadingClear(curPos, desiredDir, checkDist, not hasValidPath) then
+                    if (nowClock - recomputeAt) > 0.60 then
+                        recomputeAt = nowClock
+                        refreshLosFilter()
+                        computeWaypoints()
+                        pursuitPt = getPurePursuitTarget(curPos, totalDist)
+                        local newDiff = Vector3.new(pursuitPt.X - curPos.X, 0, pursuitPt.Z - curPos.Z)
+                        if newDiff.Magnitude > 0.05 then mv = newDiff.Unit end
+                    elseif not hasValidPath then
+                        mv = computeSteeredDir(curPos, desiredDir, math.min(lookDiff.Magnitude, totalDist), false)
+                    end
+                end
+                activeMoveDir = blendMoveDir(mv, dt, snapClose)
             else
-                activeMoveDir = blendMoveDir(totalDiff.Unit, dt)
+                activeMoveDir = blendMoveDir(totalDiff.Unit, dt, snapClose)
             end
         end
 
@@ -6253,13 +6266,34 @@ do
         rpWater.FilterDescendantsInstances = filter
         rpWater.IgnoreWater = false
 
+        local carrotAnchor = nil
+        local livePlots = getOwnedLivePlots()
+        if #livePlots > 0 then
+            local sum = Vector3.zero
+            for _, lpData in ipairs(livePlots) do
+                sum = sum + lpData.pos
+            end
+            carrotAnchor = sum / #livePlots
+        end
+
         local cardinalDirs = { Vector3.new(1, 0, 0), Vector3.new(-1, 0, 0), Vector3.new(0, 0, 1), Vector3.new(0, 0, -1) }
+        local function isBridgeSurface(hit)
+            if not (hit and hit.Normal.Y > 0.7 and hit.Position.Y >= 633.0 and hit.Position.Y <= 640.5) then
+                return false
+            end
+            local m = hit.Material
+            if m == Enum.Material.Sand or m == Enum.Material.Grass or m == Enum.Material.Ground or m == Enum.Material.Water or m == Enum.Material.Mud then
+                return false
+            end
+            return true
+        end
+
         local function scanBox(xMin, xMax, zMin, zMax, step, playerDist)
             local found = {}
             for x = xMin, xMax, step do
                 for z = zMin, zMax, step do
                     local hit = Workspace:Raycast(Vector3.new(x, 650, z), Vector3.new(0, -25, 0), rpGround)
-                    if hit and hit.Normal.Y > 0.7 and hit.Position.Y >= 633.0 and hit.Position.Y <= 640.5 then
+                    if isBridgeSurface(hit) then
                         local stand = hit.Position + Vector3.new(0, 3.0, 0)
                         if (not RPSet2Config or RPSet2Config.inFishingZone(stand)) and not isSpotCrowded(stand, playerDist) then
                             local bestEdgeDist, bestWaterPos = nil, nil
@@ -6286,7 +6320,8 @@ do
                                 end
                             end
                             if bestWaterPos and bestEdgeDist then
-                                table.insert(found, { stand = stand, water = bestWaterPos, edgeDist = bestEdgeDist })
+                                local dCarrot = carrotAnchor and (Vector2.new(stand.X - carrotAnchor.X, stand.Z - carrotAnchor.Z)).Magnitude or 0
+                                table.insert(found, { stand = stand, water = bestWaterPos, edgeDist = bestEdgeDist, distCarrot = dCarrot })
                             end
                         end
                     end
@@ -6295,18 +6330,27 @@ do
             return found
         end
 
-        local candidates = scanBox(7266, 7296, -162, -59, 2.0, 8.0)
-        if #candidates == 0 then candidates = scanBox(7266, 7316, -162, -59, 2.0, 6.0) end
-        if #candidates == 0 then candidates = scanBox(7266, 7316, -162, -59, 2.0, 4.0) end
-        if #candidates == 0 then
-            local fz = Workspace:FindFirstChild("SaimaiFishingZone")
-            local center = (fz and fz:IsA("BasePart")) and fz.Position or Vector3.new(7244.16, 621.58, -129.88)
-            candidates = scanBox(center.X - 65, center.X + 65, center.Z - 45, center.Z + 45, 3.0, 6.0)
-        end
+        local fz = Workspace:FindFirstChild("SaimaiFishingZone")
+        local fzCenter = (fz and fz:IsA("BasePart")) and fz.Position or Vector3.new(7244.16, 621.58, -129.88)
+        local xMin = math.min(7180, math.floor(fzCenter.X - 75))
+        local xMax = math.max(7316, math.ceil(fzCenter.X + 75))
+        local zMin = math.min(-176, math.floor(fzCenter.Z - 48))
+        local zMax = math.max(-55, math.ceil(fzCenter.Z + 48))
+
+        local candidates = scanBox(xMin, xMax, zMin, zMax, 2.5, 8.0)
+        if #candidates == 0 then candidates = scanBox(xMin, xMax, zMin, zMax, 2.5, 6.0) end
+        if #candidates == 0 then candidates = scanBox(xMin, xMax, zMin, zMax, 2.5, 4.0) end
         if #candidates == 0 then
             return Vector3.new(7278.0, 636.7, -157.5), Vector3.new(7278.0, 636.7, -166.0)
         end
         table.sort(candidates, function(a, b)
+            if carrotAnchor then
+                local bucketA = math.floor(a.distCarrot / 2.0)
+                local bucketB = math.floor(b.distCarrot / 2.0)
+                if bucketA ~= bucketB then return bucketA < bucketB end
+                if a.edgeDist ~= b.edgeDist then return a.edgeDist < b.edgeDist end
+                return a.distCarrot < b.distCarrot
+            end
             if a.edgeDist ~= b.edgeDist then return a.edgeDist < b.edgeDist end
             return (a.stand - fromPos).Magnitude < (b.stand - fromPos).Magnitude
         end)
