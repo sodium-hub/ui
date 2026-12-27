@@ -3090,7 +3090,7 @@ do
         refreshLosFilter()
 
         local waypoints = {}
-        local wpIdx = 1
+        local segIdx = 1
         local hasValidPath = false
         local function snapToDryOffset(pos)
             local cands = { pos }
@@ -3099,22 +3099,91 @@ do
                 Vector3.new(0, 0, 3), Vector3.new(0, 0, -3),
             }) do
                 local h = Workspace:Raycast(pos + off + Vector3.new(0, 4, 0), Vector3.new(0, -10, 0), groundParams)
-                if h and h.Material ~= Enum.Material.Water then
+                if h and h.Material ~= Enum.Material.Water and h.Normal.Y >= 0.55 then
                     table.insert(cands, h.Position + Vector3.new(0, 3, 0))
                 end
             end
             return cands
         end
 
+        local function isSegmentSafeAndClear(pA, pB)
+            local diffXZ = Vector3.new(pB.X - pA.X, 0, pB.Z - pA.Z)
+            local distXZ = diffXZ.Magnitude
+            if distXZ < 0.5 then return true end
+            if distXZ > 75 or math.abs(pB.Y - pA.Y) > 3.5 then return false end
+
+            local dir = diffXZ.Unit
+            local waistHit = Workspace:Spherecast(Vector3.new(pA.X, pA.Y + 2.8, pA.Z), 1.15, dir * distXZ, obsParams)
+            if waistHit and waistHit.Normal.Y < 0.55 then return false end
+            local shinHit = Workspace:Spherecast(Vector3.new(pA.X, pA.Y + 1.4, pA.Z), 0.75, dir * distXZ, obsParams)
+            if shinHit and shinHit.Normal.Y < 0.55 then return false end
+
+            local steps = math.max(2, math.ceil(distXZ / 4.0))
+            for s = 1, steps do
+                local alpha = s / steps
+                local sample = pA:Lerp(pB, alpha)
+                local gHit = Workspace:Raycast(sample + Vector3.new(0, 4.5, 0), Vector3.new(0, -12.0, 0), groundParams)
+                if not gHit or gHit.Material == Enum.Material.Water or gHit.Normal.Y < 0.55 then
+                    return false
+                end
+                if math.abs(gHit.Position.Y - sample.Y) > 3.2 then
+                    return false
+                end
+            end
+            return true
+        end
+
+        local function smoothWaypoints(rawList)
+            if #rawList <= 2 then return rawList end
+            local out = { rawList[1] }
+            local i = 1
+            while i < #rawList do
+                local farthest = i + 1
+                local maxLook = math.min(#rawList, i + 14)
+                for j = maxLook, i + 2, -1 do
+                    if isSegmentSafeAndClear(rawList[i].Position, rawList[j].Position) then
+                        farthest = j
+                        break
+                    end
+                end
+                table.insert(out, rawList[farthest])
+                i = farthest
+            end
+            return out
+        end
+
+        local function scorePath(list)
+            local totalLen, penalty = 0, 0
+            for i = 2, #list do
+                local a, b = list[i - 1].Position, list[i].Position
+                totalLen = totalLen + (b - a).Magnitude
+                local dy = math.abs(b.Y - a.Y)
+                if dy > 3.5 then penalty = penalty + 10 end
+                local g = Workspace:Raycast(b + Vector3.new(0, 3.0, 0), Vector3.new(0, -9.0, 0), groundParams)
+                if not g or g.Material == Enum.Material.Water or g.Normal.Y < 0.55 then
+                    penalty = penalty + 30
+                end
+            end
+            return totalLen + penalty
+        end
+
         local function computeWaypoints()
             local optsList = {
                 {
-                    AgentRadius = 1.8,
+                    AgentRadius = 2.2,
                     AgentHeight = 5.0,
-                    AgentCanJump = true,
+                    AgentCanJump = false,
                     AgentCanClimb = false,
                     WaypointSpacing = 4,
-                    Costs = { Water = math.huge },
+                    Costs = { Water = math.huge, Mud = 10 },
+                },
+                {
+                    AgentRadius = 1.6,
+                    AgentHeight = 5.0,
+                    AgentCanJump = false,
+                    AgentCanClimb = false,
+                    WaypointSpacing = 4,
+                    Costs = { Water = math.huge, Mud = 10 },
                 },
             }
             local inWaterNow = (hum:GetState() == Enum.HumanoidStateType.Swimming) or (ch:GetAttribute("SaimaiInWater") == true) or (hrp.Position.Y < 624.5)
@@ -3122,7 +3191,7 @@ do
                 table.insert(optsList, {
                     AgentRadius = 1.8,
                     AgentHeight = 5.0,
-                    AgentCanJump = true,
+                    AgentCanJump = false,
                     AgentCanClimb = false,
                     WaypointSpacing = 4,
                     Costs = { Water = 50 },
@@ -3131,24 +3200,39 @@ do
             local startCands = inWaterNow and { hrp.Position } or snapToDryOffset(hrp.Position)
             local goalCands = snapToDryOffset(targetPos)
             for _, opts in ipairs(optsList) do
-                for si = 1, math.min(#startCands, 3) do
-                    for gi = 1, math.min(#goalCands, 3) do
+                local bestRaw, bestScore = nil, math.huge
+                local foundCount = 0
+                for si = 1, math.min(#startCands, 2) do
+                    for gi = 1, math.min(#goalCands, 2) do
                         local path = PathfindingService:CreatePath(opts)
                         local ok = pcall(function() path:ComputeAsync(startCands[si], goalCands[gi]) end)
                         if ok and path.Status == Enum.PathStatus.Success then
                             local list = path:GetWaypoints()
                             if #list >= 2 then
-                                waypoints = list
-                                wpIdx = 2
-                                hasValidPath = true
-                                return true
+                                local sc = scorePath(list)
+                                if sc < bestScore then
+                                    bestScore = sc
+                                    bestRaw = list
+                                end
+                                foundCount = foundCount + 1
+                                if foundCount >= 2 then break end
                             end
                         end
                     end
+                    if foundCount >= 2 then break end
+                end
+                if bestRaw then
+                    waypoints = smoothWaypoints(bestRaw)
+                    segIdx = 1
+                    hasValidPath = true
+                    return true
                 end
             end
-            waypoints = { { Position = targetPos, Action = Enum.PathWaypointAction.Walk } }
-            wpIdx = 1
+            waypoints = {
+                { Position = hrp.Position, Action = Enum.PathWaypointAction.Walk },
+                { Position = targetPos, Action = Enum.PathWaypointAction.Walk },
+            }
+            segIdx = 1
             hasValidPath = false
             return false
         end
@@ -3256,8 +3340,9 @@ do
 
         computeWaypoints()
         local arrived = false
-        local lastMoveGoal, lastMoveToAt = nil, 0
         local activeMoveDir = Vector3.zero
+        local smoothDir = Vector3.zero
+        local lastStepClock = os.clock()
         local bindName = "DuckX_WalkAnim"
         pcall(function() RunService:UnbindFromRenderStep(bindName) end)
 
@@ -3270,20 +3355,83 @@ do
         RunService:BindToRenderStep(bindName, Enum.RenderPriority.Input.Value + 5, driveMoveStep)
         local hbMoveConn = RunService.Heartbeat:Connect(driveMoveStep)
 
-        local function issueMoveTo(goalPos)
-            if not (hum and hum.Parent) then return end
-            local now = os.clock()
-            if not lastMoveGoal or (goalPos - lastMoveGoal).Magnitude > 0.75 or (now - lastMoveToAt) >= 1.0 then
-                lastMoveGoal = goalPos
-                lastMoveToAt = now
-                pcall(function()
-                    hum:MoveTo(goalPos)
-                    if activeMoveDir.Magnitude > 0.05 then hum:Move(activeMoveDir, false) end
-                end)
+        local function blendMoveDir(targetDir, dt)
+            if targetDir.Magnitude < 0.05 then
+                smoothDir = Vector3.zero
+                return Vector3.zero
             end
+            targetDir = Vector3.new(targetDir.X, 0, targetDir.Z).Unit
+            if smoothDir.Magnitude < 0.05 then
+                smoothDir = targetDir
+                return smoothDir
+            end
+            local dot = math.clamp(smoothDir:Dot(targetDir), -1, 1)
+            local ang = math.deg(math.acos(dot))
+            local rate = (ang > 65) and 14.0 or 10.5
+            local alpha = 1 - math.exp(-rate * math.clamp(dt, 0.005, 0.1))
+            local blended = smoothDir:Lerp(targetDir, alpha)
+            if blended.Magnitude > 0.01 then
+                smoothDir = blended.Unit
+            else
+                smoothDir = targetDir
+            end
+            return smoothDir
         end
 
-        local shoreTarget, lastShoreScanAt, lastSwimJumpAt, wasSwimming = nil, 0, 0, false
+        local function getPurePursuitTarget(curPos, totalDist)
+            if #waypoints < 2 then return targetPos end
+            while segIdx < #waypoints - 1 do
+                local nextPt = waypoints[segIdx + 1].Position
+                local toNext = Vector2.new(nextPt.X - curPos.X, nextPt.Z - curPos.Z)
+                local prevPt = waypoints[segIdx].Position
+                local segVec = Vector2.new(nextPt.X - prevPt.X, nextPt.Z - prevPt.Z)
+                local pastEnd = (segVec.Magnitude > 0.2) and (segVec.Unit:Dot(Vector2.new(curPos.X, curPos.Z) - Vector2.new(nextPt.X, nextPt.Z)) >= -1.2)
+                if (toNext.Magnitude <= 3.2 or pastEnd) and math.abs((curPos.Y - 2.5) - nextPt.Y) <= 5.0 then
+                    segIdx = segIdx + 1
+                else
+                    break
+                end
+            end
+
+            local a = waypoints[segIdx].Position
+            local b = waypoints[segIdx + 1].Position
+            local a2 = Vector2.new(a.X, a.Z)
+            local b2 = Vector2.new(b.X, b.Z)
+            local p2 = Vector2.new(curPos.X, curPos.Z)
+            local ab = b2 - a2
+            local abLen = ab.Magnitude
+            local proj2 = b2
+            local remOnSeg = 0
+            if abLen > 0.1 then
+                local t = math.clamp((p2 - a2):Dot(ab) / (abLen * abLen), 0, 1)
+                proj2 = a2 + ab * t
+                remOnSeg = abLen * (1 - t)
+            end
+
+            local lookahead = math.clamp(totalDist * 0.65, 3.0, 8.5)
+            if remOnSeg >= lookahead and abLen > 0.1 then
+                local pt2 = proj2 + ab.Unit * lookahead
+                return Vector3.new(pt2.X, b.Y, pt2.Y)
+            end
+
+            local left = lookahead - remOnSeg
+            local idx = segIdx + 1
+            while idx < #waypoints do
+                local p1 = waypoints[idx].Position
+                local pN = waypoints[idx + 1].Position
+                local seg2 = Vector2.new(pN.X - p1.X, pN.Z - p1.Z)
+                local sLen = seg2.Magnitude
+                if sLen >= left and sLen > 0.1 then
+                    local pt2 = Vector2.new(p1.X, p1.Z) + seg2.Unit * left
+                    return Vector3.new(pt2.X, pN.Y, pt2.Y)
+                end
+                left = left - sLen
+                idx = idx + 1
+            end
+            return waypoints[#waypoints].Position
+        end
+
+        local shoreTarget, lastShoreScanAt, wasSwimming = nil, 0, false
         local function findNearestDryShore(curPos)
             local radii = { 6, 12, 20, 30, 45, 65, 90 }
             local bestShore, bestScore = nil, math.huge
@@ -3309,8 +3457,12 @@ do
 
         local recomputeAt = 0
         local function stepWalkTo()
+            local nowClock = os.clock()
+            local dt = nowClock - lastStepClock
+            lastStepClock = nowClock
             if not (K.state.enabled and K.running and not K.panicTriggered and K.IsAlive() and hrp and hrp.Parent and hum and hum.Parent) then
                 activeMoveDir = Vector3.zero
+                smoothDir = Vector3.zero
                 return
             end
             local curPos = hrp.Position
@@ -3319,14 +3471,15 @@ do
             if totalDist <= radius and math.abs(curPos.Y - targetPos.Y) <= 4.5 then
                 arrived = true
                 activeMoveDir = Vector3.zero
+                smoothDir = Vector3.zero
                 return
             end
 
             local isSwimmingNow = (hum:GetState() == Enum.HumanoidStateType.Swimming) or (ch:GetAttribute("SaimaiInWater") == true)
             if isSwimmingNow then
                 wasSwimming = true
-                if not shoreTarget or (os.clock() - lastShoreScanAt) > 1.5 then
-                    lastShoreScanAt = os.clock()
+                if not shoreTarget or (nowClock - lastShoreScanAt) > 1.5 then
+                    lastShoreScanAt = nowClock
                     shoreTarget = findNearestDryShore(curPos)
                 end
                 local swimGoal = shoreTarget or targetPos
@@ -3342,87 +3495,29 @@ do
                             sDir = tangent.Unit
                         end
                     end
-                    activeMoveDir = sDir
-                    issueMoveTo(swimGoal)
-                    if (sDiff.Magnitude <= 14.0 or wallHit) and (os.clock() - lastSwimJumpAt) > 0.35 then
-                        lastSwimJumpAt = os.clock()
-                        hum.Jump = true
-                    end
+                    activeMoveDir = blendMoveDir(sDir, dt)
                 end
                 return
             elseif wasSwimming then
                 wasSwimming = false
                 shoreTarget = nil
-                lastMoveGoal = nil
+                smoothDir = Vector3.zero
                 computeWaypoints()
             end
-            local wp = waypoints[wpIdx]
-            if not wp then
-                local desiredDir = totalDiff.Unit
-                local mv = computeSteeredDir(curPos, desiredDir, totalDist)
-                activeMoveDir = mv
-                issueMoveTo((mv - desiredDir).Magnitude > 0.08 and Vector3.new(curPos.X + mv.X * 8, curPos.Y, curPos.Z + mv.Z * 8) or targetPos)
-                return
-            end
 
-            local curFeetY = curPos.Y - 2.5
-            if wpIdx < #waypoints and wp.Action ~= Enum.PathWaypointAction.Jump and wp.Position.Y <= curFeetY + 1.5 then
-                local nxt = waypoints[wpIdx + 1]
-                if nxt and nxt.Action ~= Enum.PathWaypointAction.Jump and math.abs(nxt.Position.Y - curFeetY) <= 6.5 then
-                    local toCurWp = Vector2.new(curPos.X - wp.Position.X, curPos.Z - wp.Position.Z)
-                    local wpSeg = Vector2.new(nxt.Position.X - wp.Position.X, nxt.Position.Z - wp.Position.Z)
-                    if toCurWp.Magnitude <= 7.0 and wpSeg.Magnitude > 0.5 and wpSeg.Unit:Dot(toCurWp) > 0.5 then
-                        wpIdx = wpIdx + 1
-                        wp = nxt
-                    end
-                end
-            end
+            local lastWp = waypoints[#waypoints] and waypoints[#waypoints].Position or targetPos
+            local distToLastWp = Vector2.new(lastWp.X - curPos.X, lastWp.Z - curPos.Z).Magnitude
+            local pursuitPt = ((segIdx >= #waypoints - 1 and distToLastWp <= 4.5) or (totalDist <= 6.5 and isSegmentSafeAndClear(curPos - Vector3.new(0, 2.5, 0), targetPos)))
+                and targetPos
+                or getPurePursuitTarget(curPos, totalDist)
 
-            local wpDiff = Vector3.new(wp.Position.X - curPos.X, 0, wp.Position.Z - curPos.Z)
-            if (wp.Action == Enum.PathWaypointAction.Jump or (wp.Position.Y - curFeetY) >= 1.5)
-                and wpDiff.Magnitude <= 5.5 and wpDiff.Magnitude > 0.2
-                and (wp.Position.Y - curFeetY) <= 6.0
-                and isGroundSafeForStep(curPos, wpDiff.Unit, 4.5) then
-                hum.Jump = true
-            end
-
-            local reachDist = (wpIdx < #waypoints) and 4.0 or radius
-            local needClimb = (wpIdx < #waypoints) and ((wp.Action == Enum.PathWaypointAction.Jump) or ((wp.Position.Y - curFeetY) > 1.5))
-            local wpHeightOk
-            if wpIdx < #waypoints then
-                wpHeightOk = needClimb and (curFeetY >= wp.Position.Y - 2.0) or (math.abs(wp.Position.Y - curFeetY) <= 7.5)
+            local lookDiff = Vector3.new(pursuitPt.X - curPos.X, 0, pursuitPt.Z - curPos.Z)
+            if lookDiff.Magnitude > 0.05 then
+                local desiredDir = lookDiff.Unit
+                local mv = computeSteeredDir(curPos, desiredDir, math.min(lookDiff.Magnitude, totalDist), hasValidPath)
+                activeMoveDir = blendMoveDir(mv, dt)
             else
-                wpHeightOk = (math.abs(curPos.Y - targetPos.Y) <= 4.5)
-            end
-            if wpIdx < #waypoints and (wp.Position.Y - curFeetY) > 4.5 and wpDiff.Magnitude <= 10.0 and (os.clock() - recomputeAt) > 1.0 then
-                recomputeAt = os.clock()
-                computeWaypoints()
-                wp = waypoints[wpIdx]
-                if not wp then return end
-                wpDiff = Vector3.new(wp.Position.X - curPos.X, 0, wp.Position.Z - curPos.Z)
-            end
-            if wpDiff.Magnitude <= reachDist and wpHeightOk then
-                if wpIdx < #waypoints then
-                    wpIdx = wpIdx + 1
-                    wp = waypoints[wpIdx]
-                    if wp and wp.Action == Enum.PathWaypointAction.Jump then
-                        local jDir = Vector3.new(wp.Position.X - curPos.X, 0, wp.Position.Z - curPos.Z)
-                        if jDir.Magnitude > 0.1 and isGroundSafeForStep(curPos, jDir.Unit, 4.5) then
-                            hum.Jump = true
-                        end
-                    end
-                    wpDiff = Vector3.new(wp.Position.X - curPos.X, 0, wp.Position.Z - curPos.Z)
-                else
-                    arrived = true
-                    activeMoveDir = Vector3.zero
-                    return
-                end
-            end
-            if wpDiff.Magnitude > 0.05 then
-                local desiredDir = wpDiff.Unit
-                local mv = computeSteeredDir(curPos, desiredDir, math.min(wpDiff.Magnitude, totalDist), hasValidPath)
-                activeMoveDir = mv
-                issueMoveTo((mv - desiredDir).Magnitude > 0.08 and Vector3.new(curPos.X + mv.X * 8, curPos.Y, curPos.Z + mv.Z * 8) or wp.Position)
+                activeMoveDir = blendMoveDir(totalDiff.Unit, dt)
             end
         end
 
@@ -3465,16 +3560,8 @@ do
                         lastSteerFlipAt = os.clock()
                     end
                     lastSteerAt = 0
-                    lastMoveGoal = nil
-                    local fwdDir = Vector3.new(hrp.CFrame.LookVector.X, 0, hrp.CFrame.LookVector.Z)
-                    if fwdDir.Magnitude > 0.05 then
-                        local lowHit = Workspace:Raycast(hrp.Position - Vector3.new(0, 1.0, 0), fwdDir.Unit * 3.5, obsParams)
-                        local highHit = Workspace:Raycast(hrp.Position + Vector3.new(0, 1.8, 0), fwdDir.Unit * 3.5, obsParams)
-                        if lowHit and not highHit and isHeadingClear(hrp.Position, fwdDir.Unit, 4.5, true) then
-                            hum.Jump = true
-                        end
-                    end
-                    if (os.clock() - recomputeAt) > 1.2 then
+                    smoothDir = Vector3.zero
+                    if (os.clock() - recomputeAt) > 1.0 then
                         recomputeAt = os.clock()
                         refreshLosFilter()
                         computeWaypoints()
@@ -5491,12 +5578,16 @@ do
                 if hit and hit.Material ~= Enum.Material.Water and hit.Normal.Y >= 0.85 then
                     local resolvedPos = GardenRules.resolve(hit.Position)
                     if resolvedPos and not isSpotOverlappingAny(resolvedPos, reserved) then
-                        local d = (resolvedPos - originPos).Magnitude
-                        local dBridge = bridgePos and (resolvedPos - bridgePos).Magnitude or 0
-                        local score = d + (bridgePos and (dBridge * 0.35 + (dBridge > maxCareDist and 500 or 0)) or 0)
-                        if score < bestScore then
-                            bestScore = score
-                            bestPos = resolvedPos
+                        -- Avoid spots directly underneath the bridge deck so PathfindingService never routes onto the bridge
+                        local overhead = Workspace:Raycast(resolvedPos + Vector3.new(0, 1.5, 0), Vector3.new(0, 18, 0), rayParams)
+                        if not overhead then
+                            local d = (resolvedPos - originPos).Magnitude
+                            local dBridge = bridgePos and (resolvedPos - bridgePos).Magnitude or 0
+                            local score = d + (bridgePos and (dBridge * 0.35 + (dBridge > maxCareDist and 500 or 0)) or 0)
+                            if score < bestScore then
+                                bestScore = score
+                                bestPos = resolvedPos
+                            end
                         end
                     end
                 end
@@ -5705,6 +5796,7 @@ do
             local seaSpot = findNearestSeaRefillSpot(hrp.Position)
             if not seaSpot then return false end
             if not walkNear(seaSpot, 5.0) then return false end
+            K.state.travelInfo = "กำลังเติมน้ำบัวที่ริมทะเล..."
             local okFill = performGardenAction("fill", nil, (GardenRules.duration and GardenRules.duration.fill) or 2)
             refreshGardenState(true)
             return okFill
@@ -5729,6 +5821,7 @@ do
                 K.state.phase = "GARDEN_HARVEST"
                 K.state.travelInfo = "กำลังเดินไปเก็บเกี่ยวแครอท..."
                 if walkNear(d.pos, 7.5) then
+                    K.state.travelInfo = "กำลังเก็บเกี่ยวแครอท..."
                     performGardenAction("harvest", d.model.Name, (GardenRules.duration and GardenRules.duration.harvest) or 3)
                 end
             end
@@ -5749,6 +5842,7 @@ do
                         K.state.phase = "GARDEN_RESTORE"
                         K.state.travelInfo = "กำลังเดินไปวางแปลงแครอทคืน..."
                         if walkNear(spot, 7.5) then
+                            K.state.travelInfo = "กำลังวางแปลงแครอทคืน..."
                             performGardenAction("restore", { pos = spot, id = p.id }, (GardenRules.duration and GardenRules.duration.restore) or 1)
                         end
                     end
@@ -5771,6 +5865,7 @@ do
             K.state.phase = "GARDEN_PLANT"
             K.state.travelInfo = string.format("กำลังเดินไปปลูกแครอท (%d/6)...", curPlotCount + 1)
             if walkNear(spot, 7.5) then
+                K.state.travelInfo = string.format("กำลังปลูกแครอท (%d/6)...", curPlotCount + 1)
                 local okPlant = performGardenAction("plant", { pos = spot, id = nil }, (GardenRules.duration and GardenRules.duration.plant) or 5)
                 if not okPlant then break end
                 curPlotCount = curPlotCount + 1
@@ -5793,6 +5888,7 @@ do
                     K.state.phase = "GARDEN_WATER"
                     K.state.travelInfo = "กำลังเดินไปรดน้ำแครอท..."
                     if walkNear(d.pos, 7.5) then
+                        K.state.travelInfo = "กำลังรดน้ำแครอท..."
                         local okW = performGardenAction("water", d.model.Name, (GardenRules.duration and GardenRules.duration.water) or 3)
                         if okW then
                             d.n = d.n + 1
@@ -5805,6 +5901,7 @@ do
                 K.state.phase = "GARDEN_FEED"
                 K.state.travelInfo = "กำลังใส่ปุ๋ยแครอท (+1 หัว)..."
                 if walkNear(d.pos, 7.5) then
+                    K.state.travelInfo = "กำลังใส่ปุ๋ยแครอท (+1 หัว)..."
                     performGardenAction("feed", d.model.Name, (GardenRules.duration and GardenRules.duration.feed) or 2)
                 end
             end
