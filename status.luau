@@ -30,6 +30,7 @@ local CONFIG_DEFAULTS = {
     Transfer_At = 25000,
     Transfer_Keep = 6000,
     Auto_Reward = true,
+    Auto_Carrot = true,
     Fpscap = 60,
     Notifications = true,
 }
@@ -810,6 +811,10 @@ local SaimaiFuelCanBuy = ReplicatedStorage:FindFirstChild("SaimaiFuelCanBuy")
 local SaimaiDeathRemote = ReplicatedStorage:FindFirstChild("SaimaiDeathRemote")
 local RainbowRemotes = ReplicatedStorage:FindFirstChild("RainbowRemotes")
 local UseSkinItem = RainbowRemotes and RainbowRemotes:FindFirstChild("UseSkinItem")
+local SaimaiGardenFolder = ReplicatedStorage:FindFirstChild("SaimaiGarden")
+local GardenRules = safeRequire(SaimaiGardenFolder and SaimaiGardenFolder:FindFirstChild("GardenRules"))
+local GardenRequest = SaimaiGardenFolder and SaimaiGardenFolder:FindFirstChild("GardenRequest")
+local GardenEvent = SaimaiGardenFolder and SaimaiGardenFolder:FindFirstChild("GardenEvent")
 
 -- Global Priority Action Mutex & Economy Mutex (prevents all system collisions)
 local Mutex = {
@@ -2733,25 +2738,65 @@ do
 
         local waypoints = {}
         local wpIdx = 1
+        local hasValidPath = false
+        local function snapToDryOffset(pos)
+            local cands = { pos }
+            for _, off in ipairs({
+                Vector3.new(3, 0, 0), Vector3.new(-3, 0, 0),
+                Vector3.new(0, 0, 3), Vector3.new(0, 0, -3),
+            }) do
+                local h = Workspace:Raycast(pos + off + Vector3.new(0, 4, 0), Vector3.new(0, -10, 0), groundParams)
+                if h and h.Material ~= Enum.Material.Water then
+                    table.insert(cands, h.Position + Vector3.new(0, 3, 0))
+                end
+            end
+            return cands
+        end
+
         local function computeWaypoints()
-            local path = PathfindingService:CreatePath({
-                AgentRadius = 2.6,
-                AgentHeight = 5.5,
-                AgentCanJump = true,
-                AgentCanClimb = false,
-                WaypointSpacing = 6,
-            })
-            local ok = pcall(function() path:ComputeAsync(hrp.Position, targetPos) end)
-            if ok and path.Status == Enum.PathStatus.Success then
-                local list = path:GetWaypoints()
-                if #list >= 2 then
-                    waypoints = list
-                    wpIdx = 2
-                    return true
+            local optsList = {
+                {
+                    AgentRadius = 1.8,
+                    AgentHeight = 5.0,
+                    AgentCanJump = true,
+                    AgentCanClimb = false,
+                    WaypointSpacing = 4,
+                    Costs = { Water = math.huge },
+                },
+            }
+            local inWaterNow = (hum:GetState() == Enum.HumanoidStateType.Swimming) or (ch:GetAttribute("SaimaiInWater") == true) or (hrp.Position.Y < 624.5)
+            if inWaterNow then
+                table.insert(optsList, {
+                    AgentRadius = 1.8,
+                    AgentHeight = 5.0,
+                    AgentCanJump = true,
+                    AgentCanClimb = false,
+                    WaypointSpacing = 4,
+                    Costs = { Water = 50 },
+                })
+            end
+            local startCands = inWaterNow and { hrp.Position } or snapToDryOffset(hrp.Position)
+            local goalCands = snapToDryOffset(targetPos)
+            for _, opts in ipairs(optsList) do
+                for si = 1, math.min(#startCands, 3) do
+                    for gi = 1, math.min(#goalCands, 3) do
+                        local path = PathfindingService:CreatePath(opts)
+                        local ok = pcall(function() path:ComputeAsync(startCands[si], goalCands[gi]) end)
+                        if ok and path.Status == Enum.PathStatus.Success then
+                            local list = path:GetWaypoints()
+                            if #list >= 2 then
+                                waypoints = list
+                                wpIdx = 2
+                                hasValidPath = true
+                                return true
+                            end
+                        end
+                    end
                 end
             end
             waypoints = { { Position = targetPos, Action = Enum.PathWaypointAction.Walk } }
             wpIdx = 1
+            hasValidPath = false
             return false
         end
 
@@ -2761,18 +2806,31 @@ do
             return Vector3.new(v.X * c - v.Z * s, 0, v.X * s + v.Z * c)
         end
 
-        local function isHeadingClear(curPos, dir, probeDist, checkDrop)
-            if Workspace:Spherecast(Vector3.new(curPos.X, curPos.Y - 0.35, curPos.Z), 1.25, dir * probeDist, obsParams) then
-                return false
-            end
-            if Workspace:Spherecast(Vector3.new(curPos.X, curPos.Y - 1.4, curPos.Z), 0.9, dir * math.min(probeDist, 4.5), obsParams) then
-                return false
-            end
-            if checkDrop then
-                local gHit = Workspace:Raycast(curPos + dir * 4.2 + Vector3.new(0, 2.5, 0), Vector3.new(0, -9.5, 0), groundParams)
-                if not gHit or gHit.Material == Enum.Material.Water or gHit.Position.Y < (curPos.Y - 4.5) then
-                    return false
+        local function isGroundSafeForStep(curPos, dir, probeDist)
+            local curHit = Workspace:Raycast(curPos + Vector3.new(0, 2.5, 0), Vector3.new(0, -14.0, 0), groundParams)
+            local curOnWater = (not curHit) or (curHit.Material == Enum.Material.Water) or (curPos.Y < 624.5)
+            if not curOnWater then
+                for _, stepDist in ipairs({ 2.4, math.min(probeDist, 4.6) }) do
+                    local gHit = Workspace:Raycast(curPos + dir * stepDist + Vector3.new(0, 2.5, 0), Vector3.new(0, -22.0, 0), groundParams)
+                    if not gHit or gHit.Material == Enum.Material.Water or gHit.Position.Y < (curPos.Y - 18.0) then
+                        return false
+                    end
                 end
+            end
+            return true
+        end
+
+        local function isHeadingClear(curPos, dir, probeDist, checkDrop)
+            local waistHit = Workspace:Spherecast(Vector3.new(curPos.X, curPos.Y + 0.35, curPos.Z), 0.95, dir * probeDist, obsParams)
+            if waistHit and waistHit.Normal.Y < 0.45 then
+                return false
+            end
+            local lowHit = Workspace:Spherecast(Vector3.new(curPos.X, curPos.Y - 0.85, curPos.Z), 0.60, dir * math.min(probeDist, 4.2), obsParams)
+            if lowHit and lowHit.Normal.Y < 0.45 then
+                return false
+            end
+            if checkDrop and not isGroundSafeForStep(curPos, dir, probeDist) then
+                return false
             end
             return true
         end
@@ -2782,14 +2840,15 @@ do
             if cachedMoveDir and (os.clock() - lastSteerAt) < 0.04 then return cachedMoveDir end
             lastSteerAt = os.clock()
             local probeDist = math.clamp(distToTarget - 0.6, 2.5, 6.5)
-            local waistHit = Workspace:Spherecast(Vector3.new(curPos.X, curPos.Y - 0.35, curPos.Z), 1.25, desiredDir * probeDist, obsParams)
-            if not waistHit and isHeadingClear(curPos, desiredDir, probeDist, false) then
+            local checkDrop = distToTarget > 4.0
+            local waistHit = Workspace:Spherecast(Vector3.new(curPos.X, curPos.Y + 0.35, curPos.Z), 0.95, desiredDir * probeDist, obsParams)
+            if waistHit and waistHit.Normal.Y >= 0.45 then waistHit = nil end
+            if not waistHit and isHeadingClear(curPos, desiredDir, probeDist, checkDrop) then
                 steerSign = 0
                 cachedMoveDir = desiredDir
                 return desiredDir
             end
 
-            local checkDrop = distToTarget > 5.0
             local prefSign = steerSign
             if prefSign == 0 and waistHit then
                 local nXZ = Vector3.new(waistHit.Normal.X, 0, waistHit.Normal.Z)
@@ -2799,8 +2858,8 @@ do
             end
 
             local orderedAngles = {}
-            for _, a in ipairs({ 28, 52, 78, 105 }) do table.insert(orderedAngles, a * prefSign) end
-            for _, a in ipairs({ 28, 52, 78, 105 }) do table.insert(orderedAngles, -a * prefSign) end
+            for _, a in ipairs({ 28, 52, 78, 105, 130 }) do table.insert(orderedAngles, a * prefSign) end
+            for _, a in ipairs({ 28, 52, 78, 105, 130 }) do table.insert(orderedAngles, -a * prefSign) end
             for _, candProbe in ipairs({ 6.0, 3.6 }) do
                 for _, ang in ipairs(orderedAngles) do
                     local candDir = rotateXZ(desiredDir, ang)
@@ -2871,6 +2930,31 @@ do
             end
         end
 
+        local shoreTarget, lastShoreScanAt, lastSwimJumpAt, wasSwimming = nil, 0, 0, false
+        local function findNearestDryShore(curPos)
+            local radii = { 6, 12, 20, 30, 45, 65, 90 }
+            local bestShore, bestScore = nil, math.huge
+            for _, r in ipairs(radii) do
+                if bestShore and r > bestScore + 10 then break end
+                for a = 0, 23 do
+                    local th = (a / 24) * math.pi * 2
+                    local probe = Vector3.new(curPos.X + math.cos(th) * r, curPos.Y + 8.5, curPos.Z + math.sin(th) * r)
+                    local h = Workspace:Raycast(probe, Vector3.new(0, -22, 0), groundParams)
+                    if h and h.Material ~= Enum.Material.Water and h.Position.Y >= 623.0 and h.Position.Y <= (curPos.Y + 6.5) and h.Normal.Y >= 0.65 then
+                        local dShore = (Vector2.new(h.Position.X - curPos.X, h.Position.Z - curPos.Z)).Magnitude
+                        local dGoal = (Vector2.new(h.Position.X - targetPos.X, h.Position.Z - targetPos.Z)).Magnitude
+                        local score = dShore + dGoal * 0.15
+                        if score < bestScore then
+                            bestScore = score
+                            bestShore = h.Position
+                        end
+                    end
+                end
+            end
+            return bestShore
+        end
+
+        local recomputeAt = 0
         local function stepWalkTo()
             if not (K.state.enabled and K.running and not K.panicTriggered and K.IsAlive() and hrp and hrp.Parent and hum and hum.Parent) then
                 activeMoveDir = Vector3.zero
@@ -2879,10 +2963,45 @@ do
             local curPos = hrp.Position
             local totalDiff = Vector3.new(targetPos.X - curPos.X, 0, targetPos.Z - curPos.Z)
             local totalDist = totalDiff.Magnitude
-            if totalDist <= radius then
+            if totalDist <= radius and math.abs(curPos.Y - targetPos.Y) <= 4.5 then
                 arrived = true
                 activeMoveDir = Vector3.zero
                 return
+            end
+
+            local isSwimmingNow = (hum:GetState() == Enum.HumanoidStateType.Swimming) or (ch:GetAttribute("SaimaiInWater") == true)
+            if isSwimmingNow then
+                wasSwimming = true
+                if not shoreTarget or (os.clock() - lastShoreScanAt) > 1.5 then
+                    lastShoreScanAt = os.clock()
+                    shoreTarget = findNearestDryShore(curPos)
+                end
+                local swimGoal = shoreTarget or targetPos
+                local sDiff = Vector3.new(swimGoal.X - curPos.X, 0, swimGoal.Z - curPos.Z)
+                if sDiff.Magnitude > 0.2 then
+                    local sDir = sDiff.Unit
+                    local wallHit = Workspace:Spherecast(Vector3.new(curPos.X, curPos.Y + 0.8, curPos.Z), 1.0, sDir * 4.0, obsParams)
+                    if wallHit and wallHit.Normal.Y < 0.45 then
+                        local nXZ = Vector3.new(wallHit.Normal.X, 0, wallHit.Normal.Z)
+                        if nXZ.Magnitude > 0.05 then
+                            local tangent = Vector3.new(-nXZ.Unit.Z, 0, nXZ.Unit.X)
+                            if tangent:Dot(sDir) < 0 then tangent = -tangent end
+                            sDir = tangent.Unit
+                        end
+                    end
+                    activeMoveDir = sDir
+                    issueMoveTo(swimGoal)
+                    if (sDiff.Magnitude <= 14.0 or wallHit) and (os.clock() - lastSwimJumpAt) > 0.35 then
+                        lastSwimJumpAt = os.clock()
+                        hum.Jump = true
+                    end
+                end
+                return
+            elseif wasSwimming then
+                wasSwimming = false
+                shoreTarget = nil
+                lastMoveGoal = nil
+                computeWaypoints()
             end
             local wp = waypoints[wpIdx]
             if not wp then
@@ -2893,12 +3012,13 @@ do
                 return
             end
 
-            if wpIdx < #waypoints then
+            local curFeetY = curPos.Y - 2.5
+            if wpIdx < #waypoints and wp.Action ~= Enum.PathWaypointAction.Jump and wp.Position.Y <= curFeetY + 1.5 then
                 local nxt = waypoints[wpIdx + 1]
-                if nxt then
+                if nxt and nxt.Action ~= Enum.PathWaypointAction.Jump and math.abs(nxt.Position.Y - curFeetY) <= 6.5 then
                     local toCurWp = Vector2.new(curPos.X - wp.Position.X, curPos.Z - wp.Position.Z)
                     local wpSeg = Vector2.new(nxt.Position.X - wp.Position.X, nxt.Position.Z - wp.Position.Z)
-                    if toCurWp.Magnitude <= 8.5 and wpSeg.Magnitude > 0.5 and wpSeg.Unit:Dot(toCurWp) > 0.5 then
+                    if toCurWp.Magnitude <= 7.0 and wpSeg.Magnitude > 0.5 and wpSeg.Unit:Dot(toCurWp) > 0.5 then
                         wpIdx = wpIdx + 1
                         wp = nxt
                     end
@@ -2906,12 +3026,38 @@ do
             end
 
             local wpDiff = Vector3.new(wp.Position.X - curPos.X, 0, wp.Position.Z - curPos.Z)
-            local reachDist = (wpIdx < #waypoints) and 4.2 or radius
-            if wpDiff.Magnitude <= reachDist then
+            if (wp.Action == Enum.PathWaypointAction.Jump or (wp.Position.Y - curFeetY) >= 1.5)
+                and wpDiff.Magnitude <= 5.5 and wpDiff.Magnitude > 0.2
+                and (wp.Position.Y - curFeetY) <= 6.0
+                and isGroundSafeForStep(curPos, wpDiff.Unit, 4.5) then
+                hum.Jump = true
+            end
+
+            local reachDist = (wpIdx < #waypoints) and 4.0 or radius
+            local needClimb = (wpIdx < #waypoints) and ((wp.Action == Enum.PathWaypointAction.Jump) or ((wp.Position.Y - curFeetY) > 1.5))
+            local wpHeightOk
+            if wpIdx < #waypoints then
+                wpHeightOk = needClimb and (curFeetY >= wp.Position.Y - 2.0) or (math.abs(wp.Position.Y - curFeetY) <= 7.5)
+            else
+                wpHeightOk = (math.abs(curPos.Y - targetPos.Y) <= 4.5)
+            end
+            if wpIdx < #waypoints and (wp.Position.Y - curFeetY) > 4.5 and wpDiff.Magnitude <= 10.0 and (os.clock() - recomputeAt) > 1.0 then
+                recomputeAt = os.clock()
+                computeWaypoints()
+                wp = waypoints[wpIdx]
+                if not wp then return end
+                wpDiff = Vector3.new(wp.Position.X - curPos.X, 0, wp.Position.Z - curPos.Z)
+            end
+            if wpDiff.Magnitude <= reachDist and wpHeightOk then
                 if wpIdx < #waypoints then
                     wpIdx = wpIdx + 1
                     wp = waypoints[wpIdx]
-                    if wp and wp.Action == Enum.PathWaypointAction.Jump then hum.Jump = true end
+                    if wp and wp.Action == Enum.PathWaypointAction.Jump then
+                        local jDir = Vector3.new(wp.Position.X - curPos.X, 0, wp.Position.Z - curPos.Z)
+                        if jDir.Magnitude > 0.1 and isGroundSafeForStep(curPos, jDir.Unit, 4.5) then
+                            hum.Jump = true
+                        end
+                    end
                     wpDiff = Vector3.new(wp.Position.X - curPos.X, 0, wp.Position.Z - curPos.Z)
                 else
                     arrived = true
@@ -2939,13 +3085,16 @@ do
         local deadline = os.clock() + 30
         local lastPos = hrp.Position
         local stuckSince = nil
-        local recomputeAt = 0
+        local lastSteerFlipAt = 0
 
         while not arrived and K.state.enabled and K.running and not K.panicTriggered and K.IsAlive() and os.clock() < deadline do
             local distXZ = (Vector2.new(hrp.Position.X - targetPos.X, hrp.Position.Z - targetPos.Z)).Magnitude
             K.state.travelInfo = string.format("เดิน+วิ่งไปยังจุดหมาย (%.0f studs)", distXZ)
-            if distXZ <= radius then
+            if distXZ <= radius and math.abs(hrp.Position.Y - targetPos.Y) <= 4.5 then
                 arrived = true
+                break
+            end
+            if not hasValidPath and (targetPos.Y - hrp.Position.Y) > 4.5 and distXZ <= 35 and (os.clock() - recomputeAt) > 2.0 then
                 break
             end
             stepWalkTo()
@@ -2955,15 +3104,20 @@ do
             if (hrp.Position - lastPos).Magnitude < 0.30 then
                 if not stuckSince then
                     stuckSince = os.clock()
-                elseif (os.clock() - stuckSince) > 0.45 then
-                    steerSign = (steerSign ~= 0) and -steerSign or 1
+                elseif (os.clock() - stuckSince) > 0.65 then
+                    if (os.clock() - lastSteerFlipAt) > 1.4 then
+                        steerSign = (steerSign ~= 0) and -steerSign or 1
+                        lastSteerFlipAt = os.clock()
+                    end
                     lastSteerAt = 0
                     lastMoveGoal = nil
                     local fwdDir = Vector3.new(hrp.CFrame.LookVector.X, 0, hrp.CFrame.LookVector.Z)
                     if fwdDir.Magnitude > 0.05 then
                         local lowHit = Workspace:Raycast(hrp.Position - Vector3.new(0, 1.0, 0), fwdDir.Unit * 3.5, obsParams)
                         local highHit = Workspace:Raycast(hrp.Position + Vector3.new(0, 1.8, 0), fwdDir.Unit * 3.5, obsParams)
-                        if lowHit and not highHit then hum.Jump = true end
+                        if lowHit and not highHit and isHeadingClear(hrp.Position, fwdDir.Unit, 4.5, true) then
+                            hum.Jump = true
+                        end
                     end
                     if (os.clock() - recomputeAt) > 1.2 then
                         recomputeAt = os.clock()
@@ -2994,6 +3148,7 @@ do
         if controls then pcall(function() controls:Enable() end) end
         hum.AutoRotate = prevAutoRotate
         return (Vector2.new(hrp.Position.X - targetPos.X, hrp.Position.Z - targetPos.Z)).Magnitude <= (radius + 2.5)
+            and math.abs(hrp.Position.Y - targetPos.Y) <= 4.5
     end
 end
 
@@ -4659,6 +4814,9 @@ do
                         end
                     end
                 end
+                if _duckEnv.DuckX_CONFIG.Auto_Carrot == true and K.CountItem("Carrot") > 0 then
+                    farmSellWithConfirm("sell", "Carrot", "all")
+                end
                 return true, "sold"
             end,
             verify = function(ok, res)
@@ -4689,6 +4847,499 @@ do
             end
             task.wait((txErr == "cooldown") and 3.2 or 0.8)
         end
+        return true
+    end
+
+    -- ========================================================================
+    -- Auto Carrot System (Walk-Only Farming + Co-Scheduled with Fishing)
+    -- ========================================================================
+    K.garden = {
+        seq = math.max(tonumber(_duckEnv._DuckX_GardenSeq) or 1000000, 1000000),
+        state = nil,
+        job = nil,
+        lastStateAt = 0,
+        lastMsg = "",
+        lastActionAt = 0,
+        retryAfter = 0,
+    }
+
+    local function sendGarden(action, arg)
+        if not GardenRequest then return false end
+        K.garden.seq = math.max(K.garden.seq or 1000000, tonumber(_duckEnv._DuckX_GardenSeq) or 1000000) + 1
+        _duckEnv._DuckX_GardenSeq = K.garden.seq
+        local seq = K.garden.seq
+        pcall(function()
+            GardenRequest:FireServer(seq, action, arg)
+        end)
+        return true
+    end
+
+    if GardenEvent then
+        addConn(GardenEvent.OnClientEvent:Connect(function(ev, payload)
+            if ev == "state" and type(payload) == "table" then
+                K.garden.state = payload
+                K.garden.lastStateAt = os.clock()
+                if payload.help == true and _duckEnv.DuckX_CONFIG.Auto_Carrot == true then
+                    task.defer(function() sendGarden("help", false) end)
+                end
+            elseif ev == "job" and type(payload) == "table" then
+                K.garden.job = payload
+            elseif ev == "stop" then
+                if K.garden.job and (payload == nil or K.garden.job.token == payload) then
+                    K.garden.job = nil
+                end
+            elseif ev == "message" then
+                K.garden.lastMsg = tostring(payload or "")
+            end
+        end))
+    end
+
+    local function refreshGardenState(force)
+        if not (GardenRequest and GardenRules) then return nil end
+        if not force and K.garden.state and (os.clock() - K.garden.lastStateAt) < 12 then
+            return K.garden.state
+        end
+        local prevAt = K.garden.lastStateAt
+        sendGarden("state", nil)
+        local deadline = os.clock() + 1.8
+        while K.running and not K.panicTriggered and K.garden.lastStateAt == prevAt and os.clock() < deadline do
+            task.wait(0.05)
+        end
+        return K.garden.state
+    end
+
+    local function isGardenBlocked()
+        if not (K.running and not K.panicTriggered and K.state.enabled and K.IsAlive()) then return true end
+        local ch = LocalPlayer.Character
+        local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+        if not hum or hum.Sit or hum.Health <= 0 then return true end
+        if ch:GetAttribute("SaimaiRagdoll") == true then return true end
+        for _, attr in ipairs({ "SaimaiDead", "SaimaiInLobby", "SaimaiInventoryOpen", "SaimaiCraftOpen", "SaimaiVendingOpen", "SaimaiAdminOpen", "SaimaiDressingOpen", "SaimaiBusy", "SaimaiCuffed" }) do
+            if LocalPlayer:GetAttribute(attr) == true then return true end
+        end
+        return false
+    end
+
+    local function decodeLivePlot(plotModel, srvNow)
+        if not (plotModel and plotModel.Parent) then return nil end
+        local watered = tonumber(plotModel:GetAttribute("Watered"))
+        local age = tonumber(plotModel:GetAttribute("Age"))
+        local stamp = tonumber(plotModel:GetAttribute("Stamp"))
+        if not (watered and age and stamp) then return nil end
+        local paused = plotModel:GetAttribute("Paused")
+        if not paused then
+            local dt = math.max(0, (srvNow or workspace:GetServerTimeNow()) - stamp)
+            age = math.min(watered * (GardenRules.dose or 120), age + dt)
+        end
+        return {
+            n = watered,
+            age = age,
+            slot = tonumber(plotModel:GetAttribute("Slot")) or 0,
+            fed = plotModel:GetAttribute("Fed") == true,
+            mine = plotModel:GetAttribute("Owner") == LocalPlayer.UserId,
+            paused = paused,
+            pos = plotModel:GetAttribute("Position"),
+            model = plotModel,
+        }
+    end
+
+    local function getOwnedLivePlots()
+        local out = {}
+        local folder = Workspace:FindFirstChild("SaimaiCarrotPlots")
+        if not folder then return out end
+        local srvNow = workspace:GetServerTimeNow()
+        for _, m in ipairs(folder:GetChildren()) do
+            local d = decodeLivePlot(m, srvNow)
+            if d and d.mine and not d.paused and typeof(d.pos) == "Vector3" then
+                table.insert(out, d)
+            end
+        end
+        return out
+    end
+
+    local function isSpotOverlappingAny(pos, reserved)
+        local folder = Workspace:FindFirstChild("SaimaiCarrotPlots")
+        if folder then
+            for _, child in ipairs(folder:GetChildren()) do
+                local p = child:GetAttribute("Position")
+                if typeof(p) == "Vector3" and GardenRules.overlap(pos, p) then
+                    return true
+                end
+            end
+        end
+        if reserved then
+            for _, rp in ipairs(reserved) do
+                if GardenRules.overlap(pos, rp) then return true end
+            end
+        end
+        return false
+    end
+
+    local function findNearestPlantSpot(originPos, reserved)
+        if not (GardenRules and typeof(originPos) == "Vector3") then return nil end
+        local rayParams = RaycastParams.new()
+        rayParams.FilterType = Enum.RaycastFilterType.Exclude
+        rayParams.RespectCanCollide = true
+        rayParams.IgnoreWater = false
+        local ex = {}
+        if LocalPlayer.Character then table.insert(ex, LocalPlayer.Character) end
+        local plotsFolder = Workspace:FindFirstChild("SaimaiCarrotPlots")
+        if plotsFolder then table.insert(ex, plotsFolder) end
+        rayParams.FilterDescendantsInstances = ex
+
+        local radii = { 6, 10, 14, 18, 24, 30, 38, 46, 56, 68, 82, 98, 116, 136, 160, 200, 240 }
+        local angles = 16
+        local bestPos, bestScore = nil, math.huge
+        local bridgePos = K.fish.currentSpot and typeof(K.fish.currentSpot.stand) == "Vector3" and K.fish.currentSpot.stand or nil
+        local maxCareDist = (GardenRules.careRadius or 50) - 6
+
+        for _, r in ipairs(radii) do
+            if bestPos and bestScore < 100 and r > bestScore + 12 then break end
+            for a = 0, angles - 1 do
+                local theta = (a / angles) * math.pi * 2
+                local candXZ = Vector3.new(originPos.X + math.cos(theta) * r, originPos.Y + 30, originPos.Z + math.sin(theta) * r)
+                local hit = Workspace:Raycast(candXZ, Vector3.new(0, -70, 0), rayParams)
+                if hit and hit.Material ~= Enum.Material.Water and hit.Normal.Y >= 0.85 then
+                    local resolvedPos = GardenRules.resolve(hit.Position)
+                    if resolvedPos and not isSpotOverlappingAny(resolvedPos, reserved) then
+                        local d = (resolvedPos - originPos).Magnitude
+                        local dBridge = bridgePos and (resolvedPos - bridgePos).Magnitude or 0
+                        local score = d + (bridgePos and (dBridge * 0.35 + (dBridge > maxCareDist and 500 or 0)) or 0)
+                        if score < bestScore then
+                            bestScore = score
+                            bestPos = resolvedPos
+                        end
+                    end
+                end
+            end
+        end
+        return bestPos
+    end
+
+    local function findNearestSeaRefillSpot(originPos)
+        if not (GardenRules and typeof(originPos) == "Vector3") then return nil end
+        if GardenRules.sea(originPos) then return originPos end
+        if K.fish.currentSpot and typeof(K.fish.currentSpot.stand) == "Vector3" and GardenRules.sea(K.fish.currentSpot.stand) then
+            return K.fish.currentSpot.stand
+        end
+
+        local rayParams = RaycastParams.new()
+        rayParams.FilterType = Enum.RaycastFilterType.Exclude
+        rayParams.RespectCanCollide = true
+        rayParams.IgnoreWater = false
+        if LocalPlayer.Character then rayParams.FilterDescendantsInstances = { LocalPlayer.Character } end
+
+        local radii = { 6, 12, 18, 26, 36, 48, 62, 78, 96, 116 }
+        local angles = 16
+        local bestPos, bestDist = nil, math.huge
+        for _, r in ipairs(radii) do
+            if bestPos and r > bestDist + 8 then break end
+            for a = 0, angles - 1 do
+                local theta = (a / angles) * math.pi * 2
+                local candXZ = Vector3.new(originPos.X + math.cos(theta) * r, originPos.Y + 25, originPos.Z + math.sin(theta) * r)
+                local hit = Workspace:Raycast(candXZ, Vector3.new(0, -60, 0), rayParams)
+                if hit and hit.Material ~= Enum.Material.Water and hit.Position.Y >= (GardenRules.seaMin or 619) then
+                    local standPos = hit.Position + Vector3.new(0, 3, 0)
+                    if GardenRules.sea(standPos) then
+                        local d = (standPos - originPos).Magnitude
+                        if d < bestDist then
+                            bestDist = d
+                            bestPos = hit.Position
+                        end
+                    end
+                end
+            end
+        end
+        return bestPos
+    end
+
+    local function performGardenAction(action, arg, expectedDuration)
+        if isGardenBlocked() then return false, "blocked" end
+        local waitOld = os.clock() + 4
+        while K.garden.job and os.clock() < waitOld do
+            if isGardenBlocked() then return false, "blocked" end
+            task.wait(0.05)
+        end
+        if K.garden.job then
+            sendGarden("cancel", K.garden.job.token)
+            task.wait(0.25)
+            K.garden.job = nil
+        end
+
+        local ch = LocalPlayer.Character
+        local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+        if hum then hum:Move(Vector3.zero) end
+
+        K.garden.lastMsg = ""
+        K.garden.lastActionAt = os.clock()
+        sendGarden(action, arg)
+
+        local startWait = os.clock() + 1.8
+        while not K.garden.job and os.clock() < startWait do
+            if isGardenBlocked() then return false, "blocked" end
+            if K.garden.lastMsg ~= "" then break end
+            task.wait(0.05)
+        end
+
+        if K.garden.job then
+            local maxWait = os.clock() + ((expectedDuration or 5) + 3.0)
+            while K.garden.job and os.clock() < maxWait do
+                if not (K.running and not K.panicTriggered and K.state.enabled and K.IsAlive()) then
+                    sendGarden("cancel", K.garden.job.token)
+                    K.garden.job = nil
+                    return false, "cancelled"
+                end
+                local fin = tonumber(K.garden.job.finish)
+                if fin and workspace:GetServerTimeNow() > (fin + 0.8) then
+                    break
+                end
+                task.wait(0.08)
+            end
+            K.garden.job = nil
+            K.state.lastProgressAt = os.clock()
+            task.wait(0.15)
+            return true, "done"
+        end
+        return false, (K.garden.lastMsg ~= "" and K.garden.lastMsg) or "no_job"
+    end
+
+    function K.SellCarrotsOnly()
+        if K.CountItem("Carrot") <= 0 then return true end
+        if not K.WaitReady(10, false, true) then return false end
+        local moneyBefore = K.GetTotalMoney(true)
+        local okSell = K.RetryUntil({
+            name = "SellCarrots",
+            interval = 0.6,
+            maxAttempts = 4,
+            action = function()
+                if K.CountItem("Carrot") <= 0 then return true, "empty" end
+                K.RefreshCoords()
+                local npcModel = Coords.sellerModel
+                local npcPos = Coords.sellerPos
+                local standPos = npcPos
+                if npcModel and npcModel.Parent then
+                    local okP, pv = pcall(function() return npcModel:GetPivot() end)
+                    if okP and typeof(pv) == "CFrame" then standPos = pv.Position + pv.LookVector * 4 end
+                end
+                local hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+                if not hrp then return false, "no_hrp" end
+                if (hrp.Position - npcPos).Magnitude > 8.5 then
+                    local okTP, errTP = K.SafeTP(standPos, { requireEnabled = true, lookAt = npcPos })
+                    if not okTP then return false, errTP or "tp_seller_failed" end
+                end
+                RemoteGate.waitCooldown("farmSell", 0.45)
+                local okOpen, resOpen = safeInvoke(FarmSellRemote, 6, "open")
+                if not (okOpen and type(resOpen) == "table" and resOpen.ok) then
+                    return false, "sell_open_failed"
+                end
+                farmSellWithConfirm("sell", "Carrot", "all")
+                return true, "sold"
+            end,
+            verify = function(ok, res)
+                if not ok then return false, res end
+                return K.CountItem("Carrot") == 0, "carrots_remaining"
+            end,
+        })
+        if okSell then
+            K.InvalidateBankCache()
+            local gain = math.max(0, K.GetTotalMoney(true) - moneyBefore)
+            K.state.totalProfit = K.state.totalProfit + gain
+            K.Notify("Sell Carrot", string.format("ขายแครอทสำเร็จ (+$%s)", formatNumber(gain)))
+            pcall(K.TryTransferOnce)
+        end
+        return okSell
+    end
+
+    function K.HasPendingGardenWork()
+        if _duckEnv.DuckX_CONFIG.Auto_Carrot ~= true then return false end
+        if not (GardenRules and GardenRequest) then return false end
+        if os.clock() < (K.garden.retryAfter or 0) then return false end
+        local st = K.garden.state
+        if not st then return true end
+
+        local hasCan = K.CountItem("GardenCan") >= 1
+        local canWaterLeft = tonumber(st.can) or 0
+        local seeds = K.CountItem("CarrotSeed")
+        local ferts = K.CountItem("GardenFertilizer")
+        local totalPlots = type(st.plots) == "table" and #st.plots or 0
+
+        if type(st.plots) == "table" then
+            for _, p in ipairs(st.plots) do
+                if not p.pos then return true end
+            end
+        end
+        if totalPlots < (GardenRules.limit or 6) and seeds >= 1 then
+            return true
+        end
+
+        for _, d in ipairs(getOwnedLivePlots()) do
+            if d.age >= (GardenRules.total or 360) then
+                return true
+            end
+            if GardenRules.canWater(d) and (canWaterLeft > 0 or hasCan) then
+                return true
+            end
+            if d.n > 0 and not d.fed and ferts >= 1 then
+                return true
+            end
+        end
+        return false
+    end
+
+    function K.RunGardenCycle()
+        if _duckEnv.DuckX_CONFIG.Auto_Carrot ~= true then return false end
+        if not (GardenRules and GardenRequest) then return false end
+        if isGardenBlocked() then return false end
+
+        local st = refreshGardenState(true)
+        if not st then
+            K.garden.retryAfter = os.clock() + 8
+            return false
+        end
+
+        local function walkNear(targetPos, radius)
+            if typeof(targetPos) ~= "Vector3" then return false end
+            local hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+            if not hrp then return false end
+            if (hrp.Position - targetPos).Magnitude <= (radius or 7.5) then return true end
+            return K.WalkAndSprintTo(targetPos, radius or 7.0)
+        end
+
+        local function ensureWaterInCan()
+            st = refreshGardenState(false) or st
+            if (tonumber(st.can) or 0) >= 1 then return true end
+            if K.CountItem("GardenCan") < 1 then return false end
+            local hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+            if not hrp then return false end
+            K.state.phase = "GARDEN_FILL"
+            K.state.travelInfo = "กำลังเดินไปเติมน้ำบัวที่ริมทะเล..."
+            local seaSpot = findNearestSeaRefillSpot(hrp.Position)
+            if not seaSpot then return false end
+            if not walkNear(seaSpot, 5.0) then return false end
+            local okFill = performGardenAction("fill", nil, (GardenRules.duration and GardenRules.duration.fill) or 2)
+            refreshGardenState(true)
+            return okFill
+        end
+
+        -- 1. Harvest ready carrots
+        local livePlots = getOwnedLivePlots()
+        table.sort(livePlots, function(a, b)
+            local hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+            if not hrp then return false end
+            return (a.pos - hrp.Position).Magnitude < (b.pos - hrp.Position).Magnitude
+        end)
+        for _, d in ipairs(livePlots) do
+            if isGardenBlocked() then return false end
+            if d.age >= (GardenRules.total or 360) then
+                if K.CountItem("Carrot") >= 22 then
+                    K.state.phase = "GARDEN_SELL"
+                    K.state.travelInfo = "กระเป๋าแครอทใกล้เต็ม กำลังไปขาย..."
+                    K.SellCarrotsOnly()
+                    if isGardenBlocked() then return false end
+                end
+                K.state.phase = "GARDEN_HARVEST"
+                K.state.travelInfo = "กำลังเดินไปเก็บเกี่ยวแครอท..."
+                if walkNear(d.pos, 7.5) then
+                    performGardenAction("harvest", d.model.Name, (GardenRules.duration and GardenRules.duration.harvest) or 3)
+                end
+            end
+        end
+
+        -- 2. Restore any unplaced plots (free) & plant up to 6 plots (walk-only)
+        st = refreshGardenState(true) or st
+        local reservedSpots = {}
+        if type(st.plots) == "table" then
+            for _, p in ipairs(st.plots) do
+                if isGardenBlocked() then return false end
+                if not p.pos then
+                    local hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+                    if not hrp then break end
+                    local spot = findNearestPlantSpot(hrp.Position, reservedSpots)
+                    if spot then
+                        table.insert(reservedSpots, spot)
+                        K.state.phase = "GARDEN_RESTORE"
+                        K.state.travelInfo = "กำลังเดินไปวางแปลงแครอทคืน..."
+                        if walkNear(spot, 7.5) then
+                            performGardenAction("restore", { pos = spot, id = p.id }, (GardenRules.duration and GardenRules.duration.restore) or 1)
+                        end
+                    end
+                end
+            end
+        end
+
+        st = refreshGardenState(true) or st
+        local curPlotCount = type(st.plots) == "table" and #st.plots or 0
+        while curPlotCount < (GardenRules.limit or 6) and K.CountItem("CarrotSeed") >= 1 do
+            if isGardenBlocked() then return false end
+            local hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+            if not hrp then break end
+            local spot = findNearestPlantSpot(hrp.Position, reservedSpots)
+            if not spot then
+                K.garden.retryAfter = os.clock() + 15
+                break
+            end
+            table.insert(reservedSpots, spot)
+            K.state.phase = "GARDEN_PLANT"
+            K.state.travelInfo = string.format("กำลังเดินไปปลูกแครอท (%d/6)...", curPlotCount + 1)
+            if walkNear(spot, 7.5) then
+                local okPlant = performGardenAction("plant", { pos = spot, id = nil }, (GardenRules.duration and GardenRules.duration.plant) or 5)
+                if not okPlant then break end
+                curPlotCount = curPlotCount + 1
+            else
+                break
+            end
+        end
+
+        -- 3. Water & fertilize all owned plots
+        livePlots = getOwnedLivePlots()
+        table.sort(livePlots, function(a, b)
+            local hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+            if not hrp then return false end
+            return (a.pos - hrp.Position).Magnitude < (b.pos - hrp.Position).Magnitude
+        end)
+        for _, d in ipairs(livePlots) do
+            if isGardenBlocked() then return false end
+            if GardenRules.canWater(d) then
+                if ensureWaterInCan() then
+                    K.state.phase = "GARDEN_WATER"
+                    K.state.travelInfo = "กำลังเดินไปรดน้ำแครอท..."
+                    if walkNear(d.pos, 7.5) then
+                        local okW = performGardenAction("water", d.model.Name, (GardenRules.duration and GardenRules.duration.water) or 3)
+                        if okW then
+                            d.n = d.n + 1
+                            st = refreshGardenState(false) or st
+                        end
+                    end
+                end
+            end
+            if d.n > 0 and not d.fed and K.CountItem("GardenFertilizer") >= 1 then
+                K.state.phase = "GARDEN_FEED"
+                K.state.travelInfo = "กำลังใส่ปุ๋ยแครอท (+1 หัว)..."
+                if walkNear(d.pos, 7.5) then
+                    performGardenAction("feed", d.model.Name, (GardenRules.duration and GardenRules.duration.feed) or 2)
+                end
+            end
+        end
+
+        -- 4. Top off watering can before returning to bridge if low
+        st = refreshGardenState(false) or st
+        if (tonumber(st.can) or 0) <= 2 and K.CountItem("GardenCan") >= 1 then
+            local hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+            if hrp then
+                local seaSpot = findNearestSeaRefillSpot(hrp.Position)
+                if seaSpot and walkNear(seaSpot, 5.0) then
+                    K.state.phase = "GARDEN_FILL"
+                    K.state.travelInfo = "กำลังเติมน้ำบัวสำรองก่อนกลับไปตกปลา..."
+                    performGardenAction("fill", nil, (GardenRules.duration and GardenRules.duration.fill) or 2)
+                end
+            end
+        end
+
+        -- 5. Sell if bag is nearly full after harvest
+        if K.CountItem("Carrot") >= 22 then
+            K.SellCarrotsOnly()
+        end
+
         return true
     end
 
@@ -4831,13 +5482,20 @@ do
         if not RPSet2Request then return false, "no_rpset2" end
         local minBait = math.max(1, tonumber(minBaitThreshold) or 1)
         local wantCoke = (includeCoke == true and K.state.autoEat == true)
+        local wantCarrot = (includeCoke == true and _duckEnv.DuckX_CONFIG.Auto_Carrot == true and GardenRules ~= nil and GardenRequest ~= nil)
 
         local curRod = K.CountItem("RodLv1") >= 1
         local curBait = K.CountItem("Balt")
         local curCoke = K.CountItem("Coke")
         local maxCokeLimit = K.GetLimit("Coke") or 20
         local needCokeNow = wantCoke and curCoke <= 5 and curCoke < maxCokeLimit
-        if curRod and curBait >= minBait and not needCokeNow then
+        local curCash = tonumber(LocalPlayer:GetAttribute("Cash")) or 0
+        local needGardenNow = wantCarrot and (
+            (K.CountItem("GardenCan") < 1 and curCash >= 500)
+            or (K.CountItem("CarrotSeed") < 6 and curCash >= 60)
+            or (K.CountItem("GardenFertilizer") < 6 and curCash >= 80)
+        )
+        if curRod and curBait >= minBait and not needCokeNow and not needGardenNow then
             return true
         end
 
@@ -4851,7 +5509,17 @@ do
                 local bagCoke = K.CountItem("Coke")
                 local maxCoke = K.GetLimit("Coke") or 20
                 local needCoke = (wantCoke and bagCoke <= 5 and bagCoke < maxCoke) and math.max(0, maxCoke - bagCoke) or 0
-                if bagRod and bagBait >= minBait and needCoke == 0 then return true, "bag_ready" end
+
+                local bagCan = K.CountItem("GardenCan")
+                local bagSeed = K.CountItem("CarrotSeed")
+                local bagFert = K.CountItem("GardenFertilizer")
+                local needCan = (wantCarrot and bagCan < 1) and 1 or 0
+                local needSeed = (wantCarrot and bagSeed < 6) and math.max(0, 18 - bagSeed) or 0
+                local needFert = (wantCarrot and bagFert < 6) and math.max(0, 18 - bagFert) or 0
+                local cashNow = tonumber(LocalPlayer:GetAttribute("Cash")) or 0
+                local wantGardenBuy = (needCan > 0 and cashNow >= 500) or (needSeed > 0 and cashNow >= 60) or (needFert > 0 and cashNow >= 80)
+
+                if bagRod and bagBait >= minBait and needCoke == 0 and not wantGardenBuy then return true, "bag_ready" end
 
                 local hasRod, baitCount = bagRod, bagBait
                 if not bagRod or bagBait < minBait then
@@ -4863,11 +5531,12 @@ do
                     hasRod = bagRod or (((st.rods or {})[1] or {}).owned == true) or (tonumber(st.rodLevel) or 0) >= 1
                     baitCount = math.max(bagBait, tonumber(((st.baits or {})[1] or {}).count) or tonumber(st.bait) or 0)
                 end
-                if hasRod and baitCount >= minBait and needCoke == 0 then return true, "state_ready" end
+                if hasRod and baitCount >= minBait and needCoke == 0 and not wantGardenBuy then return true, "state_ready" end
 
                 K.state.phase = "BUY_FISH_GEAR"
-                K.state.travelInfo = "กำลังแวะเติมอุปกรณ์/เหยื่อ/โค้ก..."
+                K.state.travelInfo = "กำลังแวะเติมอุปกรณ์/เหยื่อ/โค้ก/แครอท..."
                 local minCost = (not hasRod and 500 or 0) + (baitCount < minBait and 20 or 0) + ((hasRod and baitCount >= minBait and needCoke > 0) and 100 or 0)
+                if minCost == 0 and wantGardenBuy then minCost = (needCan > 0 and 500) or (needSeed > 0 and 60) or 80 end
                 local okOpen, accountOrErr, balance, receipt = K.OpenNearestVending(math.max(20, minCost))
                 if not okOpen then
                     K.CloseVendingUI()
@@ -4885,13 +5554,13 @@ do
                 if baitCount <= 0 and needBait > 0 and (money - (hasRod and 0 or 500)) < 20 then
                     K.CloseVendingUI(); task.wait(1.5); return false, "no_cash_for_bait"
                 end
-                if hasRod and baitCount > 0 and money < 20 and (needCoke <= 0 or money < 100) then
+                if hasRod and baitCount > 0 and money < 20 and (needCoke <= 0 or money < 100) and not ((needCan > 0 and money >= 500) or (needSeed > 0 and money >= 60) or (needFert > 0 and money >= 80)) then
                     K.CloseVendingUI(); return true, "has_min_gear"
                 end
 
                 local maxPerTx = (VendingConfig and tonumber(VendingConfig.MaxQuantity)) or 99
                 local boughtAny = false
-                while K.running and not K.panicTriggered and K.state.enabled and ((not hasRod) or (needBait > 0 and money >= 20) or (needCoke > 0 and money >= 100)) do
+                while K.running and not K.panicTriggered and K.state.enabled and ((not hasRod) or (needBait > 0 and money >= 20) or (needCoke > 0 and money >= 100) or (needCan > 0 and money >= 500) or (needSeed > 0 and money >= 60) or (needFert > 0 and money >= 80)) do
                     local cart, slotsLeft = {}, maxPerTx
                     if not hasRod then
                         table.insert(cart, { id = "RodLv1", qty = 1 })
@@ -4914,6 +5583,31 @@ do
                             table.insert(cart, { id = "Coke", qty = buyCoke })
                             money = money - (buyCoke * 100)
                             needCoke = needCoke - buyCoke
+                            slotsLeft = slotsLeft - buyCoke
+                        end
+                    end
+                    if needCan > 0 and money >= 500 and slotsLeft > 0 then
+                        table.insert(cart, { id = "GardenCan", qty = 1 })
+                        money = money - 500
+                        needCan = 0
+                        slotsLeft = slotsLeft - 1
+                    end
+                    if needSeed > 0 and money >= 60 and slotsLeft > 0 then
+                        local buySeed = math.min(needSeed, math.floor(money / 60), slotsLeft)
+                        if buySeed > 0 then
+                            table.insert(cart, { id = "CarrotSeed", qty = buySeed })
+                            money = money - (buySeed * 60)
+                            needSeed = needSeed - buySeed
+                            slotsLeft = slotsLeft - buySeed
+                        end
+                    end
+                    if needFert > 0 and money >= 80 and slotsLeft > 0 then
+                        local buyFert = math.min(needFert, math.floor(money / 80), slotsLeft)
+                        if buyFert > 0 then
+                            table.insert(cart, { id = "GardenFertilizer", qty = buyFert })
+                            money = money - (buyFert * 80)
+                            needFert = needFert - buyFert
+                            slotsLeft = slotsLeft - buyFert
                         end
                     end
                     if #cart == 0 then break end
@@ -5087,6 +5781,14 @@ do
         end
 
         if K.fish.casting or K.fish.inGame then
+            if not K.fish.inGame and K.HasPendingGardenWork() then
+                safeInvoke(RPSet2Request, 4, "fishStop")
+                K.fish.casting = false
+                K.fish.activeToken = nil
+                task.wait(0.25)
+                K.RunGardenCycle()
+                return
+            end
             local ch = LocalPlayer.Character
             local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
             local hum = ch and ch:FindFirstChildOfClass("Humanoid")
@@ -5126,8 +5828,9 @@ do
         local fz = Workspace:FindFirstChild("SaimaiFishingZone")
         local inWater = (hum:GetState() == Enum.HumanoidStateType.Swimming) or (ch:GetAttribute("SaimaiInWater") == true)
         local alreadyInFishZone = (fz and fz:IsA("BasePart")) and (not RPSet2Config or RPSet2Config.inFishingZone(hrp.Position)) and (not inWater) and hrp.Position.Y >= 632.0
-        local alreadyNearBridge = (not inWater) and hrp.Position.Y >= 632.0
-            and (Vector2.new(hrp.Position.X - 7200, hrp.Position.Z + 125)).Magnitude <= 220
+        local fzCenter = (fz and fz:IsA("BasePart")) and fz.Position or Vector3.new(7267, 634, -112)
+        local alreadyNearBridge = hrp.Position.Y >= 615.0
+            and (Vector2.new(hrp.Position.X - fzCenter.X, hrp.Position.Z - fzCenter.Z)).Magnitude <= 450
             and not Workspace:FindFirstChild(LocalPlayer.Name .. "sVehicle")
         local atBridge = alreadyInFishZone or alreadyNearBridge
 
@@ -5147,8 +5850,9 @@ do
         fz = Workspace:FindFirstChild("SaimaiFishingZone")
         inWater = (hum:GetState() == Enum.HumanoidStateType.Swimming) or (ch:GetAttribute("SaimaiInWater") == true)
         alreadyInFishZone = (fz and fz:IsA("BasePart")) and (not RPSet2Config or RPSet2Config.inFishingZone(hrp.Position)) and (not inWater) and hrp.Position.Y >= 632.0
-        alreadyNearBridge = (not inWater) and hrp.Position.Y >= 632.0
-            and (Vector2.new(hrp.Position.X - 7200, hrp.Position.Z + 125)).Magnitude <= 220
+        fzCenter = (fz and fz:IsA("BasePart")) and fz.Position or Vector3.new(7267, 634, -112)
+        alreadyNearBridge = hrp.Position.Y >= 615.0
+            and (Vector2.new(hrp.Position.X - fzCenter.X, hrp.Position.Z - fzCenter.Z)).Magnitude <= 450
             and not Workspace:FindFirstChild(LocalPlayer.Name .. "sVehicle")
 
         if not alreadyInFishZone and not alreadyNearBridge then
@@ -5186,20 +5890,31 @@ do
         hum = ch and ch:FindFirstChildOfClass("Humanoid")
         if not (hrp and hum) then return end
 
-        if (not K.fish.currentSpot or not K.fish.currentSpot.stand) or isSpotCrowded(hrp.Position, 4.5) then
+        if K.HasPendingGardenWork() then
+            K.RunGardenCycle()
+            return
+        end
+
+        if (not K.fish.currentSpot or not K.fish.currentSpot.stand) or isSpotCrowded(K.fish.currentSpot.stand, 4.5) then
             local sPos, wPos = pickNearestUncrowdedBridgeSpot(hrp.Position)
             K.fish.currentSpot = { stand = sPos, water = wPos }
-            if (Vector2.new(hrp.Position.X - sPos.X, hrp.Position.Z - sPos.Z)).Magnitude > 3.0 then
-                K.state.phase = "WALK_TO_FISH"
-                local walked = K.WalkAndSprintTo(sPos, 2.5)
-                if not walked and K.state.enabled and K.running and K.IsAlive() then
-                    hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
-                    if hrp and (Vector2.new(hrp.Position.X - sPos.X, hrp.Position.Z - sPos.Z)).Magnitude > 3.5 then
-                        K.SafeTP(sPos, { requireEnabled = true, arriveRadius = 2.5 })
-                    end
+        end
+
+        local curStand = K.fish.currentSpot and K.fish.currentSpot.stand
+        if curStand and ((Vector2.new(hrp.Position.X - curStand.X, hrp.Position.Z - curStand.Z)).Magnitude > 3.0 or math.abs(hrp.Position.Y - curStand.Y) > 4.0 or not alreadyInFishZone) then
+            K.state.phase = "WALK_TO_FISH"
+            local walked = K.WalkAndSprintTo(curStand, 2.5)
+            if not walked and K.state.enabled and K.running and K.IsAlive() then
+                hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+                if hrp and ((Vector2.new(hrp.Position.X - curStand.X, hrp.Position.Z - curStand.Z)).Magnitude > 3.5 or math.abs(hrp.Position.Y - curStand.Y) > 4.0) then
+                    K.SafeTP(curStand, { requireEnabled = true, arriveRadius = 2.5 })
                 end
-                if not (K.state.enabled and K.running) then return end
             end
+            if not (K.state.enabled and K.running) then return end
+            ch = LocalPlayer.Character
+            hrp = ch and ch:FindFirstChild("HumanoidRootPart")
+            hum = ch and ch:FindFirstChildOfClass("Humanoid")
+            if not (hrp and hum) then return end
         end
 
         local waterPos = K.fish.currentSpot.water
@@ -5444,47 +6159,68 @@ do
     end
 
     local function realmShift()
-        local servers = cachedLobbyServers
-        if #servers == 0 or (os.clock() - cachedLobbyAt) > 90 then
-            servers = fetchLobbyServers(LOBBY_PLACE_ID)
-        end
+        local lastTpErr = ""
         local tpFailed = false
         local failedConn = TeleportService.TeleportInitFailed:Connect(function(_, tpResult, errMsg)
             tpFailed = true
-            K.state.lastError = "Hop retry: " .. tostring(tpResult) .. " " .. tostring(errMsg)
+            lastTpErr = tostring(tpResult) .. " " .. tostring(errMsg)
         end)
 
-        for _ = 1, 6 do
-            local valid = {}
-            for _, srv in ipairs(servers) do
-                if type(srv) == "table" and srv.id and srv.id ~= game.JobId and not failedJobIds[srv.id] then
-                    table.insert(valid, srv.id)
+        local attempt = 0
+        while LocalPlayer.Parent and K.panicTriggered do
+            attempt = attempt + 1
+            tpFailed = false
+
+            -- Alternate between direct Lobby matchmaker (cleanest) and specific non-full Lobby instance
+            local usedInstance = false
+            if (attempt % 2) == 0 then
+                local servers = cachedLobbyServers
+                if #servers == 0 or (os.clock() - cachedLobbyAt) > 60 then
+                    servers = fetchLobbyServers(LOBBY_PLACE_ID)
                 end
-            end
-            if #valid == 0 then
-                servers = fetchLobbyServers(LOBBY_PLACE_ID)
+                local valid = {}
                 for _, srv in ipairs(servers) do
                     if type(srv) == "table" and srv.id and srv.id ~= game.JobId and not failedJobIds[srv.id] then
-                        table.insert(valid, srv.id)
+                        if (tonumber(srv.maxPlayers) or 0) - (tonumber(srv.playing) or 0) >= 2 then
+                            table.insert(valid, srv.id)
+                        end
                     end
                 end
+                if #valid == 0 then
+                    servers = fetchLobbyServers(LOBBY_PLACE_ID)
+                    for _, srv in ipairs(servers) do
+                        if type(srv) == "table" and srv.id and srv.id ~= game.JobId and not failedJobIds[srv.id] then
+                            table.insert(valid, srv.id)
+                        end
+                    end
+                end
+                if #valid > 0 then
+                    local chosen = valid[math.random(1, math.min(#valid, 8))]
+                    failedJobIds[chosen] = true
+                    usedInstance = true
+                    pcall(function() TeleportService:TeleportToPlaceInstance(LOBBY_PLACE_ID, chosen, LocalPlayer) end)
+                end
             end
-            if #valid == 0 then break end
-            local chosen = valid[math.random(1, math.min(#valid, 8))]
-            tpFailed = false
-            failedJobIds[chosen] = true
-            local okTp = pcall(function() TeleportService:TeleportToPlaceInstance(LOBBY_PLACE_ID, chosen, LocalPlayer) end)
-            if okTp then
-                local waitUntil = os.clock() + 3.5
-                while not tpFailed and os.clock() < waitUntil do task.wait(0.1) end
+
+            if not usedInstance then
+                pcall(function() TeleportService:Teleport(LOBBY_PLACE_ID, LocalPlayer) end)
+            end
+
+            -- Wait up to 7.5s for teleport to complete; break early if TeleportInitFailed fires
+            local waitUntil = os.clock() + 7.5
+            while LocalPlayer.Parent and K.panicTriggered and not tpFailed and os.clock() < waitUntil do
+                task.wait(0.15)
+            end
+
+            if tpFailed and lastTpErr ~= "" then
+                K.state.lastError = "Hop retry (" .. tostring(attempt) .. "): " .. lastTpErr
+                -- Wait out Roblox Flooded cooldown before next attempt
+                task.wait(4.0)
+            else
+                task.wait(1.0)
             end
         end
         pcall(function() failedConn:Disconnect() end)
-
-        for _ = 1, 5 do
-            pcall(function() TeleportService:Teleport(LOBBY_PLACE_ID, LocalPlayer) end)
-            task.wait(2.5)
-        end
     end
 
     local function triggerEmergency(player, reason)
@@ -5516,6 +6252,13 @@ do
         task.spawn(function()
             pcall(function()
                 if RPSet2Request then RPSet2Request:InvokeServer("fishStop") end
+            end)
+            pcall(function()
+                if K.garden and K.garden.job and K.garden.job.token and GardenRequest then
+                    K.garden.seq = (K.garden.seq or 0) + 1
+                    GardenRequest:FireServer(K.garden.seq, "cancel", K.garden.job.token)
+                    K.garden.job = nil
+                end
             end)
         end)
         task.spawn(realmShift)
@@ -5593,6 +6336,13 @@ function K.StopFarm(reason)
     K.state.travelInfo = ""
     if (K.fish.casting or K.fish.inGame) and RPSet2Request then
         pcall(function() RPSet2Request:InvokeServer("fishStop") end)
+    end
+    if K.garden and K.garden.job and K.garden.job.token and GardenRequest then
+        pcall(function()
+            K.garden.seq = (K.garden.seq or 0) + 1
+            GardenRequest:FireServer(K.garden.seq, "cancel", K.garden.job.token)
+            K.garden.job = nil
+        end)
     end
     K.fish.casting = false
     K.fish.inGame = false
