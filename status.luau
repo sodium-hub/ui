@@ -110,8 +110,6 @@ local K = {
         cachedCarSpeed = nil,
         cachedCarEngPct = 100,
         cachedCarFuelPct = 100,
-        noclipParts = {},
-        vehBodyNoclip = {},
     },
 }
 
@@ -3013,9 +3011,6 @@ do
     }
 
     local cachedFuelStations, cachedFuelStationsAt = nil, 0
-    local vehicleNoclipOv = OverlapParams.new()
-    vehicleNoclipOv.FilterType = Enum.RaycastFilterType.Exclude
-    local lastEntityNoclipAt = 0
 
     local function parseRichNumber(txt)
         if type(txt) ~= "string" then return nil end
@@ -3791,83 +3786,6 @@ do
         return seat
     end
 
-    function K.ClearVehicleNoclip()
-        for p in pairs(K.fish.noclipParts) do
-            if p and p.Parent then pcall(function() p.CanCollide = true end) end
-        end
-        K.fish.noclipParts = {}
-        for p in pairs(K.fish.vehBodyNoclip) do
-            if p and p.Parent then pcall(function() p.CanCollide = true end) end
-        end
-        K.fish.vehBodyNoclip = {}
-    end
-
-    local function stepVehicleNoclip(veh, seat)
-        local noclip = K.fish.noclipParts
-        local bodyNoclip = K.fish.vehBodyNoclip
-        local seatY = seat.Position.Y
-        local nowClk = os.clock()
-
-        if veh and veh.Parent then
-            for _, d in ipairs(veh:GetDescendants()) do
-                if d:IsA("BasePart") and d ~= seat and d.CanCollide then
-                    local lname = d.Name:lower()
-                    local isWheel = lname:find("wheel") or lname:find("tire") or lname:find("rim") or (d:FindFirstAncestor("Wheels") ~= nil)
-                    if not isWheel then
-                        pcall(function() d.CanCollide = false end)
-                        bodyNoclip[d] = true
-                    end
-                end
-            end
-        end
-
-        if (nowClk - lastEntityNoclipAt) >= 0.45 then
-            lastEntityNoclipAt = nowClk
-            for _, plr in ipairs(Players:GetPlayers()) do
-                if plr ~= LocalPlayer and plr.Character then
-                    for _, d in ipairs(plr.Character:GetDescendants()) do
-                        if d:IsA("BasePart") and d.CanCollide and not noclip[d] then
-                            pcall(function() d.CanCollide = false end)
-                            noclip[d] = true
-                        end
-                    end
-                end
-            end
-            for _, obj in ipairs(Workspace:GetChildren()) do
-                if obj ~= veh and obj:IsA("Model") and obj.Name:sub(-8) == "sVehicle" then
-                    for _, d in ipairs(obj:GetDescendants()) do
-                        if d:IsA("BasePart") and d.CanCollide and not noclip[d] then
-                            pcall(function() d.CanCollide = false end)
-                            noclip[d] = true
-                        end
-                    end
-                end
-            end
-        end
-
-        local filter = { veh }
-        if LocalPlayer.Character then table.insert(filter, LocalPlayer.Character) end
-        vehicleNoclipOv.FilterDescendantsInstances = filter
-        local spd = Vector3.new(seat.AssemblyLinearVelocity.X, 0, seat.AssemblyLinearVelocity.Z).Magnitude
-        local fwdXZ = Vector3.new(seat.CFrame.LookVector.X, 0, seat.CFrame.LookVector.Z)
-        local scanCenters = { seat.Position }
-        if spd > 12 and fwdXZ.Magnitude > 0.05 then
-            table.insert(scanCenters, seat.Position + fwdXZ.Unit * math.clamp(spd * 0.25, 10, 32))
-        end
-        for _, center in ipairs(scanCenters) do
-            for _, p in ipairs(Workspace:GetPartBoundsInRadius(center, 42, vehicleNoclipOv)) do
-                if p:IsA("BasePart") and p.CanCollide and p.Name ~= "Terrain" then
-                    local topY = p.Position.Y + p.Size.Y * 0.5
-                    local isFlatRoad = (p.Size.Y <= 4.5) and (math.min(p.Size.X, p.Size.Z) >= 10) and (p.Position.Y <= seatY + 0.4)
-                    if topY > (seatY - 0.6) and not isFlatRoad then
-                        pcall(function() p.CanCollide = false end)
-                        noclip[p] = true
-                    end
-                end
-            end
-        end
-    end
-
     local function driveVehicleWithGpsTo(veh, seat, targetPos, stopRadius, storeModel)
         local carMobileAction = LocalPlayer:FindFirstChild("SaimaiCarMobileAction") or LocalPlayer:WaitForChild("SaimaiCarMobileAction", 2)
         local actionMap = { W = "Car_Gas", S = "Car_Brake", A = "Car_Left", D = "Car_Right" }
@@ -3982,13 +3900,12 @@ do
 
         local vehName = LocalPlayer.Name .. "sVehicle"
         local hum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
-        local stuckSince, stuckCount, lastPulseAt, lastStoreTryAt, lastNoclipAt, lastHazardAt = nil, 0, 0, 0, 0, 0
+        local stuckSince, stuckCount, lastPulseAt, lastStoreTryAt, lastHazardAt = nil, 0, 0, 0, 0
         local hazardSteer, minDistSeen, fellInWater, estBrakeDecel, prevHorizSpeed = 0, math.huge, false, 85, 0
         local prevLoopClk = os.clock()
         local deadline = os.clock() + 90
 
         for _, k in ipairs({ "W", "S", "A", "D" }) do fireDriveAction(k, false) end
-        stepVehicleNoclip(veh, seat)
         -- Compute GPS route in parallel while engine finishes starting
         buildRealtimeRoute(seat.Position, targetPos)
         local engWait = os.clock() + 1.2
@@ -4024,10 +3941,6 @@ do
             local dt = math.clamp(nowClk - prevLoopClk, 0.005, 0.15)
             prevLoopClk = nowClk
 
-            if (nowClk - lastNoclipAt) >= 0.05 then
-                lastNoclipAt = nowClk
-                stepVehicleNoclip(veh, seat)
-            end
             local pos = seat.Position
             if not (storeModel and storeModel.Parent) then
                 storeModel = findNearestSpawnerByPrefix("Store", targetPos, 250)
@@ -4215,7 +4128,6 @@ do
                     stuckSince = nowClk
                 elseif (nowClk - stuckSince) > 1.1 then
                     stuckCount = stuckCount + 1
-                    stepVehicleNoclip(veh, seat)
                     local unstickFwd = keyState.S and not keyState.W
                     setDriveKeys(unstickFwd, not unstickFwd, not keyState.A, keyState.A)
                     task.wait(0.55)
@@ -4243,7 +4155,6 @@ do
             seat.AssemblyAngularVelocity = Vector3.zero
         end
         setDriveKeys(false, false, false, false)
-        K.ClearVehicleNoclip()
 
         if vehBroken then return false, "BROKEN" end
         if driverLost then return false, "DRIVER_LOST" end
@@ -5356,7 +5267,6 @@ do
 
         pcall(function() RunService:UnbindFromRenderStep("DuckX_WalkAnim") end)
         pcall(K.ReleaseAllBackgroundInputs)
-        pcall(K.ClearVehicleNoclip)
         K.fish.casting = false
         K.fish.inGame = false
         K.fish.activeToken = nil
@@ -5439,7 +5349,6 @@ end
 
 function K.StopFarm(reason)
     K.ReleaseAllBackgroundInputs()
-    K.ClearVehicleNoclip()
     K.state.enabled = false
     K.state.autoEat = false
     K.state.fastRecovery = false
