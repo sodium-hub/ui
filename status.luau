@@ -3092,6 +3092,11 @@ do
         local waypoints = {}
         local segIdx = 1
         local hasValidPath = false
+        local function isUnderOverhead(pos)
+            local upHit = Workspace:Raycast(pos + Vector3.new(0, 2.0, 0), Vector3.new(0, 18.0, 0), obsParams)
+            return upHit ~= nil
+        end
+
         local function snapToDryOffset(pos)
             local cands = { pos }
             for _, off in ipairs({
@@ -3099,7 +3104,7 @@ do
                 Vector3.new(0, 0, 3), Vector3.new(0, 0, -3),
             }) do
                 local h = Workspace:Raycast(pos + off + Vector3.new(0, 4, 0), Vector3.new(0, -10, 0), groundParams)
-                if h and h.Material ~= Enum.Material.Water and h.Normal.Y >= 0.55 then
+                if h and h.Material ~= Enum.Material.Water and h.Normal.Y >= 0.55 and math.abs((h.Position.Y + 3) - pos.Y) <= 5.0 then
                     table.insert(cands, h.Position + Vector3.new(0, 3, 0))
                 end
             end
@@ -3163,8 +3168,71 @@ do
                 if not g or g.Material == Enum.Material.Water or g.Normal.Y < 0.55 then
                     penalty = penalty + 30
                 end
+                if math.abs(b.Y - targetPos.Y) > 4.5 and isUnderOverhead(b) then
+                    penalty = penalty + 35
+                end
+            end
+            local lastPt = list[#list] and list[#list].Position
+            if lastPt then
+                if math.abs(lastPt.Y - targetPos.Y) > 4.5 then
+                    penalty = penalty + 1200
+                end
+                local endXZ = Vector2.new(lastPt.X - targetPos.X, lastPt.Z - targetPos.Z).Magnitude
+                if endXZ > 6.5 then
+                    penalty = penalty + 400
+                end
             end
             return totalLen + penalty
+        end
+
+        local function findBridgeEscapePath(startPos, goalPos, optsList)
+            local radii = { 14, 24, 38, 55, 75, 95 }
+            local subOpts = optsList[2] or optsList[1]
+            local bestCombined, bestLen = nil, math.huge
+            local tried = 0
+            for _, r in ipairs(radii) do
+                if bestCombined and r > bestLen + 15 then break end
+                for a = 0, 15 do
+                    local th = (a / 16) * math.pi * 2
+                    local probe = Vector3.new(startPos.X + math.cos(th) * r, startPos.Y + 12, startPos.Z + math.sin(th) * r)
+                    local h = Workspace:Raycast(probe, Vector3.new(0, -32, 0), groundParams)
+                    if h and h.Material ~= Enum.Material.Water and h.Normal.Y >= 0.65 then
+                        local candPos = h.Position + Vector3.new(0, 3.0, 0)
+                        if not isUnderOverhead(candPos) and math.abs(candPos.Y - startPos.Y) <= 6.5 then
+                            tried = tried + 1
+                            local p2 = PathfindingService:CreatePath(subOpts)
+                            local ok2 = pcall(function() p2:ComputeAsync(candPos, goalPos) end)
+                            if ok2 and p2.Status == Enum.PathStatus.Success then
+                                local l2 = p2:GetWaypoints()
+                                local end2 = l2 and l2[#l2] and l2[#l2].Position
+                                if #l2 >= 2 and end2 and math.abs(end2.Y - goalPos.Y) <= 4.5 and Vector2.new(end2.X - goalPos.X, end2.Z - goalPos.Z).Magnitude <= 6.5 then
+                                    local p1 = PathfindingService:CreatePath(subOpts)
+                                    local ok1 = pcall(function() p1:ComputeAsync(startPos, candPos) end)
+                                    local l1 = (ok1 and p1.Status == Enum.PathStatus.Success) and p1:GetWaypoints() or nil
+                                    if (l1 and #l1 >= 2) or isSegmentSafeAndClear(startPos, candPos) then
+                                        local combined = {}
+                                        if l1 and #l1 >= 2 then
+                                            for _, wp in ipairs(l1) do table.insert(combined, wp) end
+                                        else
+                                            table.insert(combined, { Position = startPos, Action = Enum.PathWaypointAction.Walk })
+                                            table.insert(combined, { Position = candPos, Action = Enum.PathWaypointAction.Walk })
+                                        end
+                                        for k = 2, #l2 do table.insert(combined, l2[k]) end
+                                        local len = scorePath(combined)
+                                        if len < bestLen then
+                                            bestLen = len
+                                            bestCombined = combined
+                                        end
+                                        if len < 220 then return bestCombined end
+                                    end
+                                end
+                            end
+                            if tried >= 18 and bestCombined then return bestCombined end
+                        end
+                    end
+                end
+            end
+            return bestCombined
         end
 
         local function computeWaypoints()
@@ -3185,6 +3253,14 @@ do
                     WaypointSpacing = 4,
                     Costs = { Water = math.huge, Mud = 10 },
                 },
+                {
+                    AgentRadius = 1.2,
+                    AgentHeight = 5.0,
+                    AgentCanJump = false,
+                    AgentCanClimb = false,
+                    WaypointSpacing = 4,
+                    Costs = { Water = math.huge, Mud = 10 },
+                },
             }
             local inWaterNow = (hum:GetState() == Enum.HumanoidStateType.Swimming) or (ch:GetAttribute("SaimaiInWater") == true) or (hrp.Position.Y < 624.5)
             if inWaterNow then
@@ -3199,6 +3275,7 @@ do
             end
             local startCands = inWaterNow and { hrp.Position } or snapToDryOffset(hrp.Position)
             local goalCands = snapToDryOffset(targetPos)
+            local bestOverall, bestOverallScore = nil, math.huge
             for _, opts in ipairs(optsList) do
                 local bestRaw, bestScore = nil, math.huge
                 local foundCount = 0
@@ -3215,18 +3292,37 @@ do
                                     bestRaw = list
                                 end
                                 foundCount = foundCount + 1
-                                if foundCount >= 2 then break end
+                                if foundCount >= 2 and sc < 800 then break end
                             end
                         end
                     end
-                    if foundCount >= 2 then break end
+                    if foundCount >= 2 and bestScore < 800 then break end
                 end
-                if bestRaw then
+                if bestRaw and bestScore < bestOverallScore then
+                    bestOverall = bestRaw
+                    bestOverallScore = bestScore
+                end
+                if bestRaw and bestScore < 800 then
                     waypoints = smoothWaypoints(bestRaw)
                     segIdx = 1
                     hasValidPath = true
                     return true
                 end
+            end
+            if not inWaterNow and (isUnderOverhead(hrp.Position) or math.abs(hrp.Position.Y - targetPos.Y) > 4.5 or bestOverallScore >= 800) then
+                local escPath = findBridgeEscapePath(hrp.Position, targetPos, optsList)
+                if escPath and #escPath >= 2 then
+                    waypoints = smoothWaypoints(escPath)
+                    segIdx = 1
+                    hasValidPath = true
+                    return true
+                end
+            end
+            if bestOverall and bestOverallScore < 1000 then
+                waypoints = smoothWaypoints(bestOverall)
+                segIdx = 1
+                hasValidPath = true
+                return true
             end
             waypoints = {
                 { Position = hrp.Position, Action = Enum.PathWaypointAction.Walk },
@@ -3454,6 +3550,29 @@ do
             return bestShore
         end
 
+        local escapeUntil, escapeDir = 0, nil
+        local function findOpenEscapeDir(curPos)
+            local bestDir, bestScore = nil, -math.huge
+            for a = 0, 11 do
+                local th = (a / 12) * math.pi * 2
+                local dir = Vector3.new(math.cos(th), 0, math.sin(th))
+                if isHeadingClear(curPos, dir, 5.5, true) then
+                    local probePos = curPos + dir * 10
+                    local gHit = Workspace:Raycast(probePos + Vector3.new(0, 4, 0), Vector3.new(0, -14, 0), groundParams)
+                    if gHit and gHit.Material ~= Enum.Material.Water and gHit.Normal.Y >= 0.55 then
+                        local sc = isUnderOverhead(gHit.Position) and 0 or 50
+                        local farHit = Workspace:Spherecast(Vector3.new(curPos.X, curPos.Y + 0.35, curPos.Z), 0.85, dir * 14, obsParams)
+                        sc = sc + (farHit and farHit.Distance or 14)
+                        if sc > bestScore then
+                            bestScore = sc
+                            bestDir = dir
+                        end
+                    end
+                end
+            end
+            return bestDir
+        end
+
         local recomputeAt = 0
         local function stepWalkTo()
             local nowClock = os.clock()
@@ -3504,9 +3623,15 @@ do
                 computeWaypoints()
             end
 
+            if os.clock() < escapeUntil and escapeDir then
+                activeMoveDir = blendMoveDir(escapeDir, dt, true)
+                return
+            end
+
             local lastWp = waypoints[#waypoints] and waypoints[#waypoints].Position or targetPos
             local distToLastWp = Vector2.new(lastWp.X - curPos.X, lastWp.Z - curPos.Z).Magnitude
-            local pursuitPt = ((segIdx >= #waypoints - 1 and distToLastWp <= 4.0) or (totalDist <= 5.5 and isSegmentSafeAndClear(curPos - Vector3.new(0, 2.5, 0), targetPos)))
+            local sameLayerGoal = math.abs((curPos.Y - 2.5) - targetPos.Y) <= 4.5
+            local pursuitPt = (sameLayerGoal and ((segIdx >= #waypoints - 1 and distToLastWp <= 4.0) or (totalDist <= 5.5 and isSegmentSafeAndClear(curPos - Vector3.new(0, 2.5, 0), targetPos))))
                 and targetPos
                 or getPurePursuitTarget(curPos, totalDist)
 
@@ -3515,17 +3640,26 @@ do
             if lookDiff.Magnitude > 0.05 then
                 local desiredDir = lookDiff.Unit
                 local mv = desiredDir
-                local checkDist = math.min(lookDiff.Magnitude, 3.2)
+                if not hasValidPath and (isUnderOverhead(curPos) or (not sameLayerGoal and totalDist < 20)) then
+                    local esc = findOpenEscapeDir(curPos)
+                    if esc then
+                        mv = esc
+                        if (nowClock - recomputeAt) > 0.90 then
+                            recomputeAt = nowClock
+                            refreshLosFilter()
+                            computeWaypoints()
+                        end
+                        activeMoveDir = blendMoveDir(mv, dt, true)
+                        return
+                    end
+                end
+                local checkDist = math.min(lookDiff.Magnitude, 3.6)
                 if not isHeadingClear(curPos, desiredDir, checkDist, not hasValidPath) then
+                    mv = computeSteeredDir(curPos, desiredDir, math.min(lookDiff.Magnitude, totalDist), hasValidPath)
                     if (nowClock - recomputeAt) > 0.60 then
                         recomputeAt = nowClock
                         refreshLosFilter()
                         computeWaypoints()
-                        pursuitPt = getPurePursuitTarget(curPos, totalDist)
-                        local newDiff = Vector3.new(pursuitPt.X - curPos.X, 0, pursuitPt.Z - curPos.Z)
-                        if newDiff.Magnitude > 0.05 then mv = newDiff.Unit end
-                    elseif not hasValidPath then
-                        mv = computeSteeredDir(curPos, desiredDir, math.min(lookDiff.Magnitude, totalDist), false)
                     end
                 end
                 activeMoveDir = blendMoveDir(mv, dt, snapClose)
@@ -3546,6 +3680,7 @@ do
         local deadline = os.clock() + 30
         local lastPos = hrp.Position
         local stuckSince = nil
+        local stuckCount = 0
         local lastSteerFlipAt = 0
 
         while not arrived and K.state.enabled and K.running and not K.panicTriggered and K.IsAlive() and os.clock() < deadline do
@@ -3564,17 +3699,25 @@ do
             if arrived then break end
             setSprint(true)
 
-            if (hrp.Position - lastPos).Magnitude < 0.30 then
+            if (hrp.Position - lastPos).Magnitude < 0.35 then
                 if not stuckSince then
                     stuckSince = os.clock()
                 elseif (os.clock() - stuckSince) > 0.65 then
+                    stuckCount = stuckCount + 1
                     if (os.clock() - lastSteerFlipAt) > 1.4 then
                         steerSign = (steerSign ~= 0) and -steerSign or 1
                         lastSteerFlipAt = os.clock()
                     end
                     lastSteerAt = 0
                     smoothDir = Vector3.zero
-                    if (os.clock() - recomputeAt) > 1.0 then
+                    if stuckCount >= 2 then
+                        local esc = findOpenEscapeDir(hrp.Position)
+                        if esc then
+                            escapeDir = esc
+                            escapeUntil = os.clock() + 0.65
+                        end
+                    end
+                    if (os.clock() - recomputeAt) > 0.8 then
                         recomputeAt = os.clock()
                         refreshLosFilter()
                         computeWaypoints()
@@ -3583,6 +3726,7 @@ do
                 end
             else
                 stuckSince = nil
+                stuckCount = 0
                 lastPos = hrp.Position
             end
             RunService.Heartbeat:Wait()
@@ -5607,7 +5751,7 @@ do
         local srvNow = workspace:GetServerTimeNow()
         for _, m in ipairs(folder:GetChildren()) do
             local d = decodeLivePlot(m, srvNow)
-            if d and d.mine and not d.paused and typeof(d.pos) == "Vector3" then
+            if d and d.mine and typeof(d.pos) == "Vector3" then
                 table.insert(out, d)
             end
         end
@@ -5632,8 +5776,30 @@ do
         return false
     end
 
-    local function findNearestPlantSpot(originPos, reserved)
-        if not (GardenRules and typeof(originPos) == "Vector3") then return nil end
+    local function getCarrotClusterAnchor()
+        local live = getOwnedLivePlots()
+        if #live > 0 then
+            local sum = Vector3.zero
+            for _, d in ipairs(live) do sum = sum + d.pos end
+            return sum / #live, #live
+        end
+        local st = K.garden.state
+        if type(st) == "table" and type(st.plots) == "table" then
+            local sum, cnt = Vector3.zero, 0
+            for _, p in ipairs(st.plots) do
+                if typeof(p.pos) == "Vector3" then
+                    sum = sum + p.pos
+                    cnt = cnt + 1
+                end
+            end
+            if cnt > 0 then return sum / cnt, cnt end
+        end
+        return nil, 0
+    end
+
+    local function planCarrotCluster(originPos, count, reserved)
+        if not (GardenRules and typeof(originPos) == "Vector3") then return {}, nil end
+        count = math.max(1, count or 1)
         local rayParams = RaycastParams.new()
         rayParams.FilterType = Enum.RaycastFilterType.Exclude
         rayParams.RespectCanCollide = true
@@ -5646,67 +5812,160 @@ do
 
         local bridgeAnchor = (K.fish.currentSpot and typeof(K.fish.currentSpot.stand) == "Vector3")
             and K.fish.currentSpot.stand
-            or Vector3.new(7256.5, 636.7, -170.5)
-        local maxCareDist = (GardenRules.careRadius or 50) - 6
-
-        local clusterSum, clusterCnt = Vector3.zero, 0
-        for _, lpData in ipairs(getOwnedLivePlots()) do
-            clusterSum = clusterSum + lpData.pos
-            clusterCnt = clusterCnt + 1
+            or nil
+        if not bridgeAnchor and type(K.PickBridgeSpot) == "function" then
+            local sPos, wPos, cAnchor = K.PickBridgeSpot(originPos)
+            if typeof(sPos) == "Vector3" then
+                bridgeAnchor = sPos
+                K.fish.currentSpot = { stand = sPos, water = wPos, carrotAnchor = cAnchor }
+            end
         end
+        bridgeAnchor = bridgeAnchor or Vector3.new(7256.5, 636.7, -170.5)
+        local maxCareDist = (GardenRules.careRadius or 50) - 8
+
+        local function isValidGardenGround(candXZ, rayRefY)
+            local hit = Workspace:Raycast(Vector3.new(candXZ.X, (rayRefY or bridgeAnchor.Y) + 28, candXZ.Z), Vector3.new(0, -70, 0), rayParams)
+            if not (hit and hit.Material ~= Enum.Material.Water and hit.Normal.Y >= 0.85 and hit.Position.Y < 632.0) then
+                return nil
+            end
+            local resolvedPos = GardenRules.resolve(hit.Position)
+            if not resolvedPos then return nil end
+            local overhead = Workspace:Raycast(resolvedPos + Vector3.new(0, 1.5, 0), Vector3.new(0, 18, 0), rayParams)
+            if overhead then return nil end
+            if (resolvedPos - bridgeAnchor).Magnitude > maxCareDist then return nil end
+            return resolvedPos
+        end
+
+        local existingCenter, existingCnt = getCarrotClusterAnchor()
+        local combinedReserved = {}
         if reserved then
             for _, rp in ipairs(reserved) do
-                if typeof(rp) == "Vector3" then
-                    clusterSum = clusterSum + rp
-                    clusterCnt = clusterCnt + 1
+                if typeof(rp) == "Vector3" then table.insert(combinedReserved, rp) end
+            end
+        end
+
+        local searchAnchor = existingCenter
+        if not searchAnchor then
+            local bestAnchor, bestScore = nil, math.huge
+            for _, r in ipairs({ 10, 14, 18, 22, 26, 30, 34, 38, 42 }) do
+                if bestAnchor and r > bestScore + 8 then break end
+                for a = 0, 23 do
+                    local th = (a / 24) * math.pi * 2
+                    local pXZ = Vector3.new(bridgeAnchor.X + math.cos(th) * r, bridgeAnchor.Y, bridgeAnchor.Z + math.sin(th) * r)
+                    local rp = isValidGardenGround(pXZ, bridgeAnchor.Y)
+                    if rp and not isSpotOverlappingAny(rp, combinedReserved) then
+                        local freeNeighbors = 0
+                        for na = 0, 5 do
+                            local nth = (na / 6) * math.pi * 2
+                            local nXZ = Vector3.new(rp.X + math.cos(nth) * 4.0, rp.Y, rp.Z + math.sin(nth) * 4.0)
+                            if isValidGardenGround(nXZ, rp.Y) then freeNeighbors = freeNeighbors + 1 end
+                        end
+                        local dBridge = (rp - bridgeAnchor).Magnitude
+                        local dSelf = (rp - originPos).Magnitude
+                        local score = dBridge + dSelf * 0.25 - freeNeighbors * 1.8
+                        if score < bestScore then
+                            bestScore = score
+                            bestAnchor = rp
+                        end
+                    end
+                end
+            end
+            searchAnchor = bestAnchor or bridgeAnchor
+        end
+
+        -- Generate deterministic compact grid/cluster candidates around searchAnchor
+        local gridOffsets = {}
+        local step = 3.6
+        for gx = -4, 4 do
+            for gz = -4, 4 do
+                local ox, oz = gx * step, gz * step
+                table.insert(gridOffsets, { x = ox, z = oz, dist = math.sqrt(ox * ox + oz * oz) })
+            end
+        end
+        table.sort(gridOffsets, function(a, b) return a.dist < b.dist end)
+
+        local chosen = {}
+        for _, off in ipairs(gridOffsets) do
+            if #chosen >= count then break end
+            local pXZ = Vector3.new(searchAnchor.X + off.x, searchAnchor.Y, searchAnchor.Z + off.z)
+            local rp = isValidGardenGround(pXZ, searchAnchor.Y)
+            if rp then
+                local overlapChosen = isSpotOverlappingAny(rp, combinedReserved)
+                if not overlapChosen then
+                    for _, cp in ipairs(chosen) do
+                        if GardenRules.overlap(rp, cp) then overlapChosen = true; break end
+                    end
+                end
+                if not overlapChosen then
+                    table.insert(chosen, rp)
                 end
             end
         end
-        local hasCluster = clusterCnt > 0
-        local searchAnchor = hasCluster and (clusterSum / clusterCnt) or bridgeAnchor
 
-        local radii = hasCluster
-            and { 4.5, 5.5, 6.5, 7.5, 9.0, 11.0, 13.5, 16.5, 20.0, 26.0, 34.0, 44.0 }
-            or { 6, 10, 14, 18, 22, 26, 30, 36, 42, 50, 60, 75 }
-        local angles = 24
-        local bestPos, bestScore = nil, math.huge
-
-        for _, r in ipairs(radii) do
-            if bestPos and bestScore < 100 and r > bestScore + 10 then break end
-            for a = 0, angles - 1 do
-                local theta = (a / angles) * math.pi * 2
-                local candXZ = Vector3.new(searchAnchor.X + math.cos(theta) * r, searchAnchor.Y + 30, searchAnchor.Z + math.sin(theta) * r)
-                local hit = Workspace:Raycast(candXZ, Vector3.new(0, -70, 0), rayParams)
-                if hit and hit.Material ~= Enum.Material.Water and hit.Normal.Y >= 0.85 then
-                    local resolvedPos = GardenRules.resolve(hit.Position)
-                    if resolvedPos and not isSpotOverlappingAny(resolvedPos, reserved) then
-                        -- Avoid spots directly underneath the bridge deck so PathfindingService never routes onto the bridge
-                        local overhead = Workspace:Raycast(resolvedPos + Vector3.new(0, 1.5, 0), Vector3.new(0, 18, 0), rayParams)
-                        if not overhead then
-                            local dBridge = (resolvedPos - bridgeAnchor).Magnitude
-                            local dCluster = hasCluster and (resolvedPos - searchAnchor).Magnitude or 0
-                            local carePenalty = (dBridge > maxCareDist) and 500 or 0
-                            local score = hasCluster
-                                and (dCluster * 1.4 + dBridge * 0.6 + carePenalty)
-                                or (dBridge + carePenalty)
-                            if score < bestScore then
-                                bestScore = score
-                                bestPos = resolvedPos
+        if #chosen < count then
+            for _, r in ipairs({ 4.5, 6.5, 9.0, 12.0, 16.0, 21.0, 27.0, 34.0 }) do
+                if #chosen >= count then break end
+                for a = 0, 23 do
+                    if #chosen >= count then break end
+                    local th = (a / 24) * math.pi * 2
+                    local pXZ = Vector3.new(searchAnchor.X + math.cos(th) * r, searchAnchor.Y, searchAnchor.Z + math.sin(th) * r)
+                    local rp = isValidGardenGround(pXZ, searchAnchor.Y)
+                    if rp then
+                        local overlapChosen = isSpotOverlappingAny(rp, combinedReserved)
+                        if not overlapChosen then
+                            for _, cp in ipairs(chosen) do
+                                if GardenRules.overlap(rp, cp) then overlapChosen = true; break end
                             end
+                        end
+                        if not overlapChosen then
+                            table.insert(chosen, rp)
                         end
                     end
                 end
             end
         end
-        return bestPos
+
+        if #chosen == 0 then return {}, nil end
+
+        -- Compute optimal standHub near cluster center covering maximum spots within <= 7.5 studs
+        local sum = Vector3.zero
+        for _, cp in ipairs(chosen) do sum = sum + cp end
+        local center = sum / #chosen
+        local standHub, bestCover, bestCenterDist = chosen[1] + Vector3.new(0, 3.0, 0), -1, math.huge
+        local hubOffsets = { Vector3.zero }
+        for _, r in ipairs({ 2.0, 3.8, 5.5 }) do
+            for a = 0, 7 do
+                local th = (a / 8) * math.pi * 2
+                table.insert(hubOffsets, Vector3.new(math.cos(th) * r, 0, math.sin(th) * r))
+            end
+        end
+        for _, hoff in ipairs(hubOffsets) do
+            local h = Workspace:Raycast(Vector3.new(center.X + hoff.X, center.Y + 12, center.Z + hoff.Z), Vector3.new(0, -28, 0), rayParams)
+            if h and h.Material ~= Enum.Material.Water and h.Normal.Y >= 0.70 and h.Position.Y < 632.0 then
+                local candHub = h.Position + Vector3.new(0, 3.0, 0)
+                local overhead = Workspace:Raycast(candHub, Vector3.new(0, 18, 0), rayParams)
+                if not overhead then
+                    local cover = 0
+                    for _, cp in ipairs(chosen) do
+                        if (candHub - cp).Magnitude <= 7.5 then cover = cover + 1 end
+                    end
+                    local cDist = (candHub - center).Magnitude
+                    if cover > bestCover or (cover == bestCover and cDist < bestCenterDist) then
+                        bestCover = cover
+                        bestCenterDist = cDist
+                        standHub = candHub
+                    end
+                end
+            end
+        end
+
+        return chosen, standHub
     end
 
     local function findNearestSeaRefillSpot(originPos)
         if not (GardenRules and typeof(originPos) == "Vector3") then return nil end
-        if GardenRules.sea(originPos) then return originPos end
-        if K.fish.currentSpot and typeof(K.fish.currentSpot.stand) == "Vector3" and GardenRules.sea(K.fish.currentSpot.stand) then
-            return K.fish.currentSpot.stand
-        end
+        local clusterCenter = getCarrotClusterAnchor()
+        local refPos = clusterCenter or originPos
 
         local rayParams = RaycastParams.new()
         rayParams.FilterType = Enum.RaycastFilterType.Exclude
@@ -5714,21 +5973,26 @@ do
         rayParams.IgnoreWater = false
         if LocalPlayer.Character then rayParams.FilterDescendantsInstances = { LocalPlayer.Character } end
 
-        local radii = { 6, 12, 18, 26, 36, 48, 62, 78, 96, 116 }
-        local angles = 16
-        local bestPos, bestDist = nil, math.huge
+        local radii = { 4, 8, 12, 16, 22, 28, 36, 46, 58, 72, 90, 110 }
+        local angles = 24
+        local bestPos, bestScore = nil, math.huge
         for _, r in ipairs(radii) do
-            if bestPos and r > bestDist + 8 then break end
+            if bestPos and r > bestScore + 8 then break end
             for a = 0, angles - 1 do
                 local theta = (a / angles) * math.pi * 2
-                local candXZ = Vector3.new(originPos.X + math.cos(theta) * r, originPos.Y + 25, originPos.Z + math.sin(theta) * r)
+                local candXZ = Vector3.new(refPos.X + math.cos(theta) * r, refPos.Y + 25, refPos.Z + math.sin(theta) * r)
                 local hit = Workspace:Raycast(candXZ, Vector3.new(0, -60, 0), rayParams)
-                if hit and hit.Material ~= Enum.Material.Water and hit.Position.Y >= (GardenRules.seaMin or 619) then
+                -- Beach only: dry solid ground below bridge deck (Y < 632.0), not under bridge, and GardenRules.sea == true
+                if hit and hit.Material ~= Enum.Material.Water and hit.Normal.Y >= 0.65
+                    and hit.Position.Y >= (GardenRules.seaMin or 619) and hit.Position.Y < 632.0 then
                     local standPos = hit.Position + Vector3.new(0, 3, 0)
-                    if GardenRules.sea(standPos) then
-                        local d = (standPos - originPos).Magnitude
-                        if d < bestDist then
-                            bestDist = d
+                    local overhead = Workspace:Raycast(standPos, Vector3.new(0, 18, 0), rayParams)
+                    if not overhead and GardenRules.sea(standPos) then
+                        local dCluster = (standPos - refPos).Magnitude
+                        local dSelf = (standPos - originPos).Magnitude
+                        local sc = dCluster * 0.75 + dSelf * 0.25
+                        if sc < bestScore then
+                            bestScore = sc
                             bestPos = hit.Position
                         end
                     end
@@ -5918,11 +6182,12 @@ do
             local hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
             if not hrp then return false end
             K.state.phase = "GARDEN_FILL"
-            K.state.travelInfo = "กำลังเดินไปเติมน้ำบัวที่ริมทะเล..."
+            K.state.travelInfo = "กำลังคำนวณจุดตักน้ำริมชายหาด..."
             local seaSpot = findNearestSeaRefillSpot(hrp.Position)
             if not seaSpot then return false end
-            if not walkNear(seaSpot, 5.0) then return false end
-            K.state.travelInfo = "กำลังเติมน้ำบัวที่ริมทะเล..."
+            K.state.travelInfo = "กำลังเดินไปตักน้ำริมชายหาด..."
+            if not walkNear(seaSpot, 3.5) then return false end
+            K.state.travelInfo = "กำลังตักน้ำใส่ถัง..."
             local okFill = performGardenAction("fill", nil, (GardenRules.duration and GardenRules.duration.fill) or 2)
             refreshGardenState(true)
             return okFill
@@ -5953,50 +6218,66 @@ do
             end
         end
 
-        -- 2. Restore any unplaced plots (free) & plant up to 6 plots (walk-only)
+        -- 2. Pre-compute cluster spots & restore/plant all needed plots in one trip
         st = refreshGardenState(true) or st
         local reservedSpots = {}
+        local unplacedIds = {}
         if type(st.plots) == "table" then
             for _, p in ipairs(st.plots) do
-                if isGardenBlocked() then return false end
-                if not p.pos then
-                    local hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
-                    if not hrp then break end
-                    local spot = findNearestPlantSpot(hrp.Position, reservedSpots)
-                    if spot then
-                        table.insert(reservedSpots, spot)
-                        K.state.phase = "GARDEN_RESTORE"
-                        K.state.travelInfo = "กำลังเดินไปวางแปลงแครอทคืน..."
-                        if walkNear(spot, 7.5) then
-                            K.state.travelInfo = "กำลังวางแปลงแครอทคืน..."
-                            performGardenAction("restore", { pos = spot, id = p.id }, (GardenRules.duration and GardenRules.duration.restore) or 1)
-                        end
-                    end
+                if not p.pos and p.id then
+                    table.insert(unplacedIds, p.id)
                 end
             end
         end
-
-        st = refreshGardenState(true) or st
         local curPlotCount = type(st.plots) == "table" and #st.plots or 0
-        while curPlotCount < (GardenRules.limit or 6) and K.CountItem("CarrotSeed") >= 1 do
-            if isGardenBlocked() then return false end
+        local maxNewPlants = math.min((GardenRules.limit or 6) - curPlotCount, K.CountItem("CarrotSeed"))
+        local totalNeeded = #unplacedIds + math.max(0, maxNewPlants)
+        if totalNeeded > 0 then
             local hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
-            if not hrp then break end
-            local spot = findNearestPlantSpot(hrp.Position, reservedSpots)
-            if not spot then
-                K.garden.retryAfter = os.clock() + 15
-                break
-            end
-            table.insert(reservedSpots, spot)
-            K.state.phase = "GARDEN_PLANT"
-            K.state.travelInfo = string.format("กำลังเดินไปปลูกแครอท (%d/6)...", curPlotCount + 1)
-            if walkNear(spot, 7.5) then
-                K.state.travelInfo = string.format("กำลังปลูกแครอท (%d/6)...", curPlotCount + 1)
-                local okPlant = performGardenAction("plant", { pos = spot, id = nil }, (GardenRules.duration and GardenRules.duration.plant) or 5)
-                if not okPlant then break end
-                curPlotCount = curPlotCount + 1
-            else
-                break
+            if hrp then
+                K.state.phase = "GARDEN_PLAN"
+                K.state.travelInfo = "กำลังคำนวณพื้นที่วางแปลงแครอทล่วงหน้า..."
+                local plannedSpots, standHub = planCarrotCluster(hrp.Position, totalNeeded, reservedSpots)
+                if #plannedSpots > 0 then
+                    if standHub then
+                        K.state.travelInfo = "กำลังเดินไปยังจุดศูนย์กลางแปลงแครอท..."
+                        walkNear(standHub, 3.0)
+                    end
+                    local spotIdx = 1
+                    for _, pid in ipairs(unplacedIds) do
+                        if isGardenBlocked() then return false end
+                        local spot = plannedSpots[spotIdx]
+                        if not spot then break end
+                        spotIdx = spotIdx + 1
+                        table.insert(reservedSpots, spot)
+                        K.state.phase = "GARDEN_RESTORE"
+                        K.state.travelInfo = "กำลังวางแปลงแครอทคืน..."
+                        if walkNear(spot, 7.5) then
+                            performGardenAction("restore", { pos = spot, id = pid }, (GardenRules.duration and GardenRules.duration.restore) or 1)
+                        end
+                    end
+                    for _ = 1, math.max(0, maxNewPlants) do
+                        if isGardenBlocked() then return false end
+                        local spot = plannedSpots[spotIdx]
+                        if not spot then
+                            K.garden.retryAfter = os.clock() + 15
+                            break
+                        end
+                        spotIdx = spotIdx + 1
+                        table.insert(reservedSpots, spot)
+                        K.state.phase = "GARDEN_PLANT"
+                        K.state.travelInfo = string.format("กำลังปลูกแครอท (%d/6)...", curPlotCount + 1)
+                        if walkNear(spot, 7.5) then
+                            local okPlant = performGardenAction("plant", { pos = spot, id = nil }, (GardenRules.duration and GardenRules.duration.plant) or 5)
+                            if not okPlant then break end
+                            curPlotCount = curPlotCount + 1
+                        else
+                            break
+                        end
+                    end
+                else
+                    K.garden.retryAfter = os.clock() + 15
+                end
             end
         end
 
@@ -6076,20 +6357,24 @@ do
             end
             st = refreshGardenState(true) or st
             curPlotCount = type(st.plots) == "table" and #st.plots or 0
-            while curPlotCount < (GardenRules.limit or 6) and K.CountItem("CarrotSeed") >= 1 do
-                if isGardenBlocked() then return false end
+            local sweepNeed = math.min((GardenRules.limit or 6) - curPlotCount, K.CountItem("CarrotSeed"))
+            if sweepNeed > 0 then
                 local hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
-                if not hrp then break end
-                local spot = findNearestPlantSpot(hrp.Position, reservedSpots)
-                if not spot then break end
-                table.insert(reservedSpots, spot)
-                K.state.phase = "GARDEN_PLANT"
-                K.state.travelInfo = string.format("กำลังปลูกแครอท (%d/6)...", curPlotCount + 1)
-                if walkNear(spot, 7.5) then
-                    if not performGardenAction("plant", { pos = spot, id = nil }, (GardenRules.duration and GardenRules.duration.plant) or 5) then break end
-                    curPlotCount = curPlotCount + 1
-                else
-                    break
+                if hrp then
+                    local sweepSpots, sweepHub = planCarrotCluster(hrp.Position, sweepNeed, reservedSpots)
+                    if sweepHub then walkNear(sweepHub, 3.0) end
+                    for _, spot in ipairs(sweepSpots) do
+                        if isGardenBlocked() then return false end
+                        table.insert(reservedSpots, spot)
+                        K.state.phase = "GARDEN_PLANT"
+                        K.state.travelInfo = string.format("กำลังปลูกแครอท (%d/6)...", curPlotCount + 1)
+                        if walkNear(spot, 7.5) then
+                            if not performGardenAction("plant", { pos = spot, id = nil }, (GardenRules.duration and GardenRules.duration.plant) or 5) then break end
+                            curPlotCount = curPlotCount + 1
+                        else
+                            break
+                        end
+                    end
                 end
             end
             livePlots = getOwnedLivePlots()
@@ -6109,15 +6394,15 @@ do
             end
         end
 
-        -- 4. Top off watering can before returning to bridge if low
+        -- 4. Top off watering can at beach before returning to bridge if low
         st = refreshGardenState(false) or st
         if (tonumber(st.can) or 0) <= 2 and K.CountItem("GardenCan") >= 1 then
             local hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
             if hrp then
                 local seaSpot = findNearestSeaRefillSpot(hrp.Position)
-                if seaSpot and walkNear(seaSpot, 5.0) then
+                if seaSpot and walkNear(seaSpot, 3.5) then
                     K.state.phase = "GARDEN_FILL"
-                    K.state.travelInfo = "กำลังเติมน้ำบัวสำรองก่อนกลับไปตกปลา..."
+                    K.state.travelInfo = "กำลังเติมน้ำบัวสำรองริมชายหาด..."
                     performGardenAction("fill", nil, (GardenRules.duration and GardenRules.duration.fill) or 2)
                 end
             end
@@ -6466,6 +6751,18 @@ do
                 sum = sum + lpData.pos
             end
             carrotAnchor = sum / #livePlots
+        else
+            local st = K.garden.state or refreshGardenState(false)
+            if type(st) == "table" and type(st.plots) == "table" then
+                local sum, cnt = Vector3.zero, 0
+                for _, p in ipairs(st.plots) do
+                    if typeof(p.pos) == "Vector3" then
+                        sum = sum + p.pos
+                        cnt = cnt + 1
+                    end
+                end
+                if cnt > 0 then carrotAnchor = sum / cnt end
+            end
         end
 
         local cardinalDirs = { Vector3.new(1, 0, 0), Vector3.new(-1, 0, 0), Vector3.new(0, 0, 1), Vector3.new(0, 0, -1) }
@@ -6548,6 +6845,7 @@ do
         end)
         return candidates[1].stand, candidates[1].water, carrotAnchor
     end
+    K.PickBridgeSpot = pickNearestUncrowdedBridgeSpot
 
     local function handleDeath()
         K.state.phase = "RESPAWN"
@@ -6656,7 +6954,14 @@ do
             and not Workspace:FindFirstChild(LocalPlayer.Name .. "sVehicle")
         local atBridge = alreadyInFishZone or alreadyNearBridge
 
-        local noCarrotsPlanted = (_duckEnv.DuckX_CONFIG.Auto_Carrot == true and GardenRules ~= nil and GardenRequest ~= nil and not isGardenBlocked() and #getOwnedLivePlots() == 0)
+        local carrotEnabledNow = (_duckEnv.DuckX_CONFIG.Auto_Carrot == true and GardenRules ~= nil and GardenRequest ~= nil and not isGardenBlocked())
+        local hasAnyPlanted = #getOwnedLivePlots() > 0
+        if not hasAnyPlanted and carrotEnabledNow and type(K.garden.state) == "table" and type(K.garden.state.plots) == "table" then
+            for _, p in ipairs(K.garden.state.plots) do
+                if typeof(p.pos) == "Vector3" then hasAnyPlanted = true; break end
+            end
+        end
+        local noCarrotsPlanted = carrotEnabledNow and not hasAnyPlanted
         local okGear, gearErr = topUpSupplies(atBridge and 1 or 15, not atBridge, noCarrotsPlanted)
         if not okGear then
             K.state.lastError = tostring(gearErr)
@@ -6730,6 +7035,12 @@ do
             local sum = Vector3.zero
             for _, lpData in ipairs(livePlotsNow) do sum = sum + lpData.pos end
             curCarrotAnchor = sum / #livePlotsNow
+        elseif type(K.garden.state) == "table" and type(K.garden.state.plots) == "table" then
+            local sum, cnt = Vector3.zero, 0
+            for _, p in ipairs(K.garden.state.plots) do
+                if typeof(p.pos) == "Vector3" then sum = sum + p.pos; cnt = cnt + 1 end
+            end
+            if cnt > 0 then curCarrotAnchor = sum / cnt end
         end
         local spotStaleForCarrots = curCarrotAnchor ~= nil and K.fish.currentSpot ~= nil and (
             K.fish.currentSpot.carrotAnchor == nil
