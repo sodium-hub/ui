@@ -3994,11 +3994,12 @@ do
                     for _, g in ipairs(pg:GetChildren()) do
                         if string.sub(g.Name, 1, #prefix) == prefix and string.sub(g.Name, -15) == "_ClientControls" then
                             local drv = g:FindFirstChild("Driver")
-                            local lvg = g:FindFirstChild("LocalVehicleGui")
-                            local ag = lvg and lvg:FindFirstChild("ActiveGui")
-                            if drv and drv:IsA("LocalScript") and drv.Disabled == false and ag and ag:IsA("ScreenGui") and ag.Enabled == true then
-                                drvOk = true
-                                break
+                            if drv and drv:IsA("LocalScript") and drv.Disabled == false then
+                                local cv = drv:FindFirstChild("CarValue")
+                                if cv and cv.Value == readyVeh then
+                                    drvOk = true
+                                    break
+                                end
                             end
                         end
                     end
@@ -7609,7 +7610,9 @@ task.spawn(function()
                     end
                 end
 
-                local ok, err = pcall(K.FishingTick)
+                local ok, err = xpcall(K.FishingTick, function(e)
+                    return tostring(e) .. " | " .. tostring(debug.traceback("", 2)):gsub("\n", " ; ")
+                end)
                 K.ReleasePhysical("FarmLoop")
 
                 if not ok then
