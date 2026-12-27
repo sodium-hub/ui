@@ -3262,7 +3262,7 @@ do
                     Costs = { Water = math.huge, Mud = 10 },
                 },
             }
-            local inWaterNow = (hum:GetState() == Enum.HumanoidStateType.Swimming) or (ch:GetAttribute("SaimaiInWater") == true) or (hrp.Position.Y < 624.5)
+            local inWaterNow = (hum:GetState() == Enum.HumanoidStateType.Swimming) or (ch:GetAttribute("SaimaiInWater") == true)
             if inWaterNow then
                 table.insert(optsList, {
                     AgentRadius = 1.8,
@@ -3341,7 +3341,7 @@ do
 
         local function isGroundSafeForStep(curPos, dir, probeDist)
             local curHit = Workspace:Raycast(curPos + Vector3.new(0, 2.5, 0), Vector3.new(0, -14.0, 0), groundParams)
-            local curOnWater = (not curHit) or (curHit.Material == Enum.Material.Water) or (curPos.Y < 624.5)
+            local curOnWater = (not curHit) or (curHit.Material == Enum.Material.Water)
             if not curOnWater then
                 for _, stepDist in ipairs({ 2.4, math.min(probeDist, 4.6) }) do
                     local gHit = Workspace:Raycast(curPos + dir * stepDist + Vector3.new(0, 2.5, 0), Vector3.new(0, -22.0, 0), groundParams)
@@ -5857,7 +5857,7 @@ do
                         local freeNeighbors = 0
                         for na = 0, 5 do
                             local nth = (na / 6) * math.pi * 2
-                            local nXZ = Vector3.new(rp.X + math.cos(nth) * 4.0, rp.Y, rp.Z + math.sin(nth) * 4.0)
+                            local nXZ = Vector3.new(rp.X + math.cos(nth) * 5.8, rp.Y, rp.Z + math.sin(nth) * 5.8)
                             if isValidGardenGround(nXZ, rp.Y) then freeNeighbors = freeNeighbors + 1 end
                         end
                         local dBridge = (rp - bridgeAnchor).Magnitude
@@ -5875,9 +5875,9 @@ do
 
         -- Generate deterministic compact grid/cluster candidates around searchAnchor
         local gridOffsets = {}
-        local step = 3.6
-        for gx = -4, 4 do
-            for gz = -4, 4 do
+        local step = 5.8
+        for gx = -3, 3 do
+            for gz = -3, 3 do
                 local ox, oz = gx * step, gz * step
                 table.insert(gridOffsets, { x = ox, z = oz, dist = math.sqrt(ox * ox + oz * oz) })
             end
@@ -5962,7 +5962,7 @@ do
         return chosen, standHub
     end
 
-    local function findNearestSeaRefillSpot(originPos)
+    local function findNearestSeaRefillSpot(originPos, skipSpots)
         if not (GardenRules and typeof(originPos) == "Vector3") then return nil end
         local clusterCenter = getCarrotClusterAnchor()
         local refPos = clusterCenter or originPos
@@ -5977,7 +5977,7 @@ do
         local angles = 24
         local bestPos, bestScore = nil, math.huge
         for _, r in ipairs(radii) do
-            if bestPos and r > bestScore + 8 then break end
+            if bestPos and r > bestScore + 12 then break end
             for a = 0, angles - 1 do
                 local theta = (a / angles) * math.pi * 2
                 local candXZ = Vector3.new(refPos.X + math.cos(theta) * r, refPos.Y + 25, refPos.Z + math.sin(theta) * r)
@@ -5985,15 +5985,24 @@ do
                 -- Beach only: dry solid ground below bridge deck (Y < 632.0), not under bridge, and GardenRules.sea == true
                 if hit and hit.Material ~= Enum.Material.Water and hit.Normal.Y >= 0.65
                     and hit.Position.Y >= (GardenRules.seaMin or 619) and hit.Position.Y < 632.0 then
-                    local standPos = hit.Position + Vector3.new(0, 3, 0)
-                    local overhead = Workspace:Raycast(standPos, Vector3.new(0, 18, 0), rayParams)
-                    if not overhead and GardenRules.sea(standPos) then
-                        local dCluster = (standPos - refPos).Magnitude
-                        local dSelf = (standPos - originPos).Magnitude
-                        local sc = dCluster * 0.75 + dSelf * 0.25
-                        if sc < bestScore then
-                            bestScore = sc
-                            bestPos = hit.Position
+                    local standPos = hit.Position + Vector3.new(0, 3.0, 0)
+                    local skip = false
+                    if skipSpots then
+                        for _, sp in ipairs(skipSpots) do
+                            if (standPos - sp).Magnitude < 4.5 then skip = true; break end
+                        end
+                    end
+                    if not skip then
+                        local overhead = Workspace:Raycast(standPos, Vector3.new(0, 18, 0), rayParams)
+                        if not overhead and GardenRules.sea(standPos) then
+                            local dCluster = (standPos - refPos).Magnitude
+                            local dSelf = (standPos - originPos).Magnitude
+                            local heightBias = math.max(0, hit.Position.Y - (GardenRules.seaMin or 619)) * 1.2
+                            local sc = dCluster * 0.70 + dSelf * 0.30 + heightBias
+                            if sc < bestScore then
+                                bestScore = sc
+                                bestPos = standPos
+                            end
                         end
                     end
                 end
@@ -6181,16 +6190,47 @@ do
             if K.CountItem("GardenCan") < 1 then return false end
             local hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
             if not hrp then return false end
-            K.state.phase = "GARDEN_FILL"
-            K.state.travelInfo = "กำลังคำนวณจุดตักน้ำริมชายหาด..."
-            local seaSpot = findNearestSeaRefillSpot(hrp.Position)
-            if not seaSpot then return false end
-            K.state.travelInfo = "กำลังเดินไปตักน้ำริมชายหาด..."
-            if not walkNear(seaSpot, 3.5) then return false end
-            K.state.travelInfo = "กำลังตักน้ำใส่ถัง..."
-            local okFill = performGardenAction("fill", nil, (GardenRules.duration and GardenRules.duration.fill) or 2)
-            refreshGardenState(true)
-            return okFill
+            if hrp.Position.Y < 632.0 and GardenRules.sea(hrp.Position) then
+                K.state.phase = "GARDEN_FILL"
+                K.state.travelInfo = "กำลังตักน้ำใส่ถัง..."
+                local okNow = performGardenAction("fill", nil, (GardenRules.duration and GardenRules.duration.fill) or 2)
+                refreshGardenState(true)
+                if okNow or (tonumber((K.garden.state or {}).can) or 0) >= 1 then
+                    return true
+                end
+            end
+
+            local triedSpots = { hrp.Position }
+            for _ = 1, 3 do
+                if isGardenBlocked() then return false end
+                hrp = LocalPlayer.Character and LocalPlayer:FindFirstChild("HumanoidRootPart")
+                if not hrp then return false end
+                K.state.phase = "GARDEN_FILL"
+                K.state.travelInfo = "กำลังคำนวณจุดตักน้ำริมชายหาด..."
+                local seaSpot = findNearestSeaRefillSpot(hrp.Position, triedSpots)
+                if not seaSpot then break end
+                table.insert(triedSpots, seaSpot)
+                K.state.travelInfo = "กำลังเดินไปตักน้ำริมชายหาด..."
+                if (hrp.Position - seaSpot).Magnitude > 2.2 then
+                    K.WalkAndSprintTo(seaSpot, 2.0)
+                end
+                if isGardenBlocked() then return false end
+                hrp = LocalPlayer.Character and LocalPlayer:FindFirstChild("HumanoidRootPart")
+                if hrp and hrp.Position.Y < 632.0 and GardenRules.sea(hrp.Position) then
+                    K.state.travelInfo = "กำลังตักน้ำใส่ถัง..."
+                    local okFill = performGardenAction("fill", nil, (GardenRules.duration and GardenRules.duration.fill) or 2)
+                    refreshGardenState(true)
+                    if okFill or (tonumber((K.garden.state or {}).can) or 0) >= 1 then
+                        return true
+                    end
+                end
+            end
+
+            K.garden.retryAfter = os.clock() + 10
+            if K.garden.lastMsg ~= "" then
+                K.state.lastError = "ตักน้ำไม่สำเร็จ: " .. tostring(K.garden.lastMsg)
+            end
+            return false
         end
 
         -- 1. Harvest ready carrots
@@ -6291,16 +6331,15 @@ do
         for _, d in ipairs(livePlots) do
             if isGardenBlocked() then return false end
             if GardenRules.canWater(d) then
-                if ensureWaterInCan() then
-                    K.state.phase = "GARDEN_WATER"
-                    K.state.travelInfo = "กำลังเดินไปรดน้ำแครอท..."
-                    if walkNear(d.pos, 7.5) then
-                        K.state.travelInfo = "กำลังรดน้ำแครอท..."
-                        local okW = performGardenAction("water", d.model.Name, (GardenRules.duration and GardenRules.duration.water) or 3)
-                        if okW then
-                            d.n = d.n + 1
-                            st = refreshGardenState(false) or st
-                        end
+                if not ensureWaterInCan() then break end
+                K.state.phase = "GARDEN_WATER"
+                K.state.travelInfo = "กำลังเดินไปรดน้ำแครอท..."
+                if walkNear(d.pos, 7.5) then
+                    K.state.travelInfo = "กำลังรดน้ำแครอท..."
+                    local okW = performGardenAction("water", d.model.Name, (GardenRules.duration and GardenRules.duration.water) or 3)
+                    if okW then
+                        d.n = d.n + 1
+                        st = refreshGardenState(false) or st
                     end
                 end
             end
@@ -6380,11 +6419,14 @@ do
             livePlots = getOwnedLivePlots()
             for _, d in ipairs(livePlots) do
                 if isGardenBlocked() then return false end
-                if GardenRules.canWater(d) and ensureWaterInCan() and walkNear(d.pos, 7.5) then
-                    K.state.phase = "GARDEN_WATER"
-                    K.state.travelInfo = "กำลังรดน้ำแครอท..."
-                    performGardenAction("water", d.model.Name, (GardenRules.duration and GardenRules.duration.water) or 3)
-                    d.n = d.n + 1
+                if GardenRules.canWater(d) then
+                    if not ensureWaterInCan() then break end
+                    if walkNear(d.pos, 7.5) then
+                        K.state.phase = "GARDEN_WATER"
+                        K.state.travelInfo = "กำลังรดน้ำแครอท..."
+                        performGardenAction("water", d.model.Name, (GardenRules.duration and GardenRules.duration.water) or 3)
+                        d.n = d.n + 1
+                    end
                 end
                 if d.n > 0 and not d.fed and K.CountItem("GardenFertilizer") >= 1 and walkNear(d.pos, 7.5) then
                     K.state.phase = "GARDEN_FEED"
@@ -6400,7 +6442,7 @@ do
             local hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
             if hrp then
                 local seaSpot = findNearestSeaRefillSpot(hrp.Position)
-                if seaSpot and walkNear(seaSpot, 3.5) then
+                if seaSpot and walkNear(seaSpot, 2.0) then
                     K.state.phase = "GARDEN_FILL"
                     K.state.travelInfo = "กำลังเติมน้ำบัวสำรองริมชายหาด..."
                     performGardenAction("fill", nil, (GardenRules.duration and GardenRules.duration.fill) or 2)
