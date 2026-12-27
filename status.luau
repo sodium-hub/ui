@@ -3138,8 +3138,28 @@ do
         local nextRetry = os.clock() + 0.85
         while os.clock() < deadline and K.state.enabled and K.running and not K.panicTriggered do
             local gui = pg:FindFirstChild(guiName)
-            if gui and gui:FindFirstChild("Scrolling", true) then
-                task.wait(0.2)
+            local scr = gui and gui:FindFirstChild("Scrolling", true)
+            if scr then
+                -- Wait for spawner cards to finish replicating and stabilize before reading entries
+                local loadDeadline = os.clock() + 1.0
+                local lastCount, stableSince = -1, os.clock()
+                while os.clock() < loadDeadline and gui.Parent and K.state.enabled and K.running and not K.panicTriggered do
+                    local cnt = 0
+                    for _, c in ipairs(scr:GetChildren()) do
+                        if c:IsA("Frame") and c:GetAttribute("SpawnId") then
+                            cnt = cnt + 1
+                        end
+                    end
+                    if cnt ~= lastCount then
+                        lastCount = cnt
+                        stableSince = os.clock()
+                    elseif cnt > 0 and (os.clock() - stableSince) >= 0.18 then
+                        break
+                    elseif cnt == 0 and (os.clock() - stableSince) >= 0.55 then
+                        break
+                    end
+                    task.wait(0.06)
+                end
                 return gui
             elseif not gui and os.clock() >= nextRetry then
                 fireP()
@@ -3270,67 +3290,76 @@ do
                     if hum and hum.SeatPart then K.CleanExitAndResetControls(oldSunkenVeh, hum) end
                 end
 
-                local allCars, openSource, openGui, readOk = {}, nil, nil, false
-                local gsp, ggName, gsrc = ensureSpawnerNear("garage")
                 if oldSunkenVeh and Workspace:FindFirstChild(vehName) == oldSunkenVeh then
                     local storeNear = findNearestSpawnerByPrefix("Store", SAFEZONE_HUB_POS, 250)
                     if storeNear and VehicleGarageAction then
                         pcall(function() VehicleGarageAction:FireServer("store", storeNear) end)
-                        task.wait(0.35)
-                    end
-                end
-                if gsp then
-                    local ggui = openSpawnerMenu(gsp, ggName)
-                    if ggui then
-                        readOk = true
-                        for _, e in ipairs(readSpawnerEntries(ggui, gsp, ggName, gsrc)) do table.insert(allCars, e) end
-                        openSource, openGui = gsrc, ggui
+                        local despawnWait = os.clock() + 0.8
+                        while os.clock() < despawnWait and Workspace:FindFirstChild(vehName) == oldSunkenVeh do
+                            task.wait(0.05)
+                        end
                     end
                 end
 
-                local isp, igName, isrc = ensureSpawnerNear("impound")
-                if isp then
-                    if openGui then closeGarageMenu(openGui); openGui = nil; openSource = nil; task.wait(0.2) end
-                    local igui = openSpawnerMenu(isp, igName)
-                    if igui then
-                        readOk = true
-                        for _, e in ipairs(readSpawnerEntries(igui, isp, igName, isrc)) do table.insert(allCars, e) end
-                        openSource, openGui = isrc, igui
-                    end
-                end
+                local readOk, sawAnyCar, sawInteractable = false, false, false
 
-                table.sort(allCars, function(a, b) return (a.speed or 0) > (b.speed or 0) end)
-
-                local hasAny = false
-                for _, entry in ipairs(allCars) do
+                local function trySpawnFromSource(sourceType)
                     if not (K.state.enabled and K.running and not K.panicTriggered) then
-                        if openGui then closeGarageMenu(openGui) end
-                        return false, "disabled"
+                        return nil, "disabled"
                     end
-                    if entry.interactable then
-                        hasAny = true
-                        K.state.travelInfo = string.format("กำลังพาวรถ %s (%.0f km/h)...", entry.name, entry.speed)
-                        local veh
-                        if openGui and openSource == entry.source then
-                            veh = spawnFromOpenGui(openGui, entry, oldSunkenVeh)
-                            openGui = nil
-                        else
-                            if openGui then closeGarageMenu(openGui); openGui = nil; task.wait(0.2) end
-                            local gui = openSpawnerMenu(entry.spawner, entry.guiName)
-                            veh = gui and spawnFromOpenGui(gui, entry, oldSunkenVeh) or nil
+                    local sp, gName, src = ensureSpawnerNear(sourceType)
+                    if not sp then return nil, "no_spawner" end
+                    local gui = openSpawnerMenu(sp, gName)
+                    if not gui then return nil, "no_gui" end
+                    readOk = true
+                    local entries = readSpawnerEntries(gui, sp, gName, src)
+                    if #entries > 0 then sawAnyCar = true end
+                    table.sort(entries, function(a, b) return (a.speed or 0) > (b.speed or 0) end)
+
+                    for _, entry in ipairs(entries) do
+                        if not (K.state.enabled and K.running and not K.panicTriggered) then
+                            closeGarageMenu(gui)
+                            return nil, "disabled"
                         end
-                        if veh then
-                            K.fish.cachedCarSpeed = entry.speed
-                            K.fish.cachedCarEngPct = entry.eng
-                            K.fish.cachedCarFuelPct = entry.gas
-                            spawnedVeh = veh
-                            return true, veh
+                        if entry.interactable then
+                            sawInteractable = true
+                            K.state.travelInfo = string.format("กำลังพาวรถ %s (%.0f km/h)...", entry.name, entry.speed)
+                            local veh = spawnFromOpenGui(gui, entry, oldSunkenVeh)
+                            if veh then
+                                K.fish.cachedCarSpeed = entry.speed
+                                K.fish.cachedCarEngPct = entry.eng
+                                K.fish.cachedCarFuelPct = entry.gas
+                                return veh, "ok"
+                            end
+                            -- Re-open only if another usable car exists in the same source
+                            gui = openSpawnerMenu(sp, gName)
+                            if not gui then break end
                         end
                     end
+                    if gui and gui.Parent then closeGarageMenu(gui) end
+                    return nil, "none"
                 end
-                if openGui then closeGarageMenu(openGui) end
-                if readOk and #allCars == 0 then return false, "no_owned_cars" end
-                if readOk and not hasAny then return false, "no_interactable_cars" end
+
+                -- 1) Check Garage first; spawn immediately from the open UI if any usable car is found
+                local vehG, stG = trySpawnFromSource("garage")
+                if vehG then
+                    spawnedVeh = vehG
+                    return true, vehG
+                elseif stG == "disabled" then
+                    return false, "disabled"
+                end
+
+                -- 2) Only go to Impound after confirming Garage has no usable car
+                local vehI, stI = trySpawnFromSource("impound")
+                if vehI then
+                    spawnedVeh = vehI
+                    return true, vehI
+                elseif stI == "disabled" then
+                    return false, "disabled"
+                end
+
+                if readOk and not sawAnyCar then return false, "no_owned_cars" end
+                if readOk and not sawInteractable then return false, "no_interactable_cars" end
                 return false, "spawn_retry"
             end,
             verify = function(ok, res)
@@ -3768,20 +3797,19 @@ do
 
         if not (isTrulySeated(hum) and isVehicleControlsHealthy(veh, seat)) then return nil end
 
-        task.wait(0.25)
-        local engDeadline = os.clock() + 1.5
-        while os.clock() < engDeadline and veh:GetAttribute("EngineStarting") == true do task.wait(0.1) end
-
+        -- Lock vehicle immediately without blocking startup, and let driveVehicleWithGpsTo handle EngineStarting in parallel with GPS
         if veh:GetAttribute("Lock") ~= true then
-            local vlock = ReplicatedStorage:FindFirstChild("Vehicle_LockV2")
-            local rem = vlock and vlock:FindFirstChild("RemoteEvent")
-            if rem then
-                for _ = 1, 3 do
-                    if veh:GetAttribute("Lock") == true then break end
-                    pcall(function() rem:FireServer(LocalPlayer.Name) end)
-                    task.wait(0.18)
+            task.spawn(function()
+                local vlock = ReplicatedStorage:FindFirstChild("Vehicle_LockV2")
+                local rem = vlock and vlock:FindFirstChild("RemoteEvent")
+                if rem then
+                    for _ = 1, 3 do
+                        if not (veh and veh.Parent) or veh:GetAttribute("Lock") == true then break end
+                        pcall(function() rem:FireServer(LocalPlayer.Name) end)
+                        task.wait(0.18)
+                    end
                 end
-            end
+            end)
         end
         return seat
     end
@@ -3826,67 +3854,131 @@ do
         local roadRayParams = RaycastParams.new()
         roadRayParams.FilterType = Enum.RaycastFilterType.Exclude
         roadRayParams.RespectCanCollide = true
-        roadRayParams.IgnoreWater = false
+        roadRayParams.IgnoreWater = true
+        local groundRayParams = RaycastParams.new()
+        groundRayParams.FilterType = Enum.RaycastFilterType.Exclude
+        groundRayParams.RespectCanCollide = true
+        groundRayParams.IgnoreWater = false
         local function refreshRoadFilter()
             local ex = {}
             if veh and veh.Parent then table.insert(ex, veh) end
             if LocalPlayer.Character then table.insert(ex, LocalPlayer.Character) end
             roadRayParams.FilterDescendantsInstances = ex
+            groundRayParams.FilterDescendantsInstances = ex
         end
         refreshRoadFilter()
 
-        local routePoints, wpIdx, lastRouteAt = {}, 1, 0
-        local function buildRealtimeRoute(fromPos, goalPos)
+        local function isWallHit(hit)
+            if not hit then return false end
+            -- Ignore drivable flat roads, bridges, and moderate uphill slopes/terrain
+            if hit.Normal and hit.Normal.Y > 0.60 then return false end
+            return true
+        end
+
+        local function isCorridorClear(pA, pB, halfWidth)
+            local flat = Vector3.new(pB.X - pA.X, 0, pB.Z - pA.Z)
+            local dist = flat.Magnitude
+            if dist < 2 then return true end
+            local dir = flat / dist
+            local right = Vector3.new(-dir.Z, 0, dir.X)
+            local hw = halfWidth or 4.0
+            local originBase = pA + Vector3.new(0, 2.0, 0)
+            for _, lat in ipairs({ -hw, 0, hw }) do
+                local hit = Workspace:Raycast(originBase + right * lat, dir * dist, roadRayParams)
+                if isWallHit(hit) then return false end
+            end
+            return true
+        end
+
+        local function computePathfindingPts(pFrom, pTo)
+            for _, radius in ipairs({ 4.8, 3.6, 2.6 }) do
+                local path = PathfindingService:CreatePath({
+                    AgentRadius = radius, AgentHeight = 5.5, AgentCanJump = false, AgentCanClimb = false,
+                    WaypointSpacing = 10, Costs = { Water = math.huge },
+                })
+                local ok = pcall(function() path:ComputeAsync(pFrom, pTo) end)
+                if ok and path.Status == Enum.PathStatus.Success then
+                    local wps = path:GetWaypoints()
+                    if #wps >= 2 then
+                        local out = {}
+                        for idx = 2, #wps do table.insert(out, wps[idx].Position) end
+                        return out
+                    end
+                end
+            end
+            return nil
+        end
+
+        local routePoints, wpIdx, lastRouteAt, lastGpsVer = {}, 1, 0, -1
+        local function applyGpsPathWithBridges(fromPos, goalPos, gpsPath)
+            local pts = {}
+            local startIdx, bestD = 1, math.huge
+            for idx = 1, #gpsPath do
+                local d = (Vector2.new(gpsPath[idx].X - fromPos.X, gpsPath[idx].Z - fromPos.Z)).Magnitude
+                if d < bestD then bestD = d; startIdx = idx end
+            end
+            if bestD > 95 then return nil end
+            local entryIdx = math.min(#gpsPath, startIdx + 1)
+            for probeIdx = math.min(#gpsPath, startIdx + 4), startIdx, -1 do
+                if (Vector2.new(gpsPath[probeIdx].X - fromPos.X, gpsPath[probeIdx].Z - fromPos.Z)).Magnitude <= 55
+                    and isCorridorClear(fromPos, gpsPath[probeIdx], 3.8) then
+                    entryIdx = probeIdx
+                    break
+                end
+            end
+            if not isCorridorClear(fromPos, gpsPath[entryIdx], 3.6) then
+                local entryBridge = computePathfindingPts(fromPos, gpsPath[entryIdx])
+                if entryBridge then
+                    for _, p in ipairs(entryBridge) do table.insert(pts, p) end
+                end
+            end
+            for idx = entryIdx, #gpsPath do table.insert(pts, gpsPath[idx]) end
+            if #pts > 0 and not isCorridorClear(pts[#pts], goalPos, 3.6) then
+                local tailBridge = computePathfindingPts(pts[#pts], goalPos)
+                if tailBridge then
+                    for _, p in ipairs(tailBridge) do table.insert(pts, p) end
+                end
+            end
+            return (#pts > 0) and pts or nil
+        end
+
+        local function buildRealtimeRoute(fromPos, goalPos, forcePathfind)
             lastRouteAt = os.clock()
             local pts = {}
-            if GpsRoute and type(GpsRoute.path3) == "function" then
+            if not forcePathfind and GpsRoute and type(GpsRoute.path3) == "function" then
                 local _, prevVer = pcall(GpsRoute.path3)
                 local prevVerNum = (type(prevVer) == "number") and prevVer or -1
                 pcall(function()
                     LocalPlayer:SetAttribute("SaimaiWaypointX", goalPos.X)
                     LocalPlayer:SetAttribute("SaimaiWaypointZ", goalPos.Z)
                 end)
-                local waitEnd = os.clock() + 0.55
-                local gpsPath = nil
+                local waitEnd = os.clock() + 0.45
+                local gpsPath, gpsVer = nil, prevVerNum
                 repeat
                     local okP, p3, curVer = pcall(GpsRoute.path3)
                     if okP and type(p3) == "table" and #p3 >= 2 then
                         local lastPt = p3[#p3]
-                        if (Vector2.new(lastPt.X - goalPos.X, lastPt.Z - goalPos.Z)).Magnitude <= 280 and (curVer ~= prevVerNum or os.clock() >= waitEnd - 0.15) then
+                        if (Vector2.new(lastPt.X - goalPos.X, lastPt.Z - goalPos.Z)).Magnitude <= 280 and (curVer ~= prevVerNum or os.clock() >= waitEnd - 0.12) then
                             gpsPath = p3
+                            gpsVer = tonumber(curVer) or prevVerNum
                             break
                         end
                     end
                     task.wait(0.02)
                 until os.clock() >= waitEnd
 
-                if gpsPath and #gpsPath >= 2 then
-                    local startIdx, bestD = 1, math.huge
-                    for idx = 1, #gpsPath do
-                        local d = (Vector2.new(gpsPath[idx].X - fromPos.X, gpsPath[idx].Z - fromPos.Z)).Magnitude
-                        if d < bestD then bestD = d; startIdx = idx end
-                    end
-                    if bestD <= 95 then
-                        for idx = math.min(#gpsPath, startIdx + 1), #gpsPath do table.insert(pts, gpsPath[idx]) end
+                if gpsPath then
+                    local bridged = applyGpsPathWithBridges(fromPos, goalPos, gpsPath)
+                    if bridged then
+                        pts = bridged
+                        lastGpsVer = gpsVer
                     end
                 end
             end
 
             if #pts == 0 then
-                for _, radius in ipairs({ 4.5, 3.0, 2.0 }) do
-                    local path = PathfindingService:CreatePath({
-                        AgentRadius = radius, AgentHeight = 5.0, AgentCanJump = true, AgentCanClimb = false,
-                        WaypointSpacing = 14, Costs = { Water = math.huge },
-                    })
-                    local ok = pcall(function() path:ComputeAsync(fromPos, goalPos) end)
-                    if ok and path.Status == Enum.PathStatus.Success then
-                        local wps = path:GetWaypoints()
-                        if #wps >= 2 then
-                            for idx = 2, #wps do table.insert(pts, wps[idx].Position) end
-                            break
-                        end
-                    end
-                end
+                local pfPts = computePathfindingPts(fromPos, goalPos)
+                if pfPts then pts = pfPts end
             end
 
             if #pts == 0 or (Vector2.new(pts[#pts].X - goalPos.X, pts[#pts].Z - goalPos.Z)).Magnitude > 3 then
@@ -3901,13 +3993,13 @@ do
         local vehName = LocalPlayer.Name .. "sVehicle"
         local hum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
         local stuckSince, stuckCount, lastPulseAt, lastStoreTryAt, lastHazardAt = nil, 0, 0, 0, 0
-        local hazardSteer, minDistSeen, fellInWater, estBrakeDecel, prevHorizSpeed = 0, math.huge, false, 85, 0
+        local hazardSteer, hazardSlow, minDistSeen, fellInWater, estBrakeDecel, prevHorizSpeed = 0, false, math.huge, false, 85, 0
         local prevLoopClk = os.clock()
         local deadline = os.clock() + 90
 
         for _, k in ipairs({ "W", "S", "A", "D" }) do fireDriveAction(k, false) end
         -- Compute GPS route in parallel while engine finishes starting
-        buildRealtimeRoute(seat.Position, targetPos)
+        buildRealtimeRoute(seat.Position, targetPos, false)
         local engWait = os.clock() + 1.2
         while os.clock() < engWait and veh and veh.Parent and veh:GetAttribute("EngineStarting") == true and K.state.enabled and K.running do
             task.wait(0.03)
@@ -3957,15 +4049,31 @@ do
             if distXZ < minDistSeen then minDistSeen = distXZ end
             K.state.travelInfo = string.format("กำลังขับรถไปจุดเก็บรถ (%.0f studs)", distXZ)
 
-            -- Instant store as soon as we enter Store range (<= 17.6 studs 3D / 17.2 XZ)
-            if storeModel and (dist3D <= 17.6 or distXZ <= 17.2) and (nowClk - lastStoreTryAt) >= 0.05 then
-                lastStoreTryAt = nowClk
-                if VehicleGarageAction then
-                    pcall(function() VehicleGarageAction:FireServer("store", storeModel) end)
+            -- Instant store as soon as we enter Store range (<= 17.4 studs 3D / 17.0 XZ)
+            if storeModel and (dist3D <= 17.4 or distXZ <= 17.0) then
+                if (nowClk - lastStoreTryAt) >= 0.05 then
+                    lastStoreTryAt = nowClk
+                    if VehicleGarageAction then
+                        pcall(function() VehicleGarageAction:FireServer("store", storeModel) end)
+                    end
                 end
                 if not Workspace:FindFirstChild(vehName) then
                     storedInstant = true
                     break
+                end
+                -- Inside store zone: halt smoothly and precisely so we never overshoot the store trigger
+                if distXZ <= math.max(stopRadius, 12.5) then
+                    setDriveKeys(false, false, false, false)
+                    seat.AssemblyLinearVelocity = Vector3.new(0, seat.AssemblyLinearVelocity.Y, 0)
+                    seat.AssemblyAngularVelocity = Vector3.zero
+                    local fastStoreWait = os.clock() + 0.18
+                    while os.clock() < fastStoreWait and Workspace:FindFirstChild(vehName) do
+                        RunService.Heartbeat:Wait()
+                    end
+                    if not Workspace:FindFirstChild(vehName) then
+                        storedInstant = true
+                        break
+                    end
                 end
             end
 
@@ -3982,19 +4090,27 @@ do
             end
             prevHorizSpeed = speed
 
-            if distXZ <= stopRadius then break end
+            if distXZ <= stopRadius then
+                setDriveKeys(false, false, false, false)
+                seat.AssemblyLinearVelocity = Vector3.new(0, seat.AssemblyLinearVelocity.Y, 0)
+                seat.AssemblyAngularVelocity = Vector3.zero
+                break
+            end
 
-            -- Keep higher approach speed so we enter the 17.6-stud store trigger fast without overshooting
+            -- Precision stopping curve: compute exact stopping distance and bleed speed down to 0 at the parking point
+            local safeDecel = math.min(estBrakeDecel * 0.85, 68)
             local effectiveV = math.max(0, vTowards)
-            local brakeTriggerDist = (effectiveV * effectiveV) / (2 * estBrakeDecel) + effectiveV * 0.07 + 6.0
-            local inBrakeZone = (distXZ <= brakeTriggerDist) or (distXZ <= 17.5)
+            local brakeTriggerDist = (effectiveV * effectiveV) / (2 * safeDecel) + effectiveV * 0.12 + 4.5
+            local inBrakeZone = (distXZ <= brakeTriggerDist) or (distXZ <= 24)
 
-            if inBrakeZone and distXZ <= 36 and speed > 0.5 then
-                local remainToPark = math.max(0, distXZ - 2.0)
-                local vTarget = math.clamp(math.sqrt(2 * (estBrakeDecel * 0.92) * remainToPark), 14, 150)
-                if effectiveV > (vTarget + 6) then
-                    local capped = vTarget + (effectiveV - vTarget) * 0.58
-                    local clampedVel = horizVel.Unit * math.min(speed, capped)
+            if inBrakeZone and speed > 0.3 then
+                local remainToPark = math.max(0, distXZ - math.max(1.5, stopRadius * 0.45))
+                local minApproach = (distXZ <= 10) and 0 or 5
+                local vTarget = math.clamp(math.sqrt(2 * safeDecel * remainToPark), minApproach, 150)
+                if effectiveV > (vTarget + 1.5) then
+                    local blend = (distXZ <= 22) and 0.30 or 0.55
+                    local capped = vTarget + (effectiveV - vTarget) * blend
+                    local clampedVel = toGoalUnit * math.min(speed, capped)
                     seat.AssemblyLinearVelocity = Vector3.new(clampedVel.X, seat.AssemblyLinearVelocity.Y, clampedVel.Z)
                     horizVel = Vector3.new(clampedVel.X, 0, clampedVel.Z)
                     speed = horizVel.Magnitude
@@ -4003,77 +4119,160 @@ do
                 end
             end
 
-            if minDistSeen < 28 and distXZ > (minDistSeen + 3.0) and speed > 4 then
+            -- Anti-overshoot clamp: if we passed the closest point while close, stop dead and realign
+            if minDistSeen < 22 and distXZ > (minDistSeen + 1.2) and speed > 2.5 then
                 setDriveKeys(false, false, false, false)
                 seat.AssemblyLinearVelocity = Vector3.new(0, seat.AssemblyLinearVelocity.Y, 0)
                 seat.AssemblyAngularVelocity = Vector3.zero
                 minDistSeen = (Vector2.new(seat.Position.X - targetPos.X, seat.Position.Z - targetPos.Z)).Magnitude
             end
 
+            -- Zero-cost O(1) live sync with game's GpsRoute whenever it updates its road path
+            if distXZ > 28 and GpsRoute and type(GpsRoute.path3) == "function" then
+                local okP, p3, curVer = pcall(GpsRoute.path3)
+                if okP and type(p3) == "table" and #p3 >= 2 and type(curVer) == "number" and curVer ~= lastGpsVer then
+                    local lastPt = p3[#p3]
+                    if (Vector2.new(lastPt.X - targetPos.X, lastPt.Z - targetPos.Z)).Magnitude <= 280 then
+                        lastGpsVer = curVer
+                        -- Fast update: find closest point on updated GpsRoute without calling PathfindingService
+                        local bestI, bestD = 1, math.huge
+                        for i = 1, #p3 do
+                            local d = (Vector2.new(p3[i].X - pos.X, p3[i].Z - pos.Z)).Magnitude
+                            if d < bestD then bestD = d; bestI = i end
+                        end
+                        if bestD <= 65 then
+                            local updated = {}
+                            for i = math.min(#p3, bestI + 1), #p3 do table.insert(updated, p3[i]) end
+                            if (Vector2.new(updated[#updated].X - targetPos.X, updated[#updated].Z - targetPos.Z)).Magnitude > 3 then
+                                table.insert(updated, targetPos)
+                            else
+                                updated[#updated] = targetPos
+                            end
+                            routePoints = updated
+                            wpIdx = 1
+                        end
+                    end
+                end
+            end
+
             local nextWp, turnBrake = targetPos, false
-            if distXZ > 28 and #routePoints > 0 then
-                while wpIdx < #routePoints do
-                    local curWp = routePoints[wpIdx]
-                    local nxtWp = routePoints[wpIdx + 1]
-                    if (Vector2.new(curWp.X - pos.X, curWp.Z - pos.Z)).Magnitude <= 18 then
-                        wpIdx = wpIdx + 1
-                    elseif nxtWp then
-                        local seg = Vector2.new(nxtWp.X - curWp.X, nxtWp.Z - curWp.Z)
-                        local past = Vector2.new(pos.X - curWp.X, pos.Z - curWp.Z)
-                        if seg.Magnitude > 1 and seg.Unit:Dot(past) > 3.5 then wpIdx = wpIdx + 1 else break end
-                    else
-                        break
+            if distXZ > 24 and #routePoints >= 2 then
+                -- Project current position onto nearby polyline segments for road-hugging Pure-Pursuit
+                local bestSeg, bestProjXZ, bestProjDist = wpIdx, Vector2.new(pos.X, pos.Z), math.huge
+                local scanEnd = math.min(#routePoints - 1, wpIdx + 4)
+                local posXZ = Vector2.new(pos.X, pos.Z)
+                for sIdx = math.max(1, wpIdx - 1), scanEnd do
+                    local aXZ = Vector2.new(routePoints[sIdx].X, routePoints[sIdx].Z)
+                    local bXZ = Vector2.new(routePoints[sIdx + 1].X, routePoints[sIdx + 1].Z)
+                    local ab = bXZ - aXZ
+                    local abLenSq = ab:Dot(ab)
+                    local t = (abLenSq > 0.01) and math.clamp((posXZ - aXZ):Dot(ab) / abLenSq, 0, 1) or 0
+                    local proj = aXZ + ab * t
+                    local d = (posXZ - proj).Magnitude
+                    if d < bestProjDist then
+                        bestProjDist = d
+                        bestSeg = sIdx
+                        bestProjXZ = proj
                     end
                 end
-                local activeWp = routePoints[wpIdx]
-                if activeWp and (Vector2.new(activeWp.X - pos.X, activeWp.Z - pos.Z)).Magnitude > 90 and wpIdx < #routePoints and (nowClk - lastRouteAt) >= 1.8 then
-                    refreshRoadFilter()
-                    buildRealtimeRoute(pos, targetPos)
-                end
-                local lookahead = math.clamp(speed * 0.28, 12, 34)
-                local chosen = #routePoints
-                for j = wpIdx, #routePoints do
-                    if (Vector2.new(routePoints[j].X - pos.X, routePoints[j].Z - pos.Z)).Magnitude >= lookahead then
-                        nextWp = routePoints[j]
-                        chosen = j
+                wpIdx = bestSeg
+
+                -- Advance lookahead along the polyline segments smoothly so curves are never cut
+                local lookahead = math.clamp(speed * 0.30 + 9, 10, 32)
+                local remainL = lookahead
+                local curPt = bestProjXZ
+                local chosenSeg = bestSeg
+                nextWp = routePoints[#routePoints]
+                for sIdx = bestSeg, #routePoints - 1 do
+                    local segEnd = Vector2.new(routePoints[sIdx + 1].X, routePoints[sIdx + 1].Z)
+                    local segVec = segEnd - curPt
+                    local segLen = segVec.Magnitude
+                    if segLen >= remainL and segLen > 0.01 then
+                        local targetXZ = curPt + (segVec / segLen) * remainL
+                        nextWp = Vector3.new(targetXZ.X, routePoints[sIdx + 1].Y, targetXZ.Y)
+                        chosenSeg = sIdx
                         break
                     end
+                    remainL = remainL - segLen
+                    curPt = segEnd
+                    chosenSeg = sIdx + 1
                 end
-                if chosen < #routePoints and speed > 68 then
-                    local wpA = routePoints[chosen]
-                    local wpB = routePoints[math.min(#routePoints, chosen + 1)]
+
+                if chosenSeg < #routePoints and speed > 62 then
+                    local wpA = routePoints[math.min(#routePoints, chosenSeg)]
+                    local wpB = routePoints[math.min(#routePoints, chosenSeg + 1)]
                     local seg1 = Vector2.new(wpA.X - pos.X, wpA.Z - pos.Z)
                     local seg2 = Vector2.new(wpB.X - wpA.X, wpB.Z - wpA.Z)
                     if seg1.Magnitude > 1 and seg2.Magnitude > 1 and seg1.Unit:Dot(seg2.Unit) < 0.65 then
                         turnBrake = true
                     end
                 end
+            elseif distXZ > 24 and #routePoints == 1 then
+                nextWp = routePoints[1]
             end
 
-            if distXZ > 25 and speed > 6 and (nowClk - lastHazardAt) >= 0.08 then
+            -- Full-width 5-ray bumper radar + angled escape whiskers (active at all speeds & distances > 5)
+            if distXZ > 5 and (nowClk - lastHazardAt) >= 0.05 then
                 lastHazardAt = nowClk
                 hazardSteer = 0
+                hazardSlow = false
                 local fwdXZ = Vector3.new(seat.CFrame.LookVector.X, 0, seat.CFrame.LookVector.Z)
-                if fwdXZ.Magnitude > 0.05 then
+                local rightXZ = Vector3.new(seat.CFrame.RightVector.X, 0, seat.CFrame.RightVector.Z)
+                if fwdXZ.Magnitude > 0.05 and rightXZ.Magnitude > 0.05 then
                     local fUnit = fwdXZ.Unit
-                    local leftDir = (fUnit * math.cos(0.48) + Vector3.new(fUnit.Z, 0, -fUnit.X) * math.sin(0.48)).Unit
-                    local rightDir = (fUnit * math.cos(-0.48) + Vector3.new(fUnit.Z, 0, -fUnit.X) * math.sin(-0.48)).Unit
-                    local wallProbe = math.clamp(speed * 0.42, 14, 38)
-                    local eyePos = pos + Vector3.new(0, 1.5, 0)
-                    local wCenter = Workspace:Raycast(eyePos, fUnit * wallProbe, roadRayParams)
-                    if wCenter then
-                        local wLeft = Workspace:Raycast(eyePos, leftDir * (wallProbe + 6), roadRayParams)
-                        local wRight = Workspace:Raycast(eyePos, rightDir * (wallProbe + 6), roadRayParams)
-                        local dL = wLeft and wLeft.Distance or (wallProbe + 6)
-                        local dR = wRight and wRight.Distance or (wallProbe + 6)
-                        if dL > dR + 2 then hazardSteer = -1 elseif dR > dL + 2 then hazardSteer = 1 end
-                        if wCenter.Distance < 14 then turnBrake = true end
-                    elseif distXZ > 45 and speed > 8 then
-                        local probeDist = math.clamp(speed * 0.45, 14, 32)
-                        local gAhead = Workspace:Raycast(pos + fUnit * probeDist + Vector3.new(0, 6, 0), Vector3.new(0, -22, 0), roadRayParams)
+                    local rUnit = rightXZ.Unit
+                    local probeLen = math.clamp(speed * 0.45 + 11, 11, 42)
+                    local eyeBase = pos + Vector3.new(0, 1.8, 0)
+                    local minFrontDist = probeLen + 1
+                    local leftBlocked, rightBlocked = 0, 0
+
+                    for _, lat in ipairs({ -4.1, -2.0, 0, 2.0, 4.1 }) do
+                        local hit = Workspace:Raycast(eyeBase + rUnit * lat, fUnit * probeLen, roadRayParams)
+                        if isWallHit(hit) and hit.Distance < minFrontDist then
+                            minFrontDist = hit.Distance
+                        end
+                        if isWallHit(hit) then
+                            if lat < 0 then leftBlocked = leftBlocked + 1
+                            elseif lat > 0 then rightBlocked = rightBlocked + 1
+                            else leftBlocked = leftBlocked + 1; rightBlocked = rightBlocked + 1 end
+                        end
+                    end
+
+                    if minFrontDist < probeLen then
+                        -- Cast angled escape fans left vs right to find cleanest steering lane
+                        local function fanClearance(sign)
+                            local best = 0
+                            for _, deg in ipairs({ 18, 36, 54 }) do
+                                local rad = math.rad(deg * sign)
+                                local d = (fUnit * math.cos(rad) + rUnit * math.sin(rad)).Unit
+                                local h = Workspace:Raycast(eyeBase, d * (probeLen + 6), roadRayParams)
+                                local distClear = isWallHit(h) and h.Distance or (probeLen + 6)
+                                if distClear > best then best = distClear end
+                            end
+                            return best
+                        end
+                        local clearL = fanClearance(-1)
+                        local clearR = fanClearance(1)
+                        if clearL > clearR + 1.5 then
+                            hazardSteer = -1
+                        elseif clearR > clearL + 1.5 then
+                            hazardSteer = 1
+                        else
+                            hazardSteer = (leftBlocked <= rightBlocked) and -1 or 1
+                        end
+                        if minFrontDist < 12 and speed > 18 then
+                            hazardSlow = true
+                        elseif minFrontDist < 7 and speed > 6 then
+                            turnBrake = true
+                        end
+                    elseif distXZ > 35 and speed > 8 then
+                        local probeDist = math.clamp(speed * 0.42, 12, 30)
+                        local gAhead = Workspace:Raycast(pos + fUnit * probeDist + Vector3.new(0, 6, 0), Vector3.new(0, -22, 0), groundRayParams)
                         if not gAhead or gAhead.Material == Enum.Material.Water or gAhead.Position.Y < (pos.Y - 8) then
-                            local gL = Workspace:Raycast(pos + leftDir * probeDist + Vector3.new(0, 6, 0), Vector3.new(0, -22, 0), roadRayParams)
-                            local gR = Workspace:Raycast(pos + rightDir * probeDist + Vector3.new(0, 6, 0), Vector3.new(0, -22, 0), roadRayParams)
+                            local leftDir = (fUnit * math.cos(-0.45) + rUnit * math.sin(-0.45)).Unit
+                            local rightDir = (fUnit * math.cos(0.45) + rUnit * math.sin(0.45)).Unit
+                            local gL = Workspace:Raycast(pos + leftDir * probeDist + Vector3.new(0, 6, 0), Vector3.new(0, -22, 0), groundRayParams)
+                            local gR = Workspace:Raycast(pos + rightDir * probeDist + Vector3.new(0, 6, 0), Vector3.new(0, -22, 0), groundRayParams)
                             local lOk = gL and gL.Material ~= Enum.Material.Water and gL.Position.Y >= (pos.Y - 8)
                             local rOk = gR and gR.Material ~= Enum.Material.Water and gR.Position.Y >= (pos.Y - 8)
                             if lOk and not rOk then hazardSteer = -1 elseif rOk and not lOk then hazardSteer = 1 end
@@ -4094,19 +4293,21 @@ do
                     -- Angular-velocity-damped steering eliminates high-speed zig-zag oscillation
                     local yawRate = seat.AssemblyAngularVelocity.Y -- +Y = turning left, -Y = turning right
                     local predictedRight = dotRight + yawRate * ((speed > 55) and 0.14 or 0.07)
-                    local steerDz = (distXZ <= 45) and 0.030 or ((speed > 70) and 0.055 or 0.040)
-                    if dotFwd < -0.25 then
+                    local steerDz = (distXZ <= 45) and 0.022 or ((speed > 70) and 0.055 or 0.040)
+                    if dotFwd < -0.25 and hazardSteer == 0 then
                         s = true
                         if dotRight > 0.08 then a = true elseif dotRight < -0.08 then d = true end
                     else
                         if inBrakeZone then
-                            local remainToPark = math.max(0, distXZ - 2.0)
-                            local vTarget = math.clamp(math.sqrt(2 * (estBrakeDecel * 0.92) * remainToPark), 14, 150)
-                            if effectiveV > (vTarget + 3.0) then s = true
-                            elseif effectiveV < (vTarget - 5.0) and distXZ > stopRadius then w = true end
+                            local safeD = math.min(estBrakeDecel * 0.85, 68)
+                            local remainToPark = math.max(0, distXZ - math.max(1.5, stopRadius * 0.45))
+                            local minApp = (distXZ <= 10) and 0 or 5
+                            local vTarget = math.clamp(math.sqrt(2 * safeD * remainToPark), minApp, 150)
+                            if effectiveV > (vTarget + 1.5) then s = true
+                            elseif effectiveV < (vTarget - 2.0) and distXZ > stopRadius then w = true end
                         else
-                            if turnBrake and speed > 78 then s = true
-                            else w = not (turnBrake or (math.abs(dotRight) > 0.72 and speed > 68)) end
+                            if (turnBrake and speed > 55) or (hazardSlow and speed > 28) then s = true
+                            else w = not (turnBrake or hazardSlow or (math.abs(dotRight) > 0.72 and speed > 68)) end
                         end
                         if hazardSteer ~= 0 then
                             a = (hazardSteer < 0); d = (hazardSteer > 0)
@@ -4123,25 +4324,54 @@ do
                 elseif s then fireDriveAction("S", false); task.wait(0.02); fireDriveAction("S", true) end
             end
 
-            if seat.AssemblyLinearVelocity.Magnitude < 2.5 then
+            -- Smart 3-point turn & pathfind recovery (checks rear clearance before reversing, never blindly loops)
+            if seat.AssemblyLinearVelocity.Magnitude < 2.2 then
                 if not stuckSince then
                     stuckSince = nowClk
-                elseif (nowClk - stuckSince) > 1.1 then
+                elseif (nowClk - stuckSince) > 0.85 then
                     stuckCount = stuckCount + 1
-                    local unstickFwd = keyState.S and not keyState.W
-                    setDriveKeys(unstickFwd, not unstickFwd, not keyState.A, keyState.A)
-                    task.wait(0.55)
-                    if stuckCount >= 2 and seat and seat.Parent then
-                        local wpVec = Vector3.new(nextWp.X - seat.Position.X, 0, nextWp.Z - seat.Position.Z)
-                        local wpDir = (wpVec.Magnitude > 0.5) and wpVec.Unit or seat.CFrame.LookVector
-                        seat.AssemblyLinearVelocity = wpDir * 24 + Vector3.new(0, 6, 0)
-                        stuckCount = 0
+                    local fUnit = Vector3.new(seat.CFrame.LookVector.X, 0, seat.CFrame.LookVector.Z)
+                    local rUnit = Vector3.new(seat.CFrame.RightVector.X, 0, seat.CFrame.RightVector.Z)
+                    fUnit = (fUnit.Magnitude > 0.05) and fUnit.Unit or Vector3.new(0, 0, 1)
+                    rUnit = (rUnit.Magnitude > 0.05) and rUnit.Unit or Vector3.new(1, 0, 0)
+
+                    local eyeBase = seat.Position + Vector3.new(0, 1.8, 0)
+                    local function measureDir(dirVec, maxD)
+                        local minD = maxD
+                        for _, lat in ipairs({ -3.2, 0, 3.2 }) do
+                            local h = Workspace:Raycast(eyeBase + rUnit * lat, dirVec * maxD, roadRayParams)
+                            if isWallHit(h) and h.Distance < minD then minD = h.Distance end
+                        end
+                        return minD
+                    end
+                    local frontClr = measureDir(fUnit, 14)
+                    local rearClr = measureDir(-fUnit, 14)
+
+                    -- Choose steering direction during reverse so the nose swings toward the waypoint
+                    local toTargetNow = Vector3.new(nextWp.X - seat.Position.X, 0, nextWp.Z - seat.Position.Z)
+                    local wantRight = (toTargetNow.Magnitude > 0.5) and (toTargetNow.Unit:Dot(rUnit) > 0) or (hazardSteer > 0)
+                    local revSteerLeft = wantRight -- reversing + steering left swings the front nose right
+
+                    if rearClr > 5.5 and (frontClr < 11 or stuckCount % 2 == 1) then
+                        local startPos = seat.Position
+                        local revDeadline = os.clock() + 0.65
+                        while os.clock() < revDeadline and K.state.enabled and K.running and hum.SeatPart == seat do
+                            local curRear = measureDir(-fUnit, 8)
+                            if curRear < 4.2 or (seat.Position - startPos).Magnitude >= 8.0 then break end
+                            setDriveKeys(false, true, revSteerLeft, not revSteerLeft)
+                            RunService.Heartbeat:Wait()
+                        end
+                        setDriveKeys(false, false, false, false)
+                    end
+
+                    -- Recompute an obstacle-aware PathfindingService route around whatever blocked us
+                    if distXZ > 14 then
+                        refreshRoadFilter()
+                        buildRealtimeRoute(seat.Position, targetPos, true)
                     end
                     stuckSince = nil
-                    if distXZ > 45 and (os.clock() - lastRouteAt) >= 1.5 then
-                        refreshRoadFilter()
-                        buildRealtimeRoute(seat.Position, targetPos)
-                    end
+                    lastHazardAt = 0
+                    if stuckCount >= 5 then stuckCount = 0 end
                 end
             else
                 stuckSince = nil
@@ -4262,6 +4492,17 @@ do
         if not (K.state.enabled and K.running and not K.panicTriggered) then return false end
 
         K.state.phase = "DRIVE_TO_FISH"
+        local fz = Workspace:FindFirstChild("SaimaiFishingZone")
+        local fzCenter = (fz and fz:IsA("BasePart")) and fz.Position or Vector3.new(7267, 634, -112)
+        local storeModel = findNearestSpawnerByPrefix("Store", fzCenter, 300)
+        local storePos = (storeModel and (storeModel:FindFirstChild("InteractionPart") and storeModel.InteractionPart.Position or storeModel:GetPivot().Position)) or FISH_STORE_POS
+
+        -- Pre-set waypoint while entering so GpsRoute computes in parallel before the car starts moving
+        pcall(function()
+            LocalPlayer:SetAttribute("SaimaiWaypointX", storePos.X)
+            LocalPlayer:SetAttribute("SaimaiWaypointZ", storePos.Z)
+        end)
+
         local seat = K.EnterAndLockVehicle(veh)
         if not seat then
             K.state.lastError = "ขึ้นรถไม่สำเร็จ กำลังพาวรถใหม่..."
@@ -4269,11 +4510,6 @@ do
             task.wait(0.8)
             return false
         end
-
-        local fz = Workspace:FindFirstChild("SaimaiFishingZone")
-        local fzCenter = (fz and fz:IsA("BasePart")) and fz.Position or Vector3.new(7267, 634, -112)
-        local storeModel = findNearestSpawnerByPrefix("Store", fzCenter, 300)
-        local storePos = (storeModel and (storeModel:FindFirstChild("InteractionPart") and storeModel.InteractionPart.Position or storeModel:GetPivot().Position)) or FISH_STORE_POS
 
         local carStored = false
         for driveAttempt = 1, 4 do
@@ -4286,7 +4522,8 @@ do
                 task.wait(0.25)
                 return false
             end
-            local curSeat = K.EnterAndLockVehicle(curVeh)
+            local curHumNow = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+            local curSeat = (driveAttempt == 1 and curHumNow and curHumNow.SeatPart == seat) and seat or K.EnterAndLockVehicle(curVeh)
             if not curSeat then
                 task.wait(0.5)
             else
