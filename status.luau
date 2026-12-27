@@ -613,13 +613,27 @@ do
             local r = settings().Rendering
             r.QualityLevel = Enum.QualityLevel.Level01
             r.MeshPartDetailLevel = Enum.MeshPartDetailLevel.Level01
+            pcall(function() r.EagerBulkExecution = false end)
+            pcall(function() r.EditQualityLevel = Enum.QualityLevel.Level01 end)
+        end)
+
+        pcall(function()
+            local ugs = UserSettings():GetService("UserGameSettings")
+            ugs.SavedQualityLevel = Enum.SavedQualitySetting.QualityLevel1
+        end)
+
+        pcall(function()
+            local ms = game:GetService("MaterialService")
+            ms.Use2022Materials = false
         end)
 
         pcall(function()
             Lighting.GlobalShadows = false
+            Lighting.FogStart = 9e9
             Lighting.FogEnd = 9e9
             Lighting.EnvironmentDiffuseScale = 0
             Lighting.EnvironmentSpecularScale = 0
+            pcall(function() Lighting.ShadowSoftness = 0 end)
         end)
         if type(sethiddenproperty) == "function" then
             local okTech = pcall(sethiddenproperty, Lighting, "Technology", Enum.Technology.Compatibility)
@@ -644,6 +658,11 @@ do
                     child.Enabled = false
                     child.Cover = 0
                 end)
+            elseif child:IsA("Sky") then
+                pcall(function()
+                    child.CelestialBodiesShown = false
+                    child.StarCount = 0
+                end)
             end
         end
         for _, c in ipairs(Lighting:GetChildren()) do
@@ -660,6 +679,9 @@ do
                 terrain.WaterReflectance = 0
                 terrain.WaterTransparency = 0
             end)
+            if type(sethiddenproperty) == "function" then
+                pcall(sethiddenproperty, terrain, "Decoration", false)
+            end
         end
 
         local optimized = setmetatable({}, { __mode = "k" })
@@ -674,24 +696,34 @@ do
                     inst.TextureID = ""
                     pcall(function() inst.RenderFidelity = Enum.RenderFidelity.Performance end)
                 end
+            elseif inst:IsA("SurfaceAppearance") or inst:IsA("MaterialVariant") then
+                pcall(function() inst:Destroy() end)
             elseif inst:IsA("SpecialMesh") then
                 inst.TextureId = ""
             elseif inst:IsA("Decal") or inst:IsA("Texture") then
                 inst.Transparency = 1
-            elseif inst:IsA("ParticleEmitter") or inst:IsA("Trail") or inst:IsA("Beam") or inst:IsA("Smoke") or inst:IsA("Fire") or inst:IsA("Sparkles") then
+            elseif inst:IsA("ParticleEmitter") then
+                inst.Enabled = false
+                inst.Rate = 0
+            elseif inst:IsA("Trail") or inst:IsA("Beam") or inst:IsA("Smoke") or inst:IsA("Fire") or inst:IsA("Sparkles") then
                 inst.Enabled = false
             elseif inst:IsA("PointLight") or inst:IsA("SpotLight") or inst:IsA("SurfaceLight") then
                 inst.Enabled = false
+                pcall(function() inst.Shadows = false end)
+            elseif inst:IsA("Highlight") then
+                pcall(function() inst.Enabled = false end)
             end
         end
 
         task.spawn(function()
             local all = Workspace:GetDescendants()
+            local t0 = os.clock()
             for i = 1, #all do
                 if not K.running then return end
                 optimizeVisualInstance(all[i])
-                if (i % 250) == 0 then
+                if (i % 200) == 0 or (os.clock() - t0) >= 0.0025 then
                     task.wait()
+                    t0 = os.clock()
                 end
             end
         end)
@@ -702,13 +734,17 @@ do
         local function drainQueue()
             local count = 0
             local n = #pendingQueue
-            while queueHead <= n and count < 150 do
+            local t0 = os.clock()
+            while queueHead <= n and count < 60 do
                 if not K.running then break end
                 local obj = pendingQueue[queueHead]
                 pendingQueue[queueHead] = nil
                 queueHead = queueHead + 1
                 optimizeVisualInstance(obj)
                 count = count + 1
+                if (count % 15) == 0 and (os.clock() - t0) >= 0.0018 then
+                    break
+                end
             end
             if queueHead > n then
                 pendingQueue = {}
@@ -734,6 +770,321 @@ do
                     drainConn = nil
                 end
                 pendingQueue = {}
+            end,
+        })
+    end
+
+    function K.StartStatusHUD()
+        local TweenService = game:GetService("TweenService")
+        local parentGui = nil
+        if type(gethui) == "function" then
+            local ok, res = pcall(gethui)
+            if ok and typeof(res) == "Instance" then parentGui = res end
+        end
+        if not parentGui then
+            local ok, cg = pcall(function() return game:GetService("CoreGui") end)
+            if ok and typeof(cg) == "Instance" then parentGui = cg end
+        end
+        if not parentGui then
+            parentGui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+        end
+        if not parentGui then return end
+
+        local oldHud = parentGui:FindFirstChild("DuckX_StatusToastHud")
+        if oldHud then pcall(function() oldHud:Destroy() end) end
+
+        local fontBold = Font.new("rbxasset://fonts/families/BuilderSans.json", Enum.FontWeight.Bold)
+        local fontMed = Font.new("rbxasset://fonts/families/BuilderSans.json", Enum.FontWeight.Medium)
+        local bgBase = Color3.fromHex("080E19")
+        local slotBg = Color3.fromHex("101824")
+        local trackBg = Color3.fromHex("151A26")
+
+        local PHASE_META = {
+            FISHING        = { kicker = "FISHING",        glyph = "✓", color = Color3.fromHex("7EE8FF"), desc = "กำลังตกปลาอัตโนมัติ (รอปลากินเหยื่อ)" },
+            FISH_SELL      = { kicker = "SELL FISH",      glyph = "$", color = Color3.fromHex("7EE8FF"), desc = "กำลังเดินทางไปขายปลาที่ NPC รับซื้อปลา" },
+            BUY_FISH_GEAR  = { kicker = "VENDING",        glyph = "+", color = Color3.fromHex("88C8FF"), desc = "กำลังซื้อเบ็ด / เหยื่อ / โค้ก ที่ตู้ Vending" },
+            PREP_CAR       = { kicker = "VEHICLE",        glyph = "►", color = Color3.fromHex("FFD86B"), desc = "กำลังเตรียมรถ ตรวจสภาพและเติมน้ำมัน" },
+            DRIVE_TO_FISH  = { kicker = "DRIVING",        glyph = "►", color = Color3.fromHex("FFD86B"), desc = "กำลังขับรถไปยังจุดเก็บรถใกล้สะพาน" },
+            TP_TO_FISH     = { kicker = "TRAVEL",         glyph = "►", color = Color3.fromHex("88C8FF"), desc = "กำลังเดินทางไปยังโซนตกปลา" },
+            WALK_TO_FISH   = { kicker = "WALKING",        glyph = "►", color = Color3.fromHex("88C8FF"), desc = "กำลังเดิน/วิ่งไปยังจุดตกปลาริมสะพาน" },
+            GARDEN_FILL    = { kicker = "GARDEN • WATER", glyph = "•", color = Color3.fromHex("7EE8FF"), desc = "กำลังเดินไปเติมน้ำทะเลใส่ถังรดน้ำ" },
+            GARDEN_PLANT   = { kicker = "GARDEN • PLANT", glyph = "+", color = Color3.fromHex("7EE8FF"), desc = "กำลังเดินไปวางแปลงและปลูกแครอท" },
+            GARDEN_WATER   = { kicker = "GARDEN • CARE",  glyph = "•", color = Color3.fromHex("88C8FF"), desc = "กำลังรดน้ำแปลงแครอท" },
+            GARDEN_FEED    = { kicker = "GARDEN • CARE",  glyph = "•", color = Color3.fromHex("88C8FF"), desc = "กำลังใส่ปุ๋ยบำรุงแปลงแครอท" },
+            GARDEN_HARVEST = { kicker = "GARDEN • HARVEST", glyph = "✓", color = Color3.fromHex("7EE8FF"), desc = "กำลังเก็บเกี่ยวแครอทที่โตเต็มที่แล้ว" },
+            GARDEN_RESTORE = { kicker = "GARDEN • RESTORE", glyph = "!", color = Color3.fromHex("FFD86B"), desc = "กำลังวางแปลงแครอทที่ถูกเก็บคืน" },
+            GARDEN_SELL    = { kicker = "GARDEN • SELL",  glyph = "$", color = Color3.fromHex("7EE8FF"), desc = "กำลังนำแครอทไปขายที่ตลาด" },
+            AUTO_EAT       = { kicker = "HUNGER",         glyph = "!", color = Color3.fromHex("FFD86B"), desc = "ความหิวต่ำ — กำลังดื่ม Coke เติมพลัง" },
+            AUTO_AVATAR    = { kicker = "AVATAR",         glyph = "✓", color = Color3.fromHex("88C8FF"), desc = "กำลังตรวจสอบและแต่งตัวอัตโนมัติ" },
+            RESPAWN        = { kicker = "RESPAWN",        glyph = "!", color = Color3.fromHex("FF6B94"), desc = "ตัวละครตาย — กำลังรอฟื้นตัวอัตโนมัติ" },
+            PANIC_HOP      = { kicker = "EMERGENCY",      glyph = "×", color = Color3.fromHex("FF6B94"), desc = "ตรวจพบ Staff/Admin — กำลังย้ายเซิร์ฟเวอร์หนี" },
+            PREP           = { kicker = "PREPARING",      glyph = "i", color = Color3.fromHex("88C8FF"), desc = "กำลังเตรียมระบบเริ่มต้นและตรวจสอบอุปกรณ์" },
+            IDLE           = { kicker = "IDLE",           glyph = "i", color = Color3.fromHex("88C8FF"), desc = "พร้อมทำงาน — รอเริ่มรอบฟาร์มถัดไป" },
+            ERROR          = { kicker = "ERROR",          glyph = "×", color = Color3.fromHex("FF6B94"), desc = "เกิดข้อผิดพลาดระหว่างทำงาน" },
+        }
+
+        local gui = Instance.new("ScreenGui")
+        gui.Name = "DuckX_StatusToastHud"
+        gui.ResetOnSpawn = false
+        gui.DisplayOrder = 100
+        gui.IgnoreGuiInset = false
+        gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+        gui.Parent = parentGui
+
+        local initColor = PHASE_META.IDLE.color
+        local cardBg = Instance.new("Frame")
+        cardBg.Name = "CardBg"
+        cardBg.AnchorPoint = Vector2.new(0.5, 0)
+        cardBg.Position = UDim2.new(0.5, 0, 0, 8)
+        cardBg.AutomaticSize = Enum.AutomaticSize.X
+        cardBg.Size = UDim2.fromOffset(0, 54)
+        cardBg.BackgroundColor3 = bgBase:Lerp(initColor, 0.045)
+        cardBg.BackgroundTransparency = 0.08
+        cardBg.BorderSizePixel = 0
+        cardBg.ClipsDescendants = false
+        cardBg.Parent = gui
+
+        local cardConstraint = Instance.new("UISizeConstraint")
+        cardConstraint.MinSize = Vector2.new(310, 54)
+        cardConstraint.MaxSize = Vector2.new(470, 58)
+        cardConstraint.Parent = cardBg
+
+        local brackets = {}
+        local function addBracket(ax, ay, px, py, w, h)
+            local b = Instance.new("Frame")
+            b.AnchorPoint = Vector2.new(ax, ay)
+            b.Position = UDim2.fromScale(px, py)
+            b.Size = UDim2.fromOffset(w, h)
+            b.BackgroundColor3 = initColor
+            b.BorderSizePixel = 0
+            b.ZIndex = 8
+            b.Parent = cardBg
+            table.insert(brackets, b)
+        end
+        addBracket(0, 0, 0, 0, 10, 2)
+        addBracket(0, 0, 0, 0, 2, 10)
+        addBracket(1, 1, 1, 1, 10, 2)
+        addBracket(1, 1, 1, 1, 2, 10)
+
+        local body = Instance.new("Frame")
+        body.Name = "Body"
+        body.AutomaticSize = Enum.AutomaticSize.X
+        body.Size = UDim2.new(0, 0, 1, 0)
+        body.BackgroundTransparency = 1
+        body.ZIndex = 2
+        body.Parent = cardBg
+
+        local pad = Instance.new("UIPadding")
+        pad.PaddingTop = UDim.new(0, 7)
+        pad.PaddingBottom = UDim.new(0, 9)
+        pad.PaddingLeft = UDim.new(0, 11)
+        pad.PaddingRight = UDim.new(0, 14)
+        pad.Parent = body
+
+        local bodyLayout = Instance.new("UIListLayout")
+        bodyLayout.FillDirection = Enum.FillDirection.Horizontal
+        bodyLayout.VerticalAlignment = Enum.VerticalAlignment.Center
+        bodyLayout.Padding = UDim.new(0, 10)
+        bodyLayout.SortOrder = Enum.SortOrder.LayoutOrder
+        bodyLayout.Parent = body
+
+        local emblem = Instance.new("Frame")
+        emblem.Name = "EmblemSlot"
+        emblem.LayoutOrder = 1
+        emblem.Size = UDim2.fromOffset(28, 28)
+        emblem.BackgroundColor3 = slotBg
+        emblem.BackgroundTransparency = 0.06
+        emblem.BorderSizePixel = 0
+        emblem.ZIndex = 3
+        emblem.Parent = body
+        Instance.new("UICorner", emblem).CornerRadius = UDim.new(0, 2)
+
+        local emblemStroke = Instance.new("UIStroke")
+        emblemStroke.Color = initColor
+        emblemStroke.Thickness = 1
+        emblemStroke.Transparency = 0.34
+        emblemStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+        emblemStroke.Parent = emblem
+
+        local glyphLbl = Instance.new("TextLabel")
+        glyphLbl.Size = UDim2.fromScale(1, 1)
+        glyphLbl.BackgroundTransparency = 1
+        glyphLbl.Text = "i"
+        glyphLbl.FontFace = fontBold
+        glyphLbl.TextSize = 15
+        glyphLbl.TextColor3 = initColor
+        glyphLbl.TextXAlignment = Enum.TextXAlignment.Center
+        glyphLbl.TextYAlignment = Enum.TextYAlignment.Center
+        glyphLbl.ZIndex = 6
+        glyphLbl.Parent = emblem
+
+        local content = Instance.new("Frame")
+        content.Name = "Content"
+        content.LayoutOrder = 2
+        content.AutomaticSize = Enum.AutomaticSize.X
+        content.Size = UDim2.fromOffset(0, 36)
+        content.BackgroundTransparency = 1
+        content.ZIndex = 3
+        content.Parent = body
+
+        local contentConstraint = Instance.new("UISizeConstraint")
+        contentConstraint.MinSize = Vector2.new(240, 36)
+        contentConstraint.MaxSize = Vector2.new(404, 38)
+        contentConstraint.Parent = content
+
+        local contentLayout = Instance.new("UIListLayout")
+        contentLayout.FillDirection = Enum.FillDirection.Vertical
+        contentLayout.Padding = UDim.new(0, 2)
+        contentLayout.SortOrder = Enum.SortOrder.LayoutOrder
+        contentLayout.Parent = content
+
+        local topRow = Instance.new("Frame")
+        topRow.LayoutOrder = 1
+        topRow.AutomaticSize = Enum.AutomaticSize.X
+        topRow.Size = UDim2.fromOffset(0, 14)
+        topRow.BackgroundTransparency = 1
+        topRow.ZIndex = 3
+        topRow.Parent = content
+
+        local topLayout = Instance.new("UIListLayout")
+        topLayout.FillDirection = Enum.FillDirection.Horizontal
+        topLayout.VerticalAlignment = Enum.VerticalAlignment.Center
+        topLayout.Padding = UDim.new(0, 8)
+        topLayout.SortOrder = Enum.SortOrder.LayoutOrder
+        topLayout.Parent = topRow
+
+        local kickerLbl = Instance.new("TextLabel")
+        kickerLbl.LayoutOrder = 1
+        kickerLbl.AutomaticSize = Enum.AutomaticSize.X
+        kickerLbl.Size = UDim2.new(0, 0, 1, 0)
+        kickerLbl.BackgroundTransparency = 1
+        kickerLbl.Text = "DUCKX • IDLE"
+        kickerLbl.FontFace = fontBold
+        kickerLbl.TextSize = 11
+        kickerLbl.TextColor3 = initColor
+        kickerLbl.TextXAlignment = Enum.TextXAlignment.Left
+        kickerLbl.ZIndex = 4
+        kickerLbl.Parent = topRow
+
+        local metaLbl = Instance.new("TextLabel")
+        metaLbl.LayoutOrder = 2
+        metaLbl.AutomaticSize = Enum.AutomaticSize.X
+        metaLbl.Size = UDim2.new(0, 0, 1, 0)
+        metaLbl.BackgroundTransparency = 1
+        metaLbl.Text = ""
+        metaLbl.FontFace = fontBold
+        metaLbl.TextSize = 11
+        metaLbl.TextColor3 = Color3.fromHex("A8C0D8")
+        metaLbl.TextXAlignment = Enum.TextXAlignment.Left
+        metaLbl.ZIndex = 4
+        metaLbl.Parent = topRow
+
+        local detailLbl = Instance.new("TextLabel")
+        detailLbl.LayoutOrder = 2
+        detailLbl.AutomaticSize = Enum.AutomaticSize.X
+        detailLbl.Size = UDim2.fromOffset(240, 18)
+        detailLbl.BackgroundTransparency = 1
+        detailLbl.Text = "กำลังเตรียมระบบ..."
+        detailLbl.FontFace = fontMed
+        detailLbl.TextSize = 13
+        detailLbl.TextColor3 = Color3.new(1, 1, 1)
+        detailLbl.TextWrapped = false
+        detailLbl.TextTruncate = Enum.TextTruncate.AtEnd
+        detailLbl.TextXAlignment = Enum.TextXAlignment.Left
+        detailLbl.ZIndex = 4
+        detailLbl.Parent = content
+
+        local detailConstraint = Instance.new("UISizeConstraint")
+        detailConstraint.MinSize = Vector2.new(240, 18)
+        detailConstraint.MaxSize = Vector2.new(404, 18)
+        detailConstraint.Parent = detailLbl
+
+        local track = Instance.new("Frame")
+        track.Name = "Track"
+        track.AnchorPoint = Vector2.new(0.5, 1)
+        track.Position = UDim2.new(0.5, 0, 1, -2)
+        track.Size = UDim2.new(1, -22, 0, 2)
+        track.BackgroundColor3 = trackBg
+        track.BorderSizePixel = 0
+        track.ZIndex = 5
+        track.Parent = cardBg
+
+        local bar = Instance.new("Frame")
+        bar.Name = "Bar"
+        bar.Size = UDim2.fromScale(1, 1)
+        bar.BackgroundColor3 = initColor
+        bar.BorderSizePixel = 0
+        bar.ZIndex = 6
+        bar.Parent = track
+
+        local function applyAccentColor(c)
+            cardBg.BackgroundColor3 = bgBase:Lerp(c, 0.045)
+            emblemStroke.Color = c
+            glyphLbl.TextColor3 = c
+            kickerLbl.TextColor3 = c
+            bar.BackgroundColor3 = c
+            for _, b in ipairs(brackets) do
+                b.BackgroundColor3 = c
+            end
+        end
+
+        local lastKey = ""
+        local lastPhase = ""
+        local pulseTween = nil
+
+        task.spawn(function()
+            while K.running and gui.Parent do
+                local phase = tostring(K.state.phase or "IDLE")
+                local meta = PHASE_META[phase] or PHASE_META.IDLE
+                local kickerText = "DUCKX • " .. meta.kicker
+                local hunger = math.floor(tonumber(LocalPlayer:GetAttribute("SaimaiHunger")) or 100)
+                local cycles = tonumber(K.state.cycles) or 0
+                local profit = tonumber(K.state.totalProfit) or 0
+                local metaText = string.format("รอบ %d • หิว %d%% • +$%d", cycles, hunger, profit)
+
+                local detailText = tostring(K.state.travelInfo or "")
+                if detailText == "" then
+                    if phase == "FISHING" then
+                        if K.fish.inGame then
+                            detailText = "กำลังตกปลาอัตโนมัติ (กำลังเล่นมินิเกมดึงปลา)"
+                        elseif K.fish.casting then
+                            detailText = "กำลังเหวี่ยงเบ็ด / รอปลากินเหยื่อ"
+                        else
+                            detailText = meta.desc
+                        end
+                    elseif phase == "ERROR" and tostring(K.state.lastError or "") ~= "" then
+                        detailText = "เกิดข้อผิดพลาด: " .. tostring(K.state.lastError)
+                    else
+                        detailText = meta.desc
+                    end
+                end
+
+                local key = phase .. "|" .. metaText .. "|" .. detailText
+                if key ~= lastKey then
+                    lastKey = key
+                    kickerLbl.Text = kickerText
+                    metaLbl.Text = metaText
+                    detailLbl.Text = detailText
+                    glyphLbl.Text = meta.glyph
+                    if phase ~= lastPhase then
+                        lastPhase = phase
+                        applyAccentColor(meta.color)
+                        if pulseTween then pcall(function() pulseTween:Cancel() end) end
+                        bar.Size = UDim2.new(0.25, 0, 1, 0)
+                        pulseTween = TweenService:Create(bar, TweenInfo.new(0.45, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+                            Size = UDim2.new(1, 0, 1, 0),
+                        })
+                        pulseTween:Play()
+                    end
+                end
+                task.wait(0.20)
+            end
+        end)
+
+        addConn({
+            Disconnect = function()
+                if pulseTween then pcall(function() pulseTween:Cancel() end) end
+                pcall(function() gui:Destroy() end)
             end,
         })
     end
@@ -775,6 +1126,8 @@ if game.PlaceId ~= ROLEPLAY_PLACE_ID then
     end
     return
 end
+
+K.StartStatusHUD()
 
 -- ============================================================================
 -- 5. Roleplay References, Mutexes & Shared Helpers
@@ -2836,11 +3189,11 @@ do
         end
 
         local steerSign, lastSteerAt, cachedMoveDir = 0, 0, nil
-        local function computeSteeredDir(curPos, desiredDir, distToTarget)
+        local function computeSteeredDir(curPos, desiredDir, distToStep, trustPathGround)
             if cachedMoveDir and (os.clock() - lastSteerAt) < 0.04 then return cachedMoveDir end
             lastSteerAt = os.clock()
-            local probeDist = math.clamp(distToTarget - 0.6, 2.5, 6.5)
-            local checkDrop = distToTarget > 4.0
+            local probeDist = math.clamp(distToStep - 0.4, 2.0, 5.5)
+            local checkDrop = (not trustPathGround) and (distToStep > 3.5)
             local waistHit = Workspace:Spherecast(Vector3.new(curPos.X, curPos.Y + 0.35, curPos.Z), 0.95, desiredDir * probeDist, obsParams)
             if waistHit and waistHit.Normal.Y >= 0.45 then waistHit = nil end
             if not waistHit and isHeadingClear(curPos, desiredDir, probeDist, checkDrop) then
@@ -2860,7 +3213,7 @@ do
             local orderedAngles = {}
             for _, a in ipairs({ 28, 52, 78, 105, 130 }) do table.insert(orderedAngles, a * prefSign) end
             for _, a in ipairs({ 28, 52, 78, 105, 130 }) do table.insert(orderedAngles, -a * prefSign) end
-            for _, candProbe in ipairs({ 6.0, 3.6 }) do
+            for _, candProbe in ipairs({ math.min(probeDist, 5.0), 3.2 }) do
                 for _, ang in ipairs(orderedAngles) do
                     local candDir = rotateXZ(desiredDir, ang)
                     if candDir.Magnitude > 0.01 then
@@ -3067,7 +3420,7 @@ do
             end
             if wpDiff.Magnitude > 0.05 then
                 local desiredDir = wpDiff.Unit
-                local mv = computeSteeredDir(curPos, desiredDir, totalDist)
+                local mv = computeSteeredDir(curPos, desiredDir, math.min(wpDiff.Magnitude, totalDist), hasValidPath)
                 activeMoveDir = mv
                 issueMoveTo((mv - desiredDir).Magnitude > 0.08 and Vector3.new(curPos.X + mv.X * 8, curPos.Y, curPos.Z + mv.Z * 8) or wp.Position)
             end
@@ -3094,8 +3447,10 @@ do
                 arrived = true
                 break
             end
-            if not hasValidPath and (targetPos.Y - hrp.Position.Y) > 4.5 and distXZ <= 35 and (os.clock() - recomputeAt) > 2.0 then
-                break
+            if not hasValidPath and (os.clock() - recomputeAt) > 1.2 then
+                recomputeAt = os.clock()
+                refreshLosFilter()
+                computeWaypoints()
             end
             stepWalkTo()
             if arrived then break end
@@ -4152,15 +4507,126 @@ do
         local prevLoopClk = os.clock()
         local deadline = os.clock() + 90
 
+        local streamInFlight = false
+        local lastStreamReqAt = 0
+        local function requestStreamAt(worldPos, timeoutSec)
+            if streamInFlight or not worldPos then return end
+            local nowS = os.clock()
+            if (nowS - lastStreamReqAt) < 0.25 then return end
+            lastStreamReqAt = nowS
+            streamInFlight = true
+            task.spawn(function()
+                pcall(function()
+                    LocalPlayer:RequestStreamAroundAsync(worldPos, timeoutSec or 2)
+                end)
+                streamInFlight = false
+            end)
+        end
+
         for _, k in ipairs({ "W", "S", "A", "D" }) do fireDriveAction(k, false) end
+        requestStreamAt(seat.Position, 2)
         -- Compute GPS route in parallel while engine finishes starting
         buildRealtimeRoute(seat.Position, targetPos, false)
+        if #routePoints > 0 then
+            requestStreamAt(routePoints[math.min(#routePoints, 2)], 2)
+        end
         local engWait = os.clock() + 1.2
         while os.clock() < engWait and veh and veh.Parent and veh:GetAttribute("EngineStarting") == true and K.state.enabled and K.running do
             task.wait(0.03)
         end
         if not (carMobileAction and carMobileAction:IsA("BindableEvent")) then
             carMobileAction = LocalPlayer:FindFirstChild("SaimaiCarMobileAction")
+        end
+
+        local function measureCorridor(originPos, dirUnit, rUnit, maxDist, halfWidth)
+            local hw = halfWidth or 4.2
+            local eyeBase = originPos + Vector3.new(0, 1.8, 0)
+            local minD, leftD, rightD = maxDist, maxDist, maxDist
+            for _, lat in ipairs({ -hw, -hw * 0.5, 0, hw * 0.5, hw }) do
+                local h = Workspace:Raycast(eyeBase + rUnit * lat, dirUnit * maxDist, roadRayParams)
+                if isWallHit(h) then
+                    if h.Distance < minD then minD = h.Distance end
+                    if lat < 0 and h.Distance < leftD then leftD = h.Distance end
+                    if lat > 0 and h.Distance < rightD then rightD = h.Distance end
+                end
+            end
+            return minD, leftD, rightD
+        end
+
+        local function executeCalculatedReverseTurn(goalRefPos)
+            if not (seat and seat.Parent and hum and hum.SeatPart == seat) then return end
+            local f0 = Vector3.new(seat.CFrame.LookVector.X, 0, seat.CFrame.LookVector.Z)
+            local r0 = Vector3.new(seat.CFrame.RightVector.X, 0, seat.CFrame.RightVector.Z)
+            if f0.Magnitude < 0.05 or r0.Magnitude < 0.05 then return end
+            f0 = f0.Unit; r0 = r0.Unit
+
+            local eye0 = seat.Position + Vector3.new(0, 1.8, 0)
+            local function rayClear(dirV, maxD)
+                local h = Workspace:Raycast(eye0, dirV * maxD, roadRayParams)
+                return isWallHit(h) and h.Distance or maxD
+            end
+            local frontMin = measureCorridor(seat.Position, f0, r0, 16, 4.1)
+            local rearMin = measureCorridor(seat.Position, -f0, r0, 18, 4.1)
+            if rearMin < 4.5 then return end
+
+            local rearLeftDir = (-f0 * math.cos(-0.42) + r0 * math.sin(-0.42)).Unit
+            local rearRightDir = (-f0 * math.cos(0.42) + r0 * math.sin(0.42)).Unit
+            local rearLeftClr = rayClear(rearLeftDir, 15)
+            local rearRightClr = rayClear(rearRightDir, 15)
+
+            local toGoalNow = Vector3.new(goalRefPos.X - seat.Position.X, 0, goalRefPos.Z - seat.Position.Z)
+            local wantNoseRight = (toGoalNow.Magnitude > 0.5) and (toGoalNow.Unit:Dot(r0) >= 0) or (hazardSteer >= 0)
+            if frontMin < 9 then
+                local fwdLeftClr = rayClear((f0 * math.cos(-0.55) + r0 * math.sin(-0.55)).Unit, 18)
+                local fwdRightClr = rayClear((f0 * math.cos(0.55) + r0 * math.sin(0.55)).Unit, 18)
+                if math.abs(fwdRightClr - fwdLeftClr) > 2.5 then
+                    wantNoseRight = fwdRightClr > fwdLeftClr
+                end
+            end
+
+            -- Reversing with A (left) swings the front nose right (rear swings left); D swings nose left (rear swings right)
+            local revSteerLeft = wantNoseRight
+            if revSteerLeft and rearLeftClr < 5.0 and rearRightClr > 6.5 then
+                revSteerLeft = false
+            elseif (not revSteerLeft) and rearRightClr < 5.0 and rearLeftClr > 6.5 then
+                revSteerLeft = true
+            end
+
+            local startPos = seat.Position
+            local revDeadline = os.clock() + 1.35
+            while os.clock() < revDeadline and K.state.enabled and K.running and not K.panicTriggered and K.IsAlive() and hum.SeatPart == seat do
+                local cf = Vector3.new(seat.CFrame.LookVector.X, 0, seat.CFrame.LookVector.Z)
+                local cr = Vector3.new(seat.CFrame.RightVector.X, 0, seat.CFrame.RightVector.Z)
+                if cf.Magnitude > 0.05 and cr.Magnitude > 0.05 then
+                    cf = cf.Unit; cr = cr.Unit
+                    local curRear = measureCorridor(seat.Position, -cf, cr, 8, 4.0)
+                    if curRear < 4.3 or (seat.Position - startPos).Magnitude >= 14.0 then break end
+                    local curFront = measureCorridor(seat.Position, cf, cr, 14, 4.0)
+                    local aligned = (toGoalNow.Magnitude < 0.5) or (cf:Dot(toGoalNow.Unit) > 0.45)
+                    if curFront >= 12.5 and aligned and (seat.Position - startPos).Magnitude >= 3.5 then
+                        break
+                    end
+                end
+                setDriveKeys(false, true, revSteerLeft, not revSteerLeft)
+                RunService.Heartbeat:Wait()
+            end
+            setDriveKeys(false, false, false, false)
+            seat.AssemblyLinearVelocity = Vector3.new(0, seat.AssemblyLinearVelocity.Y, 0)
+            seat.AssemblyAngularVelocity = Vector3.zero
+        end
+
+        -- Pre-launch check: if spawned facing a wall/curb, perform 1 calculated reverse-turn before driving
+        do
+            local fInit = Vector3.new(seat.CFrame.LookVector.X, 0, seat.CFrame.LookVector.Z)
+            local rInit = Vector3.new(seat.CFrame.RightVector.X, 0, seat.CFrame.RightVector.Z)
+            if fInit.Magnitude > 0.05 and rInit.Magnitude > 0.05 then
+                local fClr = measureCorridor(seat.Position, fInit.Unit, rInit.Unit, 11, 4.1)
+                if fClr < 9.5 then
+                    executeCalculatedReverseTurn(routePoints[1] or targetPos)
+                    refreshRoadFilter()
+                    buildRealtimeRoute(seat.Position, targetPos, false)
+                end
+            end
         end
 
         local unhealthySince, driverLost, vehBroken = nil, false, false
@@ -4203,6 +4669,36 @@ do
             local dist3D = (targetPos - pos).Magnitude
             if distXZ < minDistSeen then minDistSeen = distXZ end
             K.state.travelInfo = string.format("กำลังขับรถไปจุดเก็บรถ (%.0f studs)", distXZ)
+
+            -- Anti-fall-through-map guard: if ground below car is not streamed in yet, freeze & load chunk
+            if distXZ > stopRadius then
+                local groundBelow = Workspace:Raycast(pos + Vector3.new(0, 4, 0), Vector3.new(0, -34, 0), groundRayParams)
+                if not groundBelow then
+                    setDriveKeys(false, false, false, false)
+                    local wasAnchored = seat.Anchored
+                    seat.Anchored = true
+                    seat.AssemblyLinearVelocity = Vector3.zero
+                    seat.AssemblyAngularVelocity = Vector3.zero
+                    K.state.travelInfo = "กำลังรอโหลดแมพใต้รถ..."
+                    pcall(function() LocalPlayer:RequestStreamAroundAsync(pos, 2) end)
+                    local streamDeadline = os.clock() + 2.2
+                    repeat
+                        RunService.Heartbeat:Wait()
+                        groundBelow = Workspace:Raycast(pos + Vector3.new(0, 6, 0), Vector3.new(0, -36, 0), groundRayParams)
+                    until groundBelow or os.clock() >= streamDeadline
+                        or not (K.state.enabled and K.running and not K.panicTriggered and K.IsAlive() and hum and hum.SeatPart == seat)
+                    if groundBelow and pos.Y < (groundBelow.Position.Y + 0.5) and veh and veh.Parent then
+                        pcall(function()
+                            veh:PivotTo(veh:GetPivot() + Vector3.new(0, (groundBelow.Position.Y + 3.0) - pos.Y, 0))
+                        end)
+                        pos = seat.Position
+                    end
+                    seat.Anchored = wasAnchored
+                    seat.AssemblyLinearVelocity = Vector3.zero
+                    seat.AssemblyAngularVelocity = Vector3.zero
+                    stuckSince = nil
+                end
+            end
 
             -- Instant store as soon as we enter Store range (<= 17.4 studs 3D / 17.0 XZ)
             if storeModel and (dist3D <= 17.4 or distXZ <= 17.0) then
@@ -4332,8 +4828,15 @@ do
                 end
                 wpIdx = bestSeg
 
-                -- Advance lookahead along the polyline segments smoothly so curves are never cut
-                local lookahead = math.clamp(speed * 0.30 + 9, 10, 32)
+                -- Advance lookahead along the polyline segments smoothly, tightening on sharp turns so curves are never cut
+                local lookahead = math.clamp(speed * 0.22 + 7, 7, 26)
+                if bestSeg < #routePoints - 1 then
+                    local segA = Vector2.new(routePoints[bestSeg + 1].X - routePoints[bestSeg].X, routePoints[bestSeg + 1].Z - routePoints[bestSeg].Z)
+                    local segB = Vector2.new(routePoints[bestSeg + 2].X - routePoints[bestSeg + 1].X, routePoints[bestSeg + 2].Z - routePoints[bestSeg + 1].Z)
+                    if segA.Magnitude > 1 and segB.Magnitude > 1 and segA.Unit:Dot(segB.Unit) < 0.72 then
+                        lookahead = math.min(lookahead, 13)
+                    end
+                end
                 local remainL = lookahead
                 local curPt = bestProjXZ
                 local chosenSeg = bestSeg
@@ -4353,13 +4856,16 @@ do
                     chosenSeg = sIdx + 1
                 end
 
-                if chosenSeg < #routePoints and speed > 62 then
+                if chosenSeg < #routePoints then
                     local wpA = routePoints[math.min(#routePoints, chosenSeg)]
                     local wpB = routePoints[math.min(#routePoints, chosenSeg + 1)]
                     local seg1 = Vector2.new(wpA.X - pos.X, wpA.Z - pos.Z)
                     local seg2 = Vector2.new(wpB.X - wpA.X, wpB.Z - wpA.Z)
-                    if seg1.Magnitude > 1 and seg2.Magnitude > 1 and seg1.Unit:Dot(seg2.Unit) < 0.65 then
-                        turnBrake = true
+                    if seg1.Magnitude > 1 and seg2.Magnitude > 1 then
+                        local turnDot = seg1.Unit:Dot(seg2.Unit)
+                        if (turnDot < 0.55 and speed > 42) or (turnDot < 0.80 and speed > 68) then
+                            turnBrake = true
+                        end
                     end
                 end
             elseif distXZ > 24 and #routePoints == 1 then
@@ -4376,6 +4882,11 @@ do
                 if fwdXZ.Magnitude > 0.05 and rightXZ.Magnitude > 0.05 then
                     local fUnit = fwdXZ.Unit
                     local rUnit = rightXZ.Unit
+                    -- Continuously pre-stream map chunks ahead of the vehicle so roads load before arrival
+                    if distXZ > 30 then
+                        local aheadStreamDist = math.clamp(speed * 0.85 + 55, 65, 160)
+                        requestStreamAt(pos + fUnit * aheadStreamDist, 2)
+                    end
                     local probeLen = math.clamp(speed * 0.45 + 11, 11, 42)
                     local eyeBase = pos + Vector3.new(0, 1.8, 0)
                     local minFrontDist = probeLen + 1
@@ -4415,19 +4926,30 @@ do
                         else
                             hazardSteer = (leftBlocked <= rightBlocked) and -1 or 1
                         end
-                        if minFrontDist < 12 and speed > 18 then
+                        local reqStop = (speed * speed) / 130 + 5.0
+                        if minFrontDist < reqStop then
+                            hazardSlow = true
+                            turnBrake = true
+                        elseif minFrontDist < 12 and speed > 18 then
                             hazardSlow = true
                         elseif minFrontDist < 7 and speed > 6 then
                             turnBrake = true
                         end
                     elseif distXZ > 35 and speed > 8 then
                         local probeDist = math.clamp(speed * 0.42, 12, 30)
-                        local gAhead = Workspace:Raycast(pos + fUnit * probeDist + Vector3.new(0, 6, 0), Vector3.new(0, -22, 0), groundRayParams)
-                        if not gAhead or gAhead.Material == Enum.Material.Water or gAhead.Position.Y < (pos.Y - 8) then
+                        local aheadProbePos = pos + fUnit * probeDist
+                        local gAhead = Workspace:Raycast(aheadProbePos + Vector3.new(0, 6, 0), Vector3.new(0, -24, 0), groundRayParams)
+                        if not gAhead then
+                            -- Road chunk ahead is not streamed in yet: request stream & slow down instead of steering off-road
+                            requestStreamAt(aheadProbePos, 2)
+                            if speed > 18 then
+                                hazardSlow = true
+                            end
+                        elseif gAhead.Material == Enum.Material.Water or gAhead.Position.Y < (pos.Y - 8) then
                             local leftDir = (fUnit * math.cos(-0.45) + rUnit * math.sin(-0.45)).Unit
                             local rightDir = (fUnit * math.cos(0.45) + rUnit * math.sin(0.45)).Unit
-                            local gL = Workspace:Raycast(pos + leftDir * probeDist + Vector3.new(0, 6, 0), Vector3.new(0, -22, 0), groundRayParams)
-                            local gR = Workspace:Raycast(pos + rightDir * probeDist + Vector3.new(0, 6, 0), Vector3.new(0, -22, 0), groundRayParams)
+                            local gL = Workspace:Raycast(pos + leftDir * probeDist + Vector3.new(0, 6, 0), Vector3.new(0, -24, 0), groundRayParams)
+                            local gR = Workspace:Raycast(pos + rightDir * probeDist + Vector3.new(0, 6, 0), Vector3.new(0, -24, 0), groundRayParams)
                             local lOk = gL and gL.Material ~= Enum.Material.Water and gL.Position.Y >= (pos.Y - 8)
                             local rOk = gR and gR.Material ~= Enum.Material.Water and gR.Position.Y >= (pos.Y - 8)
                             if lOk and not rOk then hazardSteer = -1 elseif rOk and not lOk then hazardSteer = 1 end
@@ -4479,47 +5001,13 @@ do
                 elseif s then fireDriveAction("S", false); task.wait(0.02); fireDriveAction("S", true) end
             end
 
-            -- Smart 3-point turn & pathfind recovery (checks rear clearance before reversing, never blindly loops)
+            -- Calculated 1-shot reverse-turn + obstacle-aware reroute (no blind reverse loops)
             if seat.AssemblyLinearVelocity.Magnitude < 2.2 then
                 if not stuckSince then
                     stuckSince = nowClk
-                elseif (nowClk - stuckSince) > 0.85 then
+                elseif (nowClk - stuckSince) > 0.65 then
                     stuckCount = stuckCount + 1
-                    local fUnit = Vector3.new(seat.CFrame.LookVector.X, 0, seat.CFrame.LookVector.Z)
-                    local rUnit = Vector3.new(seat.CFrame.RightVector.X, 0, seat.CFrame.RightVector.Z)
-                    fUnit = (fUnit.Magnitude > 0.05) and fUnit.Unit or Vector3.new(0, 0, 1)
-                    rUnit = (rUnit.Magnitude > 0.05) and rUnit.Unit or Vector3.new(1, 0, 0)
-
-                    local eyeBase = seat.Position + Vector3.new(0, 1.8, 0)
-                    local function measureDir(dirVec, maxD)
-                        local minD = maxD
-                        for _, lat in ipairs({ -3.2, 0, 3.2 }) do
-                            local h = Workspace:Raycast(eyeBase + rUnit * lat, dirVec * maxD, roadRayParams)
-                            if isWallHit(h) and h.Distance < minD then minD = h.Distance end
-                        end
-                        return minD
-                    end
-                    local frontClr = measureDir(fUnit, 14)
-                    local rearClr = measureDir(-fUnit, 14)
-
-                    -- Choose steering direction during reverse so the nose swings toward the waypoint
-                    local toTargetNow = Vector3.new(nextWp.X - seat.Position.X, 0, nextWp.Z - seat.Position.Z)
-                    local wantRight = (toTargetNow.Magnitude > 0.5) and (toTargetNow.Unit:Dot(rUnit) > 0) or (hazardSteer > 0)
-                    local revSteerLeft = wantRight -- reversing + steering left swings the front nose right
-
-                    if rearClr > 5.5 and (frontClr < 11 or stuckCount % 2 == 1) then
-                        local startPos = seat.Position
-                        local revDeadline = os.clock() + 0.65
-                        while os.clock() < revDeadline and K.state.enabled and K.running and hum.SeatPart == seat do
-                            local curRear = measureDir(-fUnit, 8)
-                            if curRear < 4.2 or (seat.Position - startPos).Magnitude >= 8.0 then break end
-                            setDriveKeys(false, true, revSteerLeft, not revSteerLeft)
-                            RunService.Heartbeat:Wait()
-                        end
-                        setDriveKeys(false, false, false, false)
-                    end
-
-                    -- Recompute an obstacle-aware PathfindingService route around whatever blocked us
+                    executeCalculatedReverseTurn(nextWp)
                     if distXZ > 14 then
                         refreshRoadFilter()
                         buildRealtimeRoute(seat.Position, targetPos, true)
@@ -4536,6 +5024,7 @@ do
         end
 
         if seat and seat.Parent then
+            if seat.Anchored then seat.Anchored = false end
             seat.AssemblyLinearVelocity = Vector3.new(0, seat.AssemblyLinearVelocity.Y, 0)
             seat.AssemblyAngularVelocity = Vector3.zero
         end
@@ -5868,7 +6357,7 @@ do
 
             K.state.phase = "WALK_TO_FISH"
             local reachedSpot = false
-            for _ = 1, 3 do
+            for attempt = 1, 5 do
                 if not (K.state.enabled and K.running and not K.panicTriggered and K.IsAlive()) then return end
                 local standPos, waterPos = pickNearestUncrowdedBridgeSpot(hrp.Position)
                 K.fish.currentSpot = { stand = standPos, water = waterPos }
@@ -5878,10 +6367,9 @@ do
                 if (Vector2.new(hrp.Position.X - standPos.X, hrp.Position.Z - standPos.Z)).Magnitude <= 3.5 then
                     reachedSpot = true; break
                 end
+                task.wait(0.15)
             end
-            if not reachedSpot and K.fish.currentSpot and K.fish.currentSpot.stand and K.state.enabled and K.running and K.IsAlive() then
-                K.SafeTP(K.fish.currentSpot.stand, { requireEnabled = true, arriveRadius = 2.5 })
-            end
+            if not reachedSpot then return end
             if not (K.state.enabled and K.running) then return end
         end
 
@@ -5907,7 +6395,9 @@ do
             if not walked and K.state.enabled and K.running and K.IsAlive() then
                 hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
                 if hrp and ((Vector2.new(hrp.Position.X - curStand.X, hrp.Position.Z - curStand.Z)).Magnitude > 3.5 or math.abs(hrp.Position.Y - curStand.Y) > 4.0) then
-                    K.SafeTP(curStand, { requireEnabled = true, arriveRadius = 2.5 })
+                    local altStand, altWater = pickNearestUncrowdedBridgeSpot(hrp.Position)
+                    K.fish.currentSpot = { stand = altStand, water = altWater }
+                    K.WalkAndSprintTo(altStand, 2.5)
                 end
             end
             if not (K.state.enabled and K.running) then return end
