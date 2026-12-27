@@ -4121,6 +4121,19 @@ do
         local beforeCnt = K.CountItem(toolId)
         if beforeCnt < 1 then return false end
 
+        local hum = ch:FindFirstChildOfClass("Humanoid")
+        if hum and hum.SeatPart ~= nil then
+            if K.CleanExitAndResetControls then
+                K.CleanExitAndResetControls(veh, hum)
+            else
+                hum.Jump = true
+                hum.Sit = false
+                task.wait(0.25)
+            end
+            hrp = ch:FindFirstChild("HumanoidRootPart")
+            if not hrp then return false end
+        end
+
         local seat = veh:FindFirstChildWhichIsA("VehicleSeat", true)
         local carPos = seat and seat.Position or veh:GetPivot().Position
         if (hrp.Position - carPos).Magnitude > 12 then
@@ -4152,7 +4165,15 @@ do
 
     function K.EnsureVehicleReady(veh)
         if not (veh and veh.Parent) then return false end
+        local function ensureExitedSeat()
+            local chNow = LocalPlayer.Character
+            local humNow = chNow and chNow:FindFirstChildOfClass("Humanoid")
+            if humNow and humNow.SeatPart ~= nil and K.CleanExitAndResetControls then
+                K.CleanExitAndResetControls(veh, humNow)
+            end
+        end
         if getVehicleHealthPct(veh, K.fish.cachedCarEngPct) < 15 then
+            ensureExitedSeat()
             for attempt = 1, 5 do
                 if not (K.state.enabled and K.running) then return false end
                 K.state.travelInfo = string.format("รถใกล้พัง (%d%%) กำลังซ่อม...", getVehicleHealthPct(veh, K.fish.cachedCarEngPct))
@@ -4176,10 +4197,24 @@ do
 
         local fuelPct = getVehicleFuelPct(veh, K.fish.cachedCarFuelPct)
         if fuelPct < 20 then
+            ensureExitedSeat()
             local maxCarry = K.GetLimit("CarFuelCan") or 5
             local neededCans = math.min(maxCarry, math.max(1, math.ceil((80 - fuelPct) / 40)))
             if K.CountItem("CarFuelCan") < neededCans then
-                local seat = veh:FindFirstChildWhichIsA("VehicleSeat", true)
+                local hum = ch:FindFirstChildOfClass("Humanoid")
+        if hum and hum.SeatPart ~= nil then
+            if K.CleanExitAndResetControls then
+                K.CleanExitAndResetControls(veh, hum)
+            else
+                hum.Jump = true
+                hum.Sit = false
+                task.wait(0.25)
+            end
+            hrp = ch:FindFirstChild("HumanoidRootPart")
+            if not hrp then return false end
+        end
+
+        local seat = veh:FindFirstChildWhichIsA("VehicleSeat", true)
                 buyFuelCanAtNearestStation(seat and seat.Position or SAFEZONE_HUB_POS, neededCans)
                 if not (veh and veh.Parent) then return false end
             end
@@ -4189,7 +4224,20 @@ do
                 tries = tries + 1
                 K.state.travelInfo = string.format("น้ำมันต่ำ (%d%%) กำลังเติม...", getVehicleFuelPct(veh, fuelPct))
                 if K.CountItem("CarFuelCan") < 1 then
-                    local seat = veh:FindFirstChildWhichIsA("VehicleSeat", true)
+                    local hum = ch:FindFirstChildOfClass("Humanoid")
+        if hum and hum.SeatPart ~= nil then
+            if K.CleanExitAndResetControls then
+                K.CleanExitAndResetControls(veh, hum)
+            else
+                hum.Jump = true
+                hum.Sit = false
+                task.wait(0.25)
+            end
+            hrp = ch:FindFirstChild("HumanoidRootPart")
+            if not hrp then return false end
+        end
+
+        local seat = veh:FindFirstChildWhichIsA("VehicleSeat", true)
                     if not buyFuelCanAtNearestStation(seat and seat.Position or SAFEZONE_HUB_POS, 1) then break end
                     if not (veh and veh.Parent) then return false end
                 end
@@ -4729,7 +4777,7 @@ do
             end
         end
 
-        local unhealthySince, driverLost, vehBroken = nil, false, false
+        local unhealthySince, driverLost, vehBroken, vehNoFuel = nil, false, false, false
         local storedInstant = false
         while K.state.enabled and K.running and not K.panicTriggered and K.IsAlive()
             and hum and hum.SeatPart == seat and Workspace:FindFirstChild(vehName) and os.clock() < deadline do
@@ -4737,6 +4785,11 @@ do
             local scrNow = veh:FindFirstChild("Scripts")
             local brkNow = scrNow and scrNow:FindFirstChild("Broken")
             if brkNow and brkNow:IsA("BoolValue") and brkNow.Value == true then vehBroken = true; break end
+            local rawFuel = tonumber(veh:GetAttribute("Fuel"))
+            if (rawFuel and rawFuel <= 0) or getVehicleFuelPct(veh, 100) <= 0 then
+                vehNoFuel = true
+                break
+            end
             if not isVehicleControlsHealthy(veh, seat) then
                 unhealthySince = unhealthySince or os.clock()
                 if (os.clock() - unhealthySince) > 0.55 then driverLost = true; break end
@@ -5130,7 +5183,14 @@ do
         end
         setDriveKeys(false, false, false, false)
 
-        if vehBroken then return false, "BROKEN" end
+        if vehBroken then
+            if hum and hum.SeatPart then K.CleanExitAndResetControls(veh, hum) end
+            return false, "BROKEN"
+        end
+        if vehNoFuel then
+            if hum and hum.SeatPart then K.CleanExitAndResetControls(veh, hum) end
+            return false, "NO_FUEL"
+        end
         if driverLost then return false, "DRIVER_LOST" end
         if fellInWater then
             if hum and hum.SeatPart then K.CleanExitAndResetControls(veh, hum) end
@@ -5184,7 +5244,9 @@ do
                 if dist3D > 17.6 and distXZ > 17.2 then
                     K.state.travelInfo = string.format("เลยจุดเก็บรถ (%.0f studs) กำลังกลับไปเก็บ (%d/6)...", distXZ, attempt)
                     local okDrv, drvReason = driveVehicleWithGpsTo(Workspace:FindFirstChild(vehName), curSeat, targetPos, 11.5, storeModel)
-                    if not okDrv and drvReason == "IN_WATER" then return false, "IN_WATER" end
+                    if not okDrv and (drvReason == "IN_WATER" or drvReason == "NO_FUEL" or drvReason == "BROKEN") then
+                        return false, drvReason
+                    end
                 end
             end
             if not Workspace:FindFirstChild(vehName) then return true end
@@ -5273,8 +5335,9 @@ do
             else
                 local okDrive, driveReason = driveVehicleWithGpsTo(curVeh, curSeat, storePos, 9.5, storeModel)
                 if not (K.state.enabled and K.running) then return false end
-                if not okDrive and driveReason == "BROKEN" then
-                    K.CleanExitAndResetControls(curVeh, LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid"))
+                if not okDrive and (driveReason == "BROKEN" or driveReason == "NO_FUEL") then
+                    local curHum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+                    if curHum and curHum.SeatPart then K.CleanExitAndResetControls(curVeh, curHum) end
                     if not K.EnsureVehicleReady(curVeh) then K.fish.forceRespawnNext = true; return false end
                 elseif not okDrive and driveReason == "IN_WATER" then
                     local curHum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
@@ -5292,6 +5355,11 @@ do
                     local okStore, storeReason = storeVehicleAtNearestStore(storeModel, curVeh, curSeat, storePos)
                     if okStore or not Workspace:FindFirstChild(vehName) then carStored = true; break end
                     if storeReason == "IN_WATER" then task.wait(0.4); return false end
+                    if storeReason == "NO_FUEL" or storeReason == "BROKEN" then
+                        local curHum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+                        if curHum and curHum.SeatPart then K.CleanExitAndResetControls(curVeh, curHum) end
+                        if not K.EnsureVehicleReady(curVeh) then K.fish.forceRespawnNext = true; return false end
+                    end
                 end
                 K.state.travelInfo = string.format("ขับ/เก็บรถลองใหม่ (%d/4)...", driveAttempt)
                 task.wait(0.35)
@@ -6462,7 +6530,7 @@ do
         if #candidates == 0 then candidates = scanBox(xMin, xMax, zMin, zMax, 2.5, 6.0) end
         if #candidates == 0 then candidates = scanBox(xMin, xMax, zMin, zMax, 2.5, 4.0) end
         if #candidates == 0 then
-            return Vector3.new(7278.0, 636.7, -157.5), Vector3.new(7278.0, 636.7, -166.0)
+            return Vector3.new(7278.0, 636.7, -157.5), Vector3.new(7278.0, 636.7, -166.0), carrotAnchor
         end
         table.sort(candidates, function(a, b)
             if carrotAnchor then
@@ -6475,7 +6543,7 @@ do
             if a.edgeDist ~= b.edgeDist then return a.edgeDist < b.edgeDist end
             return (a.stand - fromPos).Magnitude < (b.stand - fromPos).Magnitude
         end)
-        return candidates[1].stand, candidates[1].water
+        return candidates[1].stand, candidates[1].water, carrotAnchor
     end
 
     local function handleDeath()
@@ -6621,8 +6689,8 @@ do
             local reachedSpot = false
             for attempt = 1, 5 do
                 if not (K.state.enabled and K.running and not K.panicTriggered and K.IsAlive()) then return end
-                local standPos, waterPos = pickNearestUncrowdedBridgeSpot(hrp.Position)
-                K.fish.currentSpot = { stand = standPos, water = waterPos }
+                local standPos, waterPos, cAnchor = pickNearestUncrowdedBridgeSpot(hrp.Position)
+                K.fish.currentSpot = { stand = standPos, water = waterPos, carrotAnchor = cAnchor }
                 if K.WalkAndSprintTo(standPos, 2.5) then reachedSpot = true; break end
                 hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
                 if not hrp then return end
@@ -6642,12 +6710,25 @@ do
 
         if K.HasPendingGardenWork() then
             K.RunGardenCycle()
+            K.fish.currentSpot = nil
             return
         end
 
-        if (not K.fish.currentSpot or not K.fish.currentSpot.stand) or isSpotCrowded(K.fish.currentSpot.stand, 4.5) then
-            local sPos, wPos = pickNearestUncrowdedBridgeSpot(hrp.Position)
-            K.fish.currentSpot = { stand = sPos, water = wPos }
+        local livePlotsNow = getOwnedLivePlots()
+        local curCarrotAnchor = nil
+        if #livePlotsNow > 0 then
+            local sum = Vector3.zero
+            for _, lpData in ipairs(livePlotsNow) do sum = sum + lpData.pos end
+            curCarrotAnchor = sum / #livePlotsNow
+        end
+        local spotStaleForCarrots = curCarrotAnchor ~= nil and K.fish.currentSpot ~= nil and (
+            K.fish.currentSpot.carrotAnchor == nil
+            or (Vector2.new(curCarrotAnchor.X - K.fish.currentSpot.carrotAnchor.X, curCarrotAnchor.Z - K.fish.currentSpot.carrotAnchor.Z)).Magnitude > 6
+        )
+
+        if (not K.fish.currentSpot or not K.fish.currentSpot.stand) or spotStaleForCarrots or isSpotCrowded(K.fish.currentSpot.stand, 4.5) then
+            local sPos, wPos, cAnchor = pickNearestUncrowdedBridgeSpot(hrp.Position)
+            K.fish.currentSpot = { stand = sPos, water = wPos, carrotAnchor = cAnchor }
         end
 
         local curStand = K.fish.currentSpot and K.fish.currentSpot.stand
@@ -6657,8 +6738,8 @@ do
             if not walked and K.state.enabled and K.running and K.IsAlive() then
                 hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
                 if hrp and ((Vector2.new(hrp.Position.X - curStand.X, hrp.Position.Z - curStand.Z)).Magnitude > 3.5 or math.abs(hrp.Position.Y - curStand.Y) > 4.0) then
-                    local altStand, altWater = pickNearestUncrowdedBridgeSpot(hrp.Position)
-                    K.fish.currentSpot = { stand = altStand, water = altWater }
+                    local altStand, altWater, altAnchor = pickNearestUncrowdedBridgeSpot(hrp.Position)
+                    K.fish.currentSpot = { stand = altStand, water = altWater, carrotAnchor = altAnchor }
                     K.WalkAndSprintTo(altStand, 2.5)
                 end
             end
@@ -6689,8 +6770,8 @@ do
                 K.state.lastError = tostring(res.msg)
                 local m = tostring(res.msg)
                 if m:find("ริมน้ำ", 1, true) or m:find("ศาลาริมน้ำ", 1, true) then
-                    local sPos, wPos = pickNearestUncrowdedBridgeSpot(hrp.Position)
-                    K.fish.currentSpot = { stand = sPos, water = wPos }
+                    local sPos, wPos, cAnchor = pickNearestUncrowdedBridgeSpot(hrp.Position)
+                    K.fish.currentSpot = { stand = sPos, water = wPos, carrotAnchor = cAnchor }
                     K.WalkAndSprintTo(sPos, 2.5)
                 elseif m:find("เดินมาจุดตกปลา", 1, true) then
                     hum:Move(Vector3.new(1, 0, 0))
