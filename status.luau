@@ -5576,17 +5576,38 @@ do
         if plotsFolder then table.insert(ex, plotsFolder) end
         rayParams.FilterDescendantsInstances = ex
 
-        local radii = { 6, 10, 14, 18, 24, 30, 38, 46, 56, 68, 82, 98, 116, 136, 160, 200, 240 }
-        local angles = 16
-        local bestPos, bestScore = nil, math.huge
-        local bridgePos = K.fish.currentSpot and typeof(K.fish.currentSpot.stand) == "Vector3" and K.fish.currentSpot.stand or nil
+        local bridgeAnchor = (K.fish.currentSpot and typeof(K.fish.currentSpot.stand) == "Vector3")
+            and K.fish.currentSpot.stand
+            or Vector3.new(7256.5, 636.7, -170.5)
         local maxCareDist = (GardenRules.careRadius or 50) - 6
 
+        local clusterSum, clusterCnt = Vector3.zero, 0
+        for _, lpData in ipairs(getOwnedLivePlots()) do
+            clusterSum = clusterSum + lpData.pos
+            clusterCnt = clusterCnt + 1
+        end
+        if reserved then
+            for _, rp in ipairs(reserved) do
+                if typeof(rp) == "Vector3" then
+                    clusterSum = clusterSum + rp
+                    clusterCnt = clusterCnt + 1
+                end
+            end
+        end
+        local hasCluster = clusterCnt > 0
+        local searchAnchor = hasCluster and (clusterSum / clusterCnt) or bridgeAnchor
+
+        local radii = hasCluster
+            and { 4.5, 5.5, 6.5, 7.5, 9.0, 11.0, 13.5, 16.5, 20.0, 26.0, 34.0, 44.0 }
+            or { 6, 10, 14, 18, 22, 26, 30, 36, 42, 50, 60, 75 }
+        local angles = 24
+        local bestPos, bestScore = nil, math.huge
+
         for _, r in ipairs(radii) do
-            if bestPos and bestScore < 100 and r > bestScore + 12 then break end
+            if bestPos and bestScore < 100 and r > bestScore + 10 then break end
             for a = 0, angles - 1 do
                 local theta = (a / angles) * math.pi * 2
-                local candXZ = Vector3.new(originPos.X + math.cos(theta) * r, originPos.Y + 30, originPos.Z + math.sin(theta) * r)
+                local candXZ = Vector3.new(searchAnchor.X + math.cos(theta) * r, searchAnchor.Y + 30, searchAnchor.Z + math.sin(theta) * r)
                 local hit = Workspace:Raycast(candXZ, Vector3.new(0, -70, 0), rayParams)
                 if hit and hit.Material ~= Enum.Material.Water and hit.Normal.Y >= 0.85 then
                     local resolvedPos = GardenRules.resolve(hit.Position)
@@ -5594,9 +5615,12 @@ do
                         -- Avoid spots directly underneath the bridge deck so PathfindingService never routes onto the bridge
                         local overhead = Workspace:Raycast(resolvedPos + Vector3.new(0, 1.5, 0), Vector3.new(0, 18, 0), rayParams)
                         if not overhead then
-                            local d = (resolvedPos - originPos).Magnitude
-                            local dBridge = bridgePos and (resolvedPos - bridgePos).Magnitude or 0
-                            local score = d + (bridgePos and (dBridge * 0.35 + (dBridge > maxCareDist and 500 or 0)) or 0)
+                            local dBridge = (resolvedPos - bridgeAnchor).Magnitude
+                            local dCluster = hasCluster and (resolvedPos - searchAnchor).Magnitude or 0
+                            local carePenalty = (dBridge > maxCareDist) and 500 or 0
+                            local score = hasCluster
+                                and (dCluster * 1.4 + dBridge * 0.6 + carePenalty)
+                                or (dBridge + carePenalty)
                             if score < bestScore then
                                 bestScore = score
                                 bestPos = resolvedPos
