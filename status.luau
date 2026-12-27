@@ -5767,6 +5767,15 @@ do
         return okSell
     end
 
+    local function getPlotPendingSeconds(d, totalAge, dose, canDoWater, ferts)
+        if d.age >= totalAge then return 0, "harvest" end
+        if GardenRules.canWater(d) and canDoWater then return 0, "water" end
+        if d.n > 0 and not d.fed and ferts >= 1 then return 0, "feed" end
+        if d.n <= 0 then return 0, "water" end
+        local cap = math.min(totalAge, d.n * dose)
+        return math.max(0, cap - d.age), "grow"
+    end
+
     function K.HasPendingGardenWork()
         if _duckEnv.DuckX_CONFIG.Auto_Carrot ~= true then return false end
         if not (GardenRules and GardenRequest) then return false end
@@ -5776,31 +5785,43 @@ do
 
         local hasCan = K.CountItem("GardenCan") >= 1
         local canWaterLeft = tonumber(st.can) or 0
+        local canDoWater = (canWaterLeft > 0 or hasCan)
         local seeds = K.CountItem("CarrotSeed")
         local ferts = K.CountItem("GardenFertilizer")
         local totalPlots = type(st.plots) == "table" and #st.plots or 0
+        local limit = GardenRules.limit or 6
+        local totalAge = GardenRules.total or 360
+        local dose = GardenRules.dose or 120
 
         if type(st.plots) == "table" then
             for _, p in ipairs(st.plots) do
                 if not p.pos then return true end
             end
         end
-        if totalPlots < (GardenRules.limit or 6) and seeds >= 1 then
+
+        local livePlots = getOwnedLivePlots()
+        if #livePlots == 0 then
+            return totalPlots < limit and seeds >= 1
+        end
+        if totalPlots < limit and seeds >= 1 then
             return true
         end
 
-        for _, d in ipairs(getOwnedLivePlots()) do
-            if d.age >= (GardenRules.total or 360) then
-                return true
-            end
-            if GardenRules.canWater(d) and (canWaterLeft > 0 or hasCan) then
-                return true
-            end
-            if d.n > 0 and not d.fed and ferts >= 1 then
-                return true
+        local readyCount = 0
+        local minPendingRem = math.huge
+        for _, d in ipairs(livePlots) do
+            local rem = getPlotPendingSeconds(d, totalAge, dose, canDoWater, ferts)
+            if rem <= 0 then
+                readyCount = readyCount + 1
+            elseif rem < minPendingRem then
+                minPendingRem = rem
             end
         end
-        return false
+
+        if readyCount == 0 then return false end
+        -- Wait until all live plots are ready together, unless the next pending plot is > 90s away
+        if readyCount >= #livePlots then return true end
+        return minPendingRem > 90
     end
 
     function K.RunGardenCycle()
@@ -5938,6 +5959,82 @@ do
                 K.state.phase = "GARDEN_FEED"
                 K.state.travelInfo = "กำลังใส่ปุ๋ยแครอท (+1 หัว)..."
                 if walkNear(d.pos, 7.5) then
+                    K.state.travelInfo = "กำลังใส่ปุ๋ยแครอท (+1 หัว)..."
+                    performGardenAction("feed", d.model.Name, (GardenRules.duration and GardenRules.duration.feed) or 2)
+                end
+            end
+        end
+
+        -- 3.5. Final sweep: if any remaining plot is ready or within <= 12s, finish it in this same trip
+        local totalAge = GardenRules.total or 360
+        local dose = GardenRules.dose or 120
+        for _ = 1, 2 do
+            if isGardenBlocked() then return false end
+            st = refreshGardenState(true) or st
+            livePlots = getOwnedLivePlots()
+            local canDoWater = ((tonumber(st.can) or 0) > 0 or K.CountItem("GardenCan") >= 1)
+            local ferts = K.CountItem("GardenFertilizer")
+            local minRem = math.huge
+            local hasImmediate = false
+            for _, d in ipairs(livePlots) do
+                local rem = getPlotPendingSeconds(d, totalAge, dose, canDoWater, ferts)
+                if rem <= 0 then
+                    hasImmediate = true
+                elseif rem < minRem then
+                    minRem = rem
+                end
+            end
+            if not hasImmediate and minRem <= 12 then
+                K.state.phase = "GARDEN_WAIT"
+                K.state.travelInfo = string.format("รออีก %.0f วิ เพื่อจัดการแครอทให้ครบทุกแปลง...", minRem)
+                local waitUntil = os.clock() + minRem + 0.6
+                while os.clock() < waitUntil do
+                    if isGardenBlocked() then return false end
+                    task.wait(0.25)
+                end
+                st = refreshGardenState(true) or st
+                livePlots = getOwnedLivePlots()
+                hasImmediate = true
+            end
+            if not hasImmediate then break end
+
+            for _, d in ipairs(livePlots) do
+                if isGardenBlocked() then return false end
+                if d.age >= totalAge and walkNear(d.pos, 7.5) then
+                    K.state.phase = "GARDEN_HARVEST"
+                    K.state.travelInfo = "กำลังเก็บเกี่ยวแครอท..."
+                    performGardenAction("harvest", d.model.Name, (GardenRules.duration and GardenRules.duration.harvest) or 3)
+                end
+            end
+            st = refreshGardenState(true) or st
+            curPlotCount = type(st.plots) == "table" and #st.plots or 0
+            while curPlotCount < (GardenRules.limit or 6) and K.CountItem("CarrotSeed") >= 1 do
+                if isGardenBlocked() then return false end
+                local hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+                if not hrp then break end
+                local spot = findNearestPlantSpot(hrp.Position, reservedSpots)
+                if not spot then break end
+                table.insert(reservedSpots, spot)
+                K.state.phase = "GARDEN_PLANT"
+                K.state.travelInfo = string.format("กำลังปลูกแครอท (%d/6)...", curPlotCount + 1)
+                if walkNear(spot, 7.5) then
+                    if not performGardenAction("plant", { pos = spot, id = nil }, (GardenRules.duration and GardenRules.duration.plant) or 5) then break end
+                    curPlotCount = curPlotCount + 1
+                else
+                    break
+                end
+            end
+            livePlots = getOwnedLivePlots()
+            for _, d in ipairs(livePlots) do
+                if isGardenBlocked() then return false end
+                if GardenRules.canWater(d) and ensureWaterInCan() and walkNear(d.pos, 7.5) then
+                    K.state.phase = "GARDEN_WATER"
+                    K.state.travelInfo = "กำลังรดน้ำแครอท..."
+                    performGardenAction("water", d.model.Name, (GardenRules.duration and GardenRules.duration.water) or 3)
+                    d.n = d.n + 1
+                end
+                if d.n > 0 and not d.fed and K.CountItem("GardenFertilizer") >= 1 and walkNear(d.pos, 7.5) then
+                    K.state.phase = "GARDEN_FEED"
                     K.state.travelInfo = "กำลังใส่ปุ๋ยแครอท (+1 หัว)..."
                     performGardenAction("feed", d.model.Name, (GardenRules.duration and GardenRules.duration.feed) or 2)
                 end
