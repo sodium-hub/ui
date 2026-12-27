@@ -6266,22 +6266,22 @@ do
         return true
     end
 
-    local function topUpSupplies(minBaitThreshold, includeCoke)
+    local function topUpSupplies(minBaitThreshold, includeCoke, forceCarrot)
         if not RPSet2Request then return false, "no_rpset2" end
         local minBait = math.max(1, tonumber(minBaitThreshold) or 1)
         local wantCoke = (includeCoke == true and K.state.autoEat == true)
-        local wantCarrot = (includeCoke == true and _duckEnv.DuckX_CONFIG.Auto_Carrot == true and GardenRules ~= nil and GardenRequest ~= nil)
+        local wantCarrot = ((includeCoke == true or forceCarrot == true) and _duckEnv.DuckX_CONFIG.Auto_Carrot == true and GardenRules ~= nil and GardenRequest ~= nil)
 
         local curRod = K.CountItem("RodLv1") >= 1
         local curBait = K.CountItem("Balt")
         local curCoke = K.CountItem("Coke")
         local maxCokeLimit = K.GetLimit("Coke") or 20
         local needCokeNow = wantCoke and curCoke <= 5 and curCoke < maxCokeLimit
-        local curCash = tonumber(LocalPlayer:GetAttribute("Cash")) or 0
+        local curMoney = math.max(tonumber((K.GetCash())) or 0, tonumber((K.GetBank())) or 0)
         local needGardenNow = wantCarrot and (
-            (K.CountItem("GardenCan") < 1 and curCash >= 500)
-            or (K.CountItem("CarrotSeed") < 6 and curCash >= 60)
-            or (K.CountItem("GardenFertilizer") < 6 and curCash >= 80)
+            (K.CountItem("GardenCan") < 1 and curMoney >= 500)
+            or (K.CountItem("CarrotSeed") < 6 and curMoney >= 60)
+            or (K.CountItem("GardenFertilizer") < 6 and curMoney >= 80)
         )
         if curRod and curBait >= minBait and not needCokeNow and not needGardenNow then
             return true
@@ -6304,8 +6304,8 @@ do
                 local needCan = (wantCarrot and bagCan < 1) and 1 or 0
                 local needSeed = (wantCarrot and bagSeed < 6) and math.max(0, 18 - bagSeed) or 0
                 local needFert = (wantCarrot and bagFert < 6) and math.max(0, 18 - bagFert) or 0
-                local cashNow = tonumber(LocalPlayer:GetAttribute("Cash")) or 0
-                local wantGardenBuy = (needCan > 0 and cashNow >= 500) or (needSeed > 0 and cashNow >= 60) or (needFert > 0 and cashNow >= 80)
+                local moneyNow = math.max(tonumber((K.GetCash())) or 0, tonumber((K.GetBank())) or 0)
+                local wantGardenBuy = (needCan > 0 and moneyNow >= 500) or (needSeed > 0 and moneyNow >= 60) or (needFert > 0 and moneyNow >= 80)
 
                 if bagRod and bagBait >= minBait and needCoke == 0 and not wantGardenBuy then return true, "bag_ready" end
 
@@ -6324,7 +6324,10 @@ do
                 K.state.phase = "BUY_FISH_GEAR"
                 K.state.travelInfo = "กำลังแวะเติมอุปกรณ์/เหยื่อ/โค้ก/แครอท..."
                 local minCost = (not hasRod and 500 or 0) + (baitCount < minBait and 20 or 0) + ((hasRod and baitCount >= minBait and needCoke > 0) and 100 or 0)
-                if minCost == 0 and wantGardenBuy then minCost = (needCan > 0 and 500) or (needSeed > 0 and 60) or 80 end
+                if minCost == 0 and wantGardenBuy then
+                    minCost = (needCan > 0 and 500 or 0) + (needSeed > 0 and 60 or 0)
+                    if minCost == 0 then minCost = 80 end
+                end
                 local okOpen, accountOrErr, balance, receipt = K.OpenNearestVending(math.max(20, minCost))
                 if not okOpen then
                     K.CloseVendingUI()
@@ -6653,7 +6656,8 @@ do
             and not Workspace:FindFirstChild(LocalPlayer.Name .. "sVehicle")
         local atBridge = alreadyInFishZone or alreadyNearBridge
 
-        local okGear, gearErr = topUpSupplies(atBridge and 1 or 15, not atBridge)
+        local noCarrotsPlanted = (_duckEnv.DuckX_CONFIG.Auto_Carrot == true and GardenRules ~= nil and GardenRequest ~= nil and not isGardenBlocked() and #getOwnedLivePlots() == 0)
+        local okGear, gearErr = topUpSupplies(atBridge and 1 or 15, not atBridge, noCarrotsPlanted)
         if not okGear then
             K.state.lastError = tostring(gearErr)
             task.wait(0.45)
@@ -6684,6 +6688,12 @@ do
             hrp = ch and ch:FindFirstChild("HumanoidRootPart")
             hum = ch and ch:FindFirstChildOfClass("Humanoid")
             if not (hrp and hum) then return end
+
+            if K.HasPendingGardenWork() then
+                K.RunGardenCycle()
+                K.fish.currentSpot = nil
+                return
+            end
 
             K.state.phase = "WALK_TO_FISH"
             local reachedSpot = false
