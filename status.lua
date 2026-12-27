@@ -3030,7 +3030,7 @@ do
         end)
     end
 
-    function K.WalkAndSprintTo(targetPos, arriveRadius)
+    function K.WalkAndSprintTo(targetPos, arriveRadius, opts)
         local ch = LocalPlayer.Character
         local hum = ch and ch:FindFirstChildOfClass("Humanoid")
         local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
@@ -3339,13 +3339,18 @@ do
             return Vector3.new(v.X * c - v.Z * s, 0, v.X * s + v.Z * c)
         end
 
+        local allowShore = (type(opts) == "table" and opts.allowShore == true)
         local function isGroundSafeForStep(curPos, dir, probeDist)
             local curHit = Workspace:Raycast(curPos + Vector3.new(0, 2.5, 0), Vector3.new(0, -14.0, 0), groundParams)
             local curOnWater = (not curHit) or (curHit.Material == Enum.Material.Water)
+            local nearShoreGoal = allowShore and (Vector2.new(curPos.X - targetPos.X, curPos.Z - targetPos.Z).Magnitude <= 14.0)
             if not curOnWater then
                 for _, stepDist in ipairs({ 2.4, math.min(probeDist, 4.6) }) do
                     local gHit = Workspace:Raycast(curPos + dir * stepDist + Vector3.new(0, 2.5, 0), Vector3.new(0, -22.0, 0), groundParams)
-                    if not gHit or gHit.Material == Enum.Material.Water or gHit.Position.Y < (curPos.Y - 18.0) then
+                    if not gHit or gHit.Position.Y < (curPos.Y - 18.0) then
+                        return false
+                    end
+                    if (not nearShoreGoal) and gHit.Material == Enum.Material.Water then
                         return false
                     end
                 end
@@ -4415,10 +4420,7 @@ do
                 local drv = gui:FindFirstChild("Driver")
                 if drv and drv:IsA("LocalScript") and drv.Disabled == false then
                     local cv = drv:FindFirstChild("CarValue")
-                    local lvg = gui:FindFirstChild("LocalVehicleGui")
-                    local ag = lvg and lvg:FindFirstChild("ActiveGui")
-                    -- Do not require SpeedoFrame.Visible == false: on mobile / fallback HUDs SpeedoFrame can stay visible while Driver works normally.
-                    if cv and cv.Value == veh and ag and ag:IsA("ScreenGui") and ag.Enabled == true then
+                    if cv and cv.Value == veh then
                         return true
                     end
                 end
@@ -4583,15 +4585,16 @@ do
                     safeFirePrompt(pp, false)
                 end
 
-                local deadline = os.clock() + 2.8
+                local deadline = os.clock() + 3.0
                 while os.clock() < deadline and not isTrulySeated(hum) and K.state.enabled and K.running do task.wait(0.08) end
                 if isTrulySeated(hum) then
-                    local ctrlDeadline = os.clock() + 2.2
+                    local ctrlDeadline = os.clock() + 3.5
                     while os.clock() < ctrlDeadline and not isVehicleControlsHealthy(veh, seat) and isTrulySeated(hum) and K.state.enabled and K.running do
                         task.wait(0.08)
                     end
                     if isVehicleControlsHealthy(veh, seat) then break end
                     K.CleanExitAndResetControls(veh, hum)
+                    task.wait(0.45)
                 end
                 task.wait(0.2)
             end
@@ -5408,6 +5411,8 @@ do
     end
 
     function K.TravelToFishingBridgeByVehicle()
+        K.state.phase = "PREP_CAR"
+        K.state.lastError = ""
         local vehName = LocalPlayer.Name .. "sVehicle"
         local hum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
         local veh = Workspace:FindFirstChild(vehName)
@@ -5460,6 +5465,7 @@ do
             task.wait(0.8)
             return false
         end
+        K.state.lastError = ""
 
         local carStored = false
         for driveAttempt = 1, 4 do
@@ -5994,14 +6000,18 @@ do
                     end
                     if not skip then
                         local overhead = Workspace:Raycast(standPos, Vector3.new(0, 18, 0), rayParams)
-                        if not overhead and GardenRules.sea(standPos) then
-                            local dCluster = (standPos - refPos).Magnitude
-                            local dSelf = (standPos - originPos).Magnitude
-                            local heightBias = math.max(0, hit.Position.Y - (GardenRules.seaMin or 619)) * 1.2
-                            local sc = dCluster * 0.70 + dSelf * 0.30 + heightBias
-                            if sc < bestScore then
-                                bestScore = sc
-                                bestPos = standPos
+                        local seaHitPos = not overhead and (GardenRules.sea(standPos)) or nil
+                        if typeof(seaHitPos) == "Vector3" then
+                            local waterDistXZ = Vector2.new(standPos.X - seaHitPos.X, standPos.Z - seaHitPos.Z).Magnitude
+                            if waterDistXZ <= 5.5 then
+                                local dCluster = (standPos - refPos).Magnitude
+                                local dSelf = (standPos - originPos).Magnitude
+                                local heightBias = math.max(0, hit.Position.Y - (GardenRules.seaMin or 619)) * 1.2
+                                local sc = dCluster * 0.65 + dSelf * 0.25 + waterDistXZ * 1.5 + heightBias
+                                if sc < bestScore then
+                                    bestScore = sc
+                                    bestPos = standPos
+                                end
                             end
                         end
                     end
@@ -6184,13 +6194,21 @@ do
             return K.WalkAndSprintTo(targetPos, radius or 7.0)
         end
 
-        local function ensureWaterInCan()
+        local function isCloseToWaterEdge(pos)
+            if typeof(pos) ~= "Vector3" or pos.Y >= 632.0 then return false end
+            local wPos = (GardenRules.sea(pos))
+            if typeof(wPos) ~= "Vector3" then return false end
+            return Vector2.new(pos.X - wPos.X, pos.Z - wPos.Z).Magnitude <= 5.5
+        end
+
+        local function ensureWaterInCan(forceFill)
             st = refreshGardenState(false) or st
-            if (tonumber(st.can) or 0) >= 1 then return true end
+            local canAmt = tonumber(st.can) or 0
+            if (not forceFill and canAmt >= 1) or (forceFill and canAmt > 2) then return true end
             if K.CountItem("GardenCan") < 1 then return false end
             local hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
             if not hrp then return false end
-            if hrp.Position.Y < 632.0 and GardenRules.sea(hrp.Position) then
+            if isCloseToWaterEdge(hrp.Position) then
                 K.state.phase = "GARDEN_FILL"
                 K.state.travelInfo = "กำลังตักน้ำใส่ถัง..."
                 local okNow = performGardenAction("fill", nil, (GardenRules.duration and GardenRules.duration.fill) or 2)
@@ -6212,7 +6230,22 @@ do
                 table.insert(triedSpots, seaSpot)
                 K.state.travelInfo = "กำลังเดินไปตักน้ำริมชายหาด..."
                 if (hrp.Position - seaSpot).Magnitude > 2.2 then
-                    K.WalkAndSprintTo(seaSpot, 2.0)
+                    K.WalkAndSprintTo(seaSpot, 2.0, { allowShore = true })
+                end
+                if isGardenBlocked() then return false end
+                hrp = LocalPlayer.Character and LocalPlayer:FindFirstChild("HumanoidRootPart")
+                local humNow = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+                if hrp and humNow and (Vector2.new(hrp.Position.X - seaSpot.X, hrp.Position.Z - seaSpot.Z).Magnitude > 2.5 or not isCloseToWaterEdge(hrp.Position)) then
+                    humNow:MoveTo(seaSpot)
+                    local nudgeEnd = os.clock() + 2.2
+                    while os.clock() < nudgeEnd and not isGardenBlocked() do
+                        hrp = LocalPlayer.Character and LocalPlayer:FindFirstChild("HumanoidRootPart")
+                        if not hrp or (Vector2.new(hrp.Position.X - seaSpot.X, hrp.Position.Z - seaSpot.Z).Magnitude <= 2.2 and isCloseToWaterEdge(hrp.Position)) then
+                            break
+                        end
+                        task.wait(0.08)
+                    end
+                    humNow:Move(Vector3.zero)
                 end
                 if isGardenBlocked() then return false end
                 hrp = LocalPlayer.Character and LocalPlayer:FindFirstChild("HumanoidRootPart")
@@ -6442,7 +6475,7 @@ do
             local hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
             if hrp then
                 local seaSpot = findNearestSeaRefillSpot(hrp.Position)
-                if seaSpot and walkNear(seaSpot, 2.0) then
+                if seaSpot and K.WalkAndSprintTo(seaSpot, 2.0, { allowShore = true }) then
                     K.state.phase = "GARDEN_FILL"
                     K.state.travelInfo = "กำลังเติมน้ำบัวสำรองริมชายหาด..."
                     performGardenAction("fill", nil, (GardenRules.duration and GardenRules.duration.fill) or 2)
