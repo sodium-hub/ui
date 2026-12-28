@@ -107,6 +107,8 @@ local K = {
         consecutiveMisses = 0,
         lastCatchAt = 0,
         lastCastAt = 0,
+        restUntil = 0,
+        restDepositedThisWindow = false,
         currentSpot = nil,
         forceRespawnNext = false,
         cachedCarSpeed = nil,
@@ -1480,6 +1482,266 @@ do
 end
 
 -- ============================================================================
+-- 6B. Vehicle Spatial Guard & Instant Under-Car Escape (Anti-Chassis-Trap)
+-- ============================================================================
+do
+    local function getVehicleRefBox(veh)
+        if not (veh and veh.Parent and veh:IsA("Model")) then return nil, nil end
+        local body = veh:FindFirstChild("Body")
+        local colBox = body and body:FindFirstChild("CollisionBox")
+        if colBox and colBox:IsA("BasePart") then
+            return colBox.CFrame, colBox.Size
+        end
+        local okBB, bbCF, bbSize = pcall(veh.GetBoundingBox, veh)
+        if okBB and typeof(bbCF) == "CFrame" and typeof(bbSize) == "Vector3" then
+            return bbCF, bbSize
+        end
+        return nil, nil
+    end
+
+    local function isVehicleCandidateModel(m)
+        if not (m and m:IsA("Model")) then return false end
+        if m:GetAttribute("SaimaiPlayerVehicle") == true or m:GetAttribute("VehicleModel") ~= nil then
+            return true
+        end
+        if string.sub(m.Name, -8) == "sVehicle" then
+            return true
+        end
+        return m:FindFirstChildWhichIsA("VehicleSeat", true) ~= nil
+    end
+
+    local function isPosBlockedByVehicle(pos, veh, padXZ)
+        local cf, sz = getVehicleRefBox(veh)
+        if not (cf and sz) then return false end
+        local pad = tonumber(padXZ) or 0.25
+        local rel = cf:PointToObjectSpace(pos)
+        local half = sz * 0.5
+        if math.abs(rel.X) <= (half.X + pad) and math.abs(rel.Z) <= (half.Z + pad) then
+            local botY = cf.Position.Y - half.Y
+            local topY = cf.Position.Y + half.Y
+            if pos.Y >= (botY - 5.5) and pos.Y <= (topY + 1.5) then
+                return true
+            end
+        end
+        return false
+    end
+
+    local function raycastVehicleOverhead(pos, vehList)
+        if not (vehList and #vehList > 0) then return nil end
+        local rp = RaycastParams.new()
+        rp.FilterType = Enum.RaycastFilterType.Include
+        rp.RespectCanCollide = false
+        rp.IgnoreWater = true
+        rp.FilterDescendantsInstances = vehList
+        local hit = Workspace:Raycast(pos + Vector3.new(0, 0.2, 0), Vector3.new(0, 6.8, 0), rp)
+        if hit and hit.Instance then
+            for _, v in ipairs(vehList) do
+                if hit.Instance:IsDescendantOf(v) then
+                    return v
+                end
+            end
+        end
+        return nil
+    end
+
+    function K.FindVehicleAboveOrBlocking(pos, padXZ, preferredVeh)
+        if typeof(pos) ~= "Vector3" then return nil end
+        local vehList = {}
+        if preferredVeh and preferredVeh.Parent == Workspace and isVehicleCandidateModel(preferredVeh) then
+            table.insert(vehList, preferredVeh)
+        end
+        for _, obj in ipairs(Workspace:GetChildren()) do
+            if obj ~= preferredVeh and isVehicleCandidateModel(obj) then
+                table.insert(vehList, obj)
+            end
+        end
+        if #vehList == 0 then return nil end
+
+        local pad = tonumber(padXZ) or 0.25
+        for _, v in ipairs(vehList) do
+            if isPosBlockedByVehicle(pos, v, pad) then
+                return v
+            end
+        end
+        return raycastVehicleOverhead(pos, vehList)
+    end
+
+    function K.ComputeSafePosOutsideVehicle(veh, preferredPos, extraMargin)
+        local fallback = (typeof(preferredPos) == "Vector3") and preferredPos or Vector3.new(0, 0, 0)
+        local cf, sz = getVehicleRefBox(veh)
+        if not (cf and sz) then
+            return fallback
+        end
+        local halfX = sz.X * 0.5
+        local halfZ = sz.Z * 0.5
+        local margin = tonumber(extraMargin) or 3.6
+        local origin = (typeof(preferredPos) == "Vector3") and preferredPos or cf.Position
+
+        local gp = RaycastParams.new()
+        gp.FilterType = Enum.RaycastFilterType.Exclude
+        gp.RespectCanCollide = true
+        gp.IgnoreWater = false
+        local op = OverlapParams.new()
+        op.FilterType = Enum.RaycastFilterType.Exclude
+        local ex = { veh }
+        if LocalPlayer.Character then table.insert(ex, LocalPlayer.Character) end
+        for _, pl in ipairs(Players:GetPlayers()) do
+            if pl.Character and pl ~= LocalPlayer then table.insert(ex, pl.Character) end
+        end
+        gp.FilterDescendantsInstances = ex
+        op.FilterDescendantsInstances = ex
+
+        local bestPos, bestScore = nil, math.huge
+        for _, m in ipairs({ margin, margin + 2.5 }) do
+            local offsets = {
+                Vector3.new(-(halfX + m), 0, 0),
+                Vector3.new(halfX + m, 0, 0),
+                Vector3.new(-(halfX + m), 0, halfZ * 0.55),
+                Vector3.new(halfX + m, 0, halfZ * 0.55),
+                Vector3.new(-(halfX + m), 0, -halfZ * 0.55),
+                Vector3.new(halfX + m, 0, -halfZ * 0.55),
+                Vector3.new(0, 0, halfZ + m),
+                Vector3.new(0, 0, -(halfZ + m)),
+                Vector3.new(-(halfX + m), 0, halfZ + m),
+                Vector3.new(halfX + m, 0, halfZ + m),
+                Vector3.new(-(halfX + m), 0, -(halfZ + m)),
+                Vector3.new(halfX + m, 0, -(halfZ + m)),
+            }
+            for _, off in ipairs(offsets) do
+                local worldPt = cf:PointToWorldSpace(off)
+                local probeTop = Vector3.new(worldPt.X, math.max(cf.Position.Y + 6, origin.Y + 6), worldPt.Z)
+                local gh = Workspace:Raycast(probeTop, Vector3.new(0, -24, 0), gp)
+                if gh and gh.Material ~= Enum.Material.Water and gh.Normal.Y >= 0.58 then
+                    local cand = Vector3.new(worldPt.X, gh.Position.Y + 3.0, worldPt.Z)
+                    local obs = Workspace:GetPartBoundsInBox(CFrame.new(cand + Vector3.new(0, 0.3, 0)), Vector3.new(2.2, 4.0, 2.2), op)
+                    local solidHit = false
+                    for _, bp in ipairs(obs) do
+                        if bp.CanCollide and bp ~= gh.Instance then
+                            solidHit = true
+                            break
+                        end
+                    end
+                    if not solidHit and not K.FindVehicleAboveOrBlocking(cand, 0.8) then
+                        local score = (Vector2.new(cand.X - origin.X, cand.Z - origin.Z)).Magnitude + ((m > margin) and 8 or 0)
+                        if score < bestScore then
+                            bestScore = score
+                            bestPos = cand
+                        end
+                    end
+                end
+            end
+            if bestPos then break end
+        end
+
+        if bestPos then return bestPos end
+        -- Ground-less geometric fallback directly outside left or right door
+        local sidePt = cf:PointToWorldSpace(Vector3.new(-(halfX + margin + 1.0), 0, 0))
+        return Vector3.new(sidePt.X, origin.Y, sidePt.Z)
+    end
+
+    function K.UnstickFromUnderVehicle(preferredVeh, opts)
+        local ch = LocalPlayer.Character
+        local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+        local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
+        if not (ch and hum and hrp and hum.Health > 0) then return false end
+        if hum.SeatPart ~= nil then return false end
+
+        local blkVeh = K.FindVehicleAboveOrBlocking(hrp.Position, 0.25, preferredVeh)
+        if not blkVeh then return false end
+
+        local reqEnabled = (type(opts) ~= "table") or (opts.requireEnabled ~= false)
+        K.state.travelInfo = "ตรวจพบติดใต้ท้องรถ กำลังหลุดออกอัตโนมัติ..."
+
+        if ch:GetAttribute("SaimaiRagdoll") == true then
+            local ragEnd = os.clock() + 2.0
+            while os.clock() < ragEnd and ch.Parent and hum.Parent and hum.Health > 0 and ch:GetAttribute("SaimaiRagdoll") == true do
+                if reqEnabled and not (K.state.enabled and K.running) then break end
+                RunService.Heartbeat:Wait()
+            end
+        end
+        if K.FastRecoveryApply then K.FastRecoveryApply() end
+
+        hum.Sit = false
+        hum.PlatformStand = false
+        hum.Jump = false
+        pcall(function() hum:ChangeState(Enum.HumanoidStateType.Running) end)
+
+        local outPos = K.ComputeSafePosOutsideVehicle(blkVeh, hrp.Position, 3.8)
+        local savedCollide = {}
+        local function temporarilyDisableVehCollide()
+            for _, obj in ipairs(Workspace:GetChildren()) do
+                if isVehicleCandidateModel(obj) then
+                    local okP, p = pcall(function() return obj:GetPivot().Position end)
+                    if okP and p and (p - hrp.Position).Magnitude <= 35 then
+                        for _, part in ipairs(obj:GetDescendants()) do
+                            if part:IsA("BasePart") and part.CanCollide and savedCollide[part] == nil then
+                                savedCollide[part] = true
+                                part.CanCollide = false
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        local function restoreVehCollide()
+            for part in pairs(savedCollide) do
+                if part and part.Parent then
+                    part.CanCollide = true
+                end
+            end
+            savedCollide = {}
+        end
+
+        temporarilyDisableVehCollide()
+        local moveConn = nil
+        local walkDeadline = os.clock() + 1.25
+        local okWalk, _ = pcall(function()
+            moveConn = RunService.Heartbeat:Connect(function()
+                if not (ch.Parent and hrp.Parent and hum.Parent) then return end
+                hum.Sit = false
+                hum.PlatformStand = false
+                local diff = Vector3.new(outPos.X - hrp.Position.X, 0, outPos.Z - hrp.Position.Z)
+                if diff.Magnitude > 0.25 then
+                    hum:Move(diff.Unit, false)
+                else
+                    hum:Move(Vector3.zero, false)
+                end
+            end)
+            while os.clock() < walkDeadline and ch.Parent and hrp.Parent and hum.Health > 0 and K.running do
+                if not K.FindVehicleAboveOrBlocking(hrp.Position, 0.85, blkVeh) then
+                    break
+                end
+                if (Vector2.new(hrp.Position.X - outPos.X, hrp.Position.Z - outPos.Z)).Magnitude <= 1.2 then
+                    break
+                end
+                RunService.Heartbeat:Wait()
+            end
+        end)
+        if moveConn then pcall(function() moveConn:Disconnect() end) end
+        pcall(function() hum:Move(Vector3.zero, false) end)
+        restoreVehCollide()
+
+        if okWalk and ch.Parent and hrp.Parent and not K.FindVehicleAboveOrBlocking(hrp.Position, 0.45, blkVeh) then
+            K.ZeroVelocity(ch, hrp)
+            return true
+        end
+
+        -- Method B fallback: pinned between car & wall -> SafeTP straight to computed outside clear spot
+        if K.SafeTP and ch.Parent and hrp.Parent and hum.Health > 0 then
+            outPos = K.ComputeSafePosOutsideVehicle(blkVeh, hrp.Position, 4.4)
+            local okTP = K.SafeTP(outPos, {
+                requireEnabled = reqEnabled,
+                exactPos = true,
+                arriveRadius = 2.5,
+                allowInsideVehicle = true,
+            })
+            if okTP then return true end
+        end
+        return K.FindVehicleAboveOrBlocking(hrp.Position, 0.25, blkVeh) == nil
+    end
+end
+
+-- ============================================================================
 -- 7. BypassTP (SafeTP) & Post-Ragdoll FastRecovery (Heartbeat-driven)
 -- ============================================================================
 do
@@ -2063,6 +2325,7 @@ do
                 end
 
                 local savedCollide = preSavedCollide or setCharNoclip(ch, true)
+                local resolvedGoalPos = goalPos
                 local stepConn = nil
                 local ok, err = pcall(function()
                     if not opts.exactPos then
@@ -2078,6 +2341,16 @@ do
 
                     disableWoodBoxesIfNeeded()
                     local tpPos = opts.exactPos and goalPos or findSafeGroundPos(ch, goalPos)
+                    if not opts.allowInsideVehicle and K.FindVehicleAboveOrBlocking and K.ComputeSafePosOutsideVehicle then
+                        local blkVeh = K.FindVehicleAboveOrBlocking(tpPos, 1.0)
+                        if blkVeh then
+                            tpPos = K.ComputeSafePosOutsideVehicle(blkVeh, tpPos, 3.6)
+                            if not opts.exactPos then
+                                tpPos = findSafeGroundPos(ch, tpPos)
+                            end
+                        end
+                    end
+                    resolvedGoalPos = tpPos
                     local tpCF = makeTargetCFrame(tpPos, opts, hrp.CFrame)
                     local chParts = {}
                     for _, part in ipairs(ch:GetDescendants()) do
@@ -2143,6 +2416,9 @@ do
                         ch:PivotTo(tpCF)
                         K.ZeroVelocity(ch, hrp)
                     end
+                    if not opts.allowInsideVehicle and K.UnstickFromUnderVehicle and ch.Parent and hrp.Parent and hum.Health > 0 then
+                        K.UnstickFromUnderVehicle(nil, { requireEnabled = opts.requireEnabled })
+                    end
                     K.FastRecoveryApply()
 
                     if not opts.fastExit then
@@ -2166,8 +2442,9 @@ do
                         K.state.travelInfo = ""
                         return true
                     end
-                    local groundRefY = opts.exactPos and goalPos.Y or findSafeGroundPos(ch, goalPos).Y
-                    local postDistXZ = (Vector2.new(hrp.Position.X - goalPos.X, hrp.Position.Z - goalPos.Z)).Magnitude
+                    local checkGoal = resolvedGoalPos or goalPos
+                    local groundRefY = opts.exactPos and checkGoal.Y or findSafeGroundPos(ch, checkGoal).Y
+                    local postDistXZ = (Vector2.new(hrp.Position.X - checkGoal.X, hrp.Position.Z - checkGoal.Z)).Magnitude
                     local acceptXZ = opts.arriveRadius and math.max(opts.arriveRadius + 0.75, 1.8) or 8.0
                     if (postDistXZ <= acceptXZ and math.abs(hrp.Position.Y - groundRefY) <= 5.0) or (opts.stopCheck and opts.stopCheck(hrp.Position)) then
                         K.state.isGliding = false
@@ -3691,6 +3968,7 @@ do
             if ch:GetAttribute("SaimaiRagdoll") == true or ch:GetAttribute("SaimaiInWater") == true then return end
             if hum:GetState() == Enum.HumanoidStateType.Swimming then return end
             if isUnderOverhead(curPos) then return end
+            if K.FindVehicleAboveOrBlocking and K.FindVehicleAboveOrBlocking(curPos, 2.5) then return end
 
             local minSlideDist = isFishingWalk and 22.0 or 14.5
             local stam = tonumber(LocalPlayer:GetAttribute("Stamina")) or 100
@@ -4069,11 +4347,21 @@ do
         local focusConn = UserInputService.WindowFocusReleased:Connect(function()
             task.defer(function()
                 if K.state.enabled and K.running and not K.panicTriggered and not arrived and shifting then
-                    setSprint(true, true)
+                    if K.UnstickFromUnderVehicle then
+            K.UnstickFromUnderVehicle(nil, { requireEnabled = true })
+            refreshLosFilter()
+            computeWaypoints()
+        end
+        setSprint(true, true)
                 end
             end)
         end)
 
+        if K.UnstickFromUnderVehicle then
+            K.UnstickFromUnderVehicle(nil, { requireEnabled = true })
+            refreshLosFilter()
+            computeWaypoints()
+        end
         setSprint(true, true)
         local deadline = os.clock() + 30
         local lastPos = hrp.Position
@@ -4120,18 +4408,28 @@ do
                         computeWaypoints()
                     end
                     if stuckCount >= 2 then
-                        if (nowStuckCheck - lastSteerFlipAt) > 1.6 then
-                            steerSign = (steerSign ~= 0) and -steerSign or 1
-                            lastSteerFlipAt = nowStuckCheck
-                        end
-                        if not hasValidPath then
-                            local esc = findOpenEscapeDir(hrp.Position)
-                            if esc then
-                                escapeDir = esc
-                                escapeUntil = nowStuckCheck + 0.40
+                        if K.FindVehicleAboveOrBlocking and K.FindVehicleAboveOrBlocking(hrp.Position, 0.5) and K.UnstickFromUnderVehicle then
+                            if K.UnstickFromUnderVehicle(nil, { requireEnabled = true }) then
+                                refreshLosFilter()
+                                computeWaypoints()
+                                stuckCount = 0
+                                stuckSince = nowStuckCheck
+                                lastPos = hrp.Position
                             end
                         else
-                            pcall(function() hum.Jump = true end)
+                            if (nowStuckCheck - lastSteerFlipAt) > 1.6 then
+                                steerSign = (steerSign ~= 0) and -steerSign or 1
+                                lastSteerFlipAt = nowStuckCheck
+                            end
+                            if not hasValidPath then
+                                local esc = findOpenEscapeDir(hrp.Position)
+                                if esc then
+                                    escapeDir = esc
+                                    escapeUntil = nowStuckCheck + 0.40
+                                end
+                            else
+                                pcall(function() hum.Jump = true end)
+                            end
                         end
                     end
                     stuckSince = nowStuckCheck
@@ -4179,8 +4477,8 @@ do
     local FISH_SPAWNER_POS = Vector3.new(7149.47, 635.55, -274.17)
     local FISH_CABINET_POS = Vector3.new(7186.36, 634.00, -196.38)
     local KNOWN_FUEL_POS = {
-        Vector3.new(5116.0, 635.5, -2496.5),
-        Vector3.new(5143.0, 635.5, -387.0),
+        Vector3.new(5123.97, 637.19, -429.92),  -- SAI_Fuel • Saimai Central (verified OilPart bay ground stand)
+        Vector3.new(5072.67, 637.29, -2528.49), -- SAI_Fuel (verified OilPart bay ground stand)
     }
 
     local cachedFuelStations, cachedFuelStationsAt = nil, 0
@@ -4738,6 +5036,73 @@ do
         return best
     end
 
+    local function isInsideOilBayPart(oilPart, pos, padXZ)
+        if not (oilPart and oilPart:IsA("BasePart") and typeof(pos) == "Vector3") then return false end
+        local pad = tonumber(padXZ) or 0.5
+        local rel = oilPart.CFrame:PointToObjectSpace(pos)
+        local half = oilPart.Size * 0.5
+        return math.abs(rel.X) <= (half.X + pad) and math.abs(rel.Z) <= (half.Z + pad) and math.abs(rel.Y) <= (half.Y + 2.5)
+    end
+
+    local function findBestStandPosInOilPart(oilPart, refPos)
+        if not (oilPart and oilPart:IsA("BasePart")) then return nil, math.huge end
+        local ch = LocalPlayer.Character
+        local rp = RaycastParams.new()
+        rp.FilterType = Enum.RaycastFilterType.Exclude
+        rp.RespectCanCollide = true
+        rp.IgnoreWater = false
+        local op = OverlapParams.new()
+        op.FilterType = Enum.RaycastFilterType.Exclude
+        local ex = {}
+        if ch then table.insert(ex, ch) end
+        for _, pl in ipairs(Players:GetPlayers()) do
+            if pl.Character and pl ~= LocalPlayer then table.insert(ex, pl.Character) end
+        end
+        local oilFolder = Workspace:FindFirstChild("OilSations")
+        if oilFolder then table.insert(ex, oilFolder) end
+        rp.FilterDescendantsInstances = ex
+        op.FilterDescendantsInstances = ex
+
+        local origin = (typeof(refPos) == "Vector3") and refPos or oilPart.Position
+        local half = oilPart.Size * 0.5
+        local offsets = {
+            Vector3.new(0, 0, 0),
+            Vector3.new(math.min(3.5, half.X * 0.45), 0, 0),
+            Vector3.new(-math.min(3.5, half.X * 0.45), 0, 0),
+            Vector3.new(0, 0, math.min(2.2, half.Z * 0.45)),
+            Vector3.new(0, 0, -math.min(2.2, half.Z * 0.45)),
+            Vector3.new(math.min(4.2, half.X * 0.55), 0, math.min(2.2, half.Z * 0.45)),
+            Vector3.new(-math.min(4.2, half.X * 0.55), 0, -math.min(2.2, half.Z * 0.45)),
+        }
+        local bestPos, bestObs, bestDist = nil, math.huge, math.huge
+        for _, off in ipairs(offsets) do
+            local worldPt = oilPart.CFrame:PointToWorldSpace(off)
+            local gh = Workspace:Raycast(Vector3.new(worldPt.X, oilPart.Position.Y + 6.0, worldPt.Z), Vector3.new(0, -18.0, 0), rp)
+            if gh and gh.Material ~= Enum.Material.Water and gh.Normal.Y >= 0.78 then
+                local cand = Vector3.new(worldPt.X, gh.Position.Y + 3.0, worldPt.Z)
+                local obs = Workspace:GetPartBoundsInBox(CFrame.new(cand + Vector3.new(0, 0.2, 0)), Vector3.new(2.2, 3.8, 2.2), op)
+                local blk = 0
+                for _, bp in ipairs(obs) do
+                    if bp.CanCollide and bp ~= gh.Instance then
+                        blk = blk + 1
+                    end
+                end
+                if K.FindVehicleAboveOrBlocking and K.FindVehicleAboveOrBlocking(cand, 0.7) then
+                    blk = blk + 10
+                end
+                local d = (Vector2.new(cand.X - origin.X, cand.Z - origin.Z)).Magnitude
+                if blk < bestObs or (blk == bestObs and d < bestDist) then
+                    bestObs = blk
+                    bestDist = d
+                    bestPos = cand
+                end
+                if blk == 0 and d <= 6.0 then break end
+            end
+        end
+        if bestPos then return bestPos, bestObs end
+        return Vector3.new(oilPart.Position.X, oilPart.Position.Y - 1.55, oilPart.Position.Z), 99
+    end
+
     local function findNearestFuelStationPos(refPos)
         local candidates = cachedFuelStations
         if not candidates or (os.clock() - cachedFuelStationsAt) >= 15 then
@@ -4745,16 +5110,10 @@ do
             local oilFolder = Workspace:FindFirstChild("OilSations")
             if oilFolder then
                 for _, d in ipairs(oilFolder:GetDescendants()) do
-                    if d:IsA("BasePart") then table.insert(candidates, d.Position) end
-                end
-            end
-            for _, name in ipairs({ "SAI_Fuel", "SAI_Fuel • Saimai Central", "SAI_Fuel_FHK" }) do
-                local f = Workspace:FindFirstChild(name)
-                if f then
-                    for _, sub in ipairs(f:GetChildren()) do
-                        if sub:IsA("PVInstance") then
-                            local p = sub:GetPivot().Position
-                            if p.Magnitude > 10 then table.insert(candidates, p) end
+                    if d:IsA("BasePart") then
+                        local standPt = findBestStandPosInOilPart(d, refPos)
+                        if standPt then
+                            table.insert(candidates, standPt)
                         end
                     end
                 end
@@ -4763,12 +5122,13 @@ do
                 cachedFuelStations = candidates
                 cachedFuelStationsAt = os.clock()
             else
+                -- Do NOT cache canopy/roof models from SAI_Fuel folders; always use verified OilPart ground coordinates
                 candidates = KNOWN_FUEL_POS
             end
         end
         local best, bestDist = candidates[1], math.huge
         for _, pos in ipairs(candidates) do
-            local d = (pos - refPos).Magnitude
+            local d = (Vector2.new(pos.X - refPos.X, pos.Z - refPos.Z)).Magnitude
             if d < bestDist then bestDist = d; best = pos end
         end
         return best
@@ -4962,23 +5322,29 @@ do
             return nil
         end
         local session = gui:GetAttribute("GarageSession")
+        local vehName = LocalPlayer.Name .. "sVehicle"
+        local spawnedSignalVeh = nil
+        local addConn = Workspace.ChildAdded:Connect(function(child)
+            if child.Name == vehName and (child ~= oldVeh or not K.IsVehicleInWater(child)) then
+                spawnedSignalVeh = child
+            end
+        end)
         pcall(function() VehicleGarageAction:FireServer("spawn_selected", entry.spawnId, nil, session) end)
-        task.wait(0.25)
-        closeGarageMenu(gui)
+        task.defer(closeGarageMenu, gui)
 
         local deadline = os.clock() + 5.5
-        local vehName = LocalPlayer.Name .. "sVehicle"
         local readyVeh = nil
         while os.clock() < deadline and K.state.enabled and K.running and not K.panicTriggered do
-            local veh = Workspace:FindFirstChild(vehName)
+            local veh = spawnedSignalVeh or Workspace:FindFirstChild(vehName)
             if veh and (veh ~= oldVeh or not K.IsVehicleInWater(veh)) then
                 if veh:FindFirstChild("Scripts") and veh:FindFirstChildWhichIsA("VehicleSeat", true) then
                     readyVeh = veh
                     break
                 end
             end
-            task.wait(0.1)
+            RunService.Heartbeat:Wait()
         end
+        pcall(function() addConn:Disconnect() end)
         if not readyVeh then return nil end
 
         local seat = readyVeh:FindFirstChildWhichIsA("VehicleSeat", true)
@@ -5005,7 +5371,7 @@ do
                 end
                 if drvOk then break end
             end
-            task.wait(0.08)
+            RunService.Heartbeat:Wait()
         end
         return readyVeh
     end
@@ -5235,11 +5601,46 @@ do
         local bestPart, bestDist = nil, math.huge
         for _, d in ipairs(oilFolder:GetDescendants()) do
             if d:IsA("BasePart") then
-                local dist = (d.Position - refPos).Magnitude
+                local dist = (Vector2.new(d.Position.X - refPos.X, d.Position.Z - refPos.Z)).Magnitude
                 if dist < bestDist then bestDist = dist; bestPart = d end
             end
         end
         return bestPart
+    end
+
+    local function findBestOilBayStandPos(refPos)
+        local oilFolder = Workspace:FindFirstChild("OilSations")
+        if not oilFolder then return nil, nil end
+        local origin = (typeof(refPos) == "Vector3") and refPos or Vector3.zero
+        local bestPart, bestPos, bestScore = nil, nil, math.huge
+        for _, d in ipairs(oilFolder:GetDescendants()) do
+            if d:IsA("BasePart") then
+                local candPos, blk = findBestStandPosInOilPart(d, origin)
+                if candPos then
+                    local dist = (Vector2.new(candPos.X - origin.X, candPos.Z - origin.Z)).Magnitude
+                    local score = dist + (blk or 0) * 18
+                    if score < bestScore then
+                        bestScore = score
+                        bestPos = candPos
+                        bestPart = d
+                    end
+                end
+            end
+        end
+        return bestPos, bestPart
+    end
+
+    local function isCharacterInsideAnyOilBay()
+        local ch = LocalPlayer.Character
+        local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
+        local oilFolder = Workspace:FindFirstChild("OilSations")
+        if not (hrp and oilFolder) then return false, nil end
+        for _, d in ipairs(oilFolder:GetDescendants()) do
+            if d:IsA("BasePart") and isInsideOilBayPart(d, hrp.Position, 0.4) then
+                return true, d
+            end
+        end
+        return false, nil
     end
 
     local function buyFuelCanAtNearestStation(refPos, targetCount)
@@ -5252,19 +5653,41 @@ do
 
         local fuelPos = findNearestFuelStationPos(refPos)
         K.state.travelInfo = "กำลังวาปไปซื้อถังน้ำมันที่ปั๊ม..."
-        if not K.SafeTP(fuelPos + Vector3.new(0, 3, 0), { requireEnabled = true, arriveRadius = 8 }) or not K.state.enabled then
+        if not K.SafeTP(fuelPos, { requireEnabled = true, exactPos = true, arriveRadius = 3.5 }) or not K.state.enabled then
             return false
         end
+        if K.UnstickFromUnderVehicle then K.UnstickFromUnderVehicle(nil, { requireEnabled = true }) end
 
         local bayPart = findNearestOilStationPart(fuelPos)
-        local streamDeadline = os.clock() + 2.5
+        local streamDeadline = os.clock() + 2.2
         while not bayPart and os.clock() < streamDeadline and K.state.enabled and K.running do
-            task.wait(0.15)
-            bayPart = findNearestOilStationPart(fuelPos)
+            task.wait(0.10)
+            bayPart = findNearestOilStationPart(LocalPlayer.Character and LocalPlayer.Character:GetPivot().Position or fuelPos)
         end
+
+        local function moveIntoExactFuelBay()
+            local chNow = LocalPlayer.Character
+            local hrpNow = chNow and chNow:FindFirstChild("HumanoidRootPart")
+            if not hrpNow then return false end
+            if K.UnstickFromUnderVehicle then K.UnstickFromUnderVehicle(nil, { requireEnabled = true }) end
+            local inBay, curBay = isCharacterInsideAnyOilBay()
+            if inBay and curBay and not (K.FindVehicleAboveOrBlocking and K.FindVehicleAboveOrBlocking(hrpNow.Position, 0.6)) then
+                return true
+            end
+            local exactStand = findBestOilBayStandPos(hrpNow.Position)
+            if not exactStand then return false end
+            local dXZ = (Vector2.new(hrpNow.Position.X - exactStand.X, hrpNow.Position.Z - exactStand.Z)).Magnitude
+            local dY = math.abs(hrpNow.Position.Y - exactStand.Y)
+            if dXZ <= 42 and dY <= 8.0 then
+                if K.WalkAndSprintTo(exactStand, 1.8, { allowShore = true }) then
+                    return true
+                end
+            end
+            return K.SafeTP(exactStand, { requireEnabled = true, exactPos = true, arriveRadius = 2.2 })
+        end
+
         if bayPart then
-            moveNearTarget(bayPart.Position + Vector3.new(0, 2, 0), 3.0, { requireEnabled = true, arriveRadius = 4 })
-            task.wait(0.15)
+            moveIntoExactFuelBay()
         end
 
         local maxLimit = K.GetLimit("CarFuelCan") or 5
@@ -5272,22 +5695,27 @@ do
         local boughtAny = false
         K.RetryUntil({
             name = "BuyFuelCan",
-            interval = 0.5,
+            interval = 0.28,
             maxAttempts = wantCount + 6,
             action = function()
                 if K.CountItem("CarFuelCan") >= wantCount then return true, "done" end
+                if K.UnstickFromUnderVehicle then K.UnstickFromUnderVehicle(nil, { requireEnabled = true }) end
+                RemoteGate.waitCooldown("FuelCanBuy", 0.28)
                 local okCall, res = safeInvoke(SaimaiFuelCanBuy, 6, "buy")
-                task.wait(0.22)
                 if okCall and type(res) == "table" and res.ok == true then
                     boughtAny = true
+                    task.wait(0.08)
                     return K.CountItem("CarFuelCan") >= wantCount, "bought"
                 end
                 local msg = (type(res) == "table" and tostring(res.msg or "")) or tostring(res or "")
-                if msg:find("ช่องเติมน้ำมัน", 1, true) then
-                    bayPart = findNearestOilStationPart(LocalPlayer.Character and LocalPlayer.Character:GetPivot().Position or fuelPos)
-                    if bayPart then
-                        moveNearTarget(bayPart.Position + Vector3.new(0, 2, 0), 2.5, { requireEnabled = true, arriveRadius = 3 })
-                        task.wait(0.15)
+                if msg:find("เร็ว", 1, true) then
+                    task.wait(0.30)
+                    return false, msg
+                elseif msg:find("ช่องเติมน้ำมัน", 1, true) then
+                    cachedFuelStations = nil
+                    if not moveIntoExactFuelBay() then
+                        local fallbackBay = findNearestFuelStationPos(LocalPlayer.Character and LocalPlayer.Character:GetPivot().Position or refPos)
+                        K.SafeTP(fallbackBay, { requireEnabled = true, exactPos = true, arriveRadius = 2.5 })
                     end
                     return false, msg
                 elseif msg:find("เงิน", 1, true) or msg:find("เต็ม", 1, true) then
@@ -5303,6 +5731,7 @@ do
         })
         return boughtAny or K.CountItem("CarFuelCan") > 0
     end
+    K.BuyFuelCanAtNearestStation = buyFuelCanAtNearestStation
 
     local function useCarToolOnVehicle(veh, toolId)
         local ch = LocalPlayer.Character
@@ -5323,13 +5752,25 @@ do
             hrp = ch:FindFirstChild("HumanoidRootPart")
             if not hrp then return false end
         end
+        if K.UnstickFromUnderVehicle then K.UnstickFromUnderVehicle(veh, { requireEnabled = true }) end
 
         local seat = veh:FindFirstChildWhichIsA("VehicleSeat", true)
         local carPos = seat and seat.Position or veh:GetPivot().Position
-        if (hrp.Position - carPos).Magnitude > 12 then
-            if not K.SafeTP(carPos + Vector3.new(4, 2, 0), { requireEnabled = true, arriveRadius = 6 }) or not K.state.enabled then
-                return false
+        local safeStandPos = K.ComputeSafePosOutsideVehicle
+            and K.ComputeSafePosOutsideVehicle(veh, hrp.Position, 3.8)
+            or (carPos + Vector3.new(7, 2, 0))
+        local distStand = (hrp.Position - safeStandPos).Magnitude
+        local needReposition = (hrp.Position - carPos).Magnitude > 14
+            or (K.FindVehicleAboveOrBlocking and K.FindVehicleAboveOrBlocking(hrp.Position, 0.35, veh) ~= nil)
+        if needReposition then
+            if distStand <= 45 and math.abs(hrp.Position.Y - safeStandPos.Y) <= 8 then
+                K.WalkAndSprintTo(safeStandPos, 2.8, { allowShore = true })
+            else
+                if not K.SafeTP(safeStandPos, { requireEnabled = true, exactPos = true, arriveRadius = 3.0 }) or not K.state.enabled then
+                    return false
+                end
             end
+            if K.UnstickFromUnderVehicle then K.UnstickFromUnderVehicle(veh, { requireEnabled = true }) end
         end
         if CombatRemote and LocalPlayer:GetAttribute("SaimaiWeapon") ~= nil and LocalPlayer:GetAttribute("SaimaiWeapon") ~= "fist" then
             pcall(function() CombatRemote:FireServer("equipWeapon", "fist") end)
@@ -5349,7 +5790,8 @@ do
         while os.clock() < useDeadline and (ch:GetAttribute("SaimaiRepairEnd") ~= nil or ch:GetAttribute("SaimaiCarToolWalking") ~= nil) and K.state.enabled and K.running do
             task.wait(0.15)
         end
-        task.wait(0.3)
+        task.wait(0.25)
+        if K.UnstickFromUnderVehicle then K.UnstickFromUnderVehicle(veh, { requireEnabled = true }) end
         return K.CountItem(toolId) < beforeCnt or ch:GetAttribute("SaimaiRepairEnd") == nil
     end
 
@@ -5448,14 +5890,20 @@ do
 
     function K.CleanExitAndResetControls(veh, hum)
         pcall(function() RunService:UnbindFromRenderStep("SaimaiCarWalkDrive") end)
-        local scr = (veh and veh:FindFirstChild("Scripts"))
+        local exitVeh = veh or (hum and hum.SeatPart and hum.SeatPart:FindFirstAncestorOfClass("Model"))
+        local scr = (exitVeh and exitVeh:FindFirstChild("Scripts"))
             or (hum and hum.SeatPart and hum.SeatPart.Parent and hum.SeatPart.Parent:FindFirstChild("Scripts"))
         local lvsMod = scr and scr:FindFirstChild("LocalVehicleSeating")
+        local seatObj = hum and hum.SeatPart or nil
+        if seatObj and seatObj:IsA("BasePart") then
+            seatObj.AssemblyLinearVelocity = Vector3.zero
+            seatObj.AssemblyAngularVelocity = Vector3.zero
+        end
         if hum and hum.SeatPart ~= nil then
             if lvsMod then
                 pcall(function() require(lvsMod).ExitSeat() end)
-                local tExit = os.clock() + 0.35
-                while os.clock() < tExit and hum.SeatPart ~= nil do task.wait(0.04) end
+                local tExit = os.clock() + 0.65
+                while os.clock() < tExit and hum.SeatPart ~= nil do RunService.Heartbeat:Wait() end
             end
             if hum.SeatPart ~= nil then
                 local carEv = LocalPlayer:FindFirstChild("SaimaiCarMobileAction")
@@ -5464,13 +5912,13 @@ do
                 end
                 hum.Jump = true
                 pcall(function() hum:ChangeState(Enum.HumanoidStateType.Jumping) end)
-                local tJump = os.clock() + 0.25
-                while os.clock() < tJump and hum.SeatPart ~= nil do task.wait(0.04) end
+                local tJump = os.clock() + 0.30
+                while os.clock() < tJump and hum.SeatPart ~= nil do RunService.Heartbeat:Wait() end
             end
             if hum.SeatPart ~= nil then
                 hum.Sit = false
-                local tSit = os.clock() + 0.2
-                while os.clock() < tSit and hum.SeatPart ~= nil do task.wait(0.04) end
+                local tSit = os.clock() + 0.25
+                while os.clock() < tSit and hum.SeatPart ~= nil do RunService.Heartbeat:Wait() end
             end
         end
         local pg = LocalPlayer:FindFirstChild("PlayerGui")
@@ -5483,9 +5931,9 @@ do
             end
             return false
         end
-        local waitCleanup = os.clock() + 0.55
+        local waitCleanup = os.clock() + 0.45
         while os.clock() < waitCleanup and hasClientControls() do
-            task.wait(0.05)
+            RunService.Heartbeat:Wait()
         end
         if pg and hum and hum.SeatPart == nil then
             for _, gui in ipairs(pg:GetChildren()) do
@@ -5493,6 +5941,10 @@ do
                     pcall(function() gui:Destroy() end)
                 end
             end
+        end
+        if K.UnstickFromUnderVehicle and hum and hum.SeatPart == nil then
+            task.wait(0.08)
+            K.UnstickFromUnderVehicle(exitVeh, { requireEnabled = false })
         end
     end
 
@@ -5562,10 +6014,14 @@ do
                 end
 
                 local promptPos = getDoorPromptPos()
+                if K.UnstickFromUnderVehicle then K.UnstickFromUnderVehicle(veh, { requireEnabled = true }) end
+                local outsideApproach = K.ComputeSafePosOutsideVehicle
+                    and K.ComputeSafePosOutsideVehicle(veh, promptPos, 3.0)
+                    or promptPos
                 local distDoor = (hrp.Position - promptPos).Magnitude
                 local maxPromptDist = math.min((pp and pp.MaxActivationDistance) or 8, 6.2)
                 if distDoor > 55 then
-                    K.SafeTP(promptPos + Vector3.new(0, 2.0, 0), { requireEnabled = true, arriveRadius = 15 })
+                    K.SafeTP(outsideApproach, { requireEnabled = true, exactPos = true, arriveRadius = 4.0 })
                     ch = LocalPlayer.Character
                     hum = ch and ch:FindFirstChildOfClass("Humanoid")
                     hrp = ch and ch:FindFirstChild("HumanoidRootPart")
@@ -5574,16 +6030,21 @@ do
                     while os.clock() < ragAfterTP and ch:GetAttribute("SaimaiRagdoll") == true and K.state.enabled and K.running do
                         task.wait(0.05)
                     end
+                    if K.UnstickFromUnderVehicle then K.UnstickFromUnderVehicle(veh, { requireEnabled = true }) end
                     promptPos = getDoorPromptPos()
+                    outsideApproach = K.ComputeSafePosOutsideVehicle
+                        and K.ComputeSafePosOutsideVehicle(veh, promptPos, 3.0)
+                        or promptPos
                     distDoor = (hrp.Position - promptPos).Magnitude
                 end
 
                 if distDoor > maxPromptDist then
-                    K.WalkAndSprintTo(promptPos, math.max(3.0, maxPromptDist - 1.5))
+                    K.WalkAndSprintTo(outsideApproach, math.max(2.6, maxPromptDist - 1.5))
                     ch = LocalPlayer.Character
                     hum = ch and ch:FindFirstChildOfClass("Humanoid")
                     hrp = ch and ch:FindFirstChild("HumanoidRootPart")
                     if not (ch and hum and hrp) then return nil end
+                    if K.UnstickFromUnderVehicle then K.UnstickFromUnderVehicle(veh, { requireEnabled = true }) end
                     promptPos = getDoorPromptPos()
                 end
 
@@ -5795,15 +6256,24 @@ do
             if goalDist > 150 then
                 local roadPts = RoadRouter.computePath(fromPos, goalPos)
                 if roadPts and #roadPts >= 1 then
-                    local entryIdx, bestEntryD = 1, math.huge
+                    local fLook = (seat and seat.Parent) and Vector3.new(seat.CFrame.LookVector.X, 0, seat.CFrame.LookVector.Z) or Vector3.zero
+                    local fLookUnit = (fLook.Magnitude > 0.05) and fLook.Unit or nil
+                    local entryIdx, bestEntryScore = 1, math.huge
                     for probeIdx = 1, math.min(#roadPts, 10) do
-                        local dProbe = (Vector2.new(roadPts[probeIdx].X - fromPos.X, roadPts[probeIdx].Z - fromPos.Z)).Magnitude
-                        if dProbe < bestEntryD and isCorridorClear(fromPos, roadPts[probeIdx], 3.2) then
-                            bestEntryD = dProbe
+                        local toP = Vector2.new(roadPts[probeIdx].X - fromPos.X, roadPts[probeIdx].Z - fromPos.Z)
+                        local dProbe = toP.Magnitude
+                        local behindPen = 0
+                        if fLookUnit and dProbe > 4 then
+                            local dotH = (toP.X * fLookUnit.X + toP.Y * fLookUnit.Z) / dProbe
+                            if dotH < -0.15 then behindPen = 24 end
+                        end
+                        local sc = dProbe + behindPen
+                        if sc < bestEntryScore and isCorridorClear(fromPos, roadPts[probeIdx], 3.2) then
+                            bestEntryScore = sc
                             entryIdx = probeIdx
                         end
                     end
-                    if bestEntryD == math.huge then
+                    if bestEntryScore == math.huge then
                         local bridged = false
                         for probeIdx = 1, math.min(#roadPts, 12) do
                             local entryBridge = computePathfindingPts(fromPos, roadPts[probeIdx])
@@ -5817,8 +6287,8 @@ do
                         if not bridged then
                             for probeIdx = 1, math.min(#roadPts, 6) do
                                 local dProbe = (Vector2.new(roadPts[probeIdx].X - fromPos.X, roadPts[probeIdx].Z - fromPos.Z)).Magnitude
-                                if dProbe < bestEntryD then
-                                    bestEntryD = dProbe
+                                if dProbe < bestEntryScore then
+                                    bestEntryScore = dProbe
                                     entryIdx = probeIdx
                                 end
                             end
@@ -5834,7 +6304,10 @@ do
                         end
                     end
                     for idx = entryIdx, stopRoadIdx do
-                        table.insert(pts, roadPts[idx])
+                        local pAdd = roadPts[idx]
+                        if #pts == 0 or (Vector2.new(pAdd.X - pts[#pts].X, pAdd.Z - pts[#pts].Z)).Magnitude >= 5.5 then
+                            table.insert(pts, pAdd)
+                        end
                     end
                     if #pts > 0 and not isCorridorClear(pts[#pts], goalPos, 3.2) then
                         local tailBridge = computePathfindingPts(pts[#pts], goalPos)
@@ -5863,6 +6336,8 @@ do
         local hum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
         local stuckSince, stuckCount, lastPulseAt, lastStoreTryAt, lastHazardAt = nil, 0, 0, 0, 0
         local hazardSteer, hazardSlow, minDistSeen, fellInWater, estBrakeDecel, prevHorizSpeed = 0, false, math.huge, false, 85, 0
+        local radarFrontClear, radarRearClear = 999, 999
+        local driveProgressPos, driveProgressAt = seat.Position, os.clock()
         local prevLoopClk = os.clock()
         local deadline = os.clock() + 90
 
@@ -5926,50 +6401,66 @@ do
                 local h = Workspace:Raycast(eye0, dirV * maxD, roadRayParams)
                 return isWallHit(h) and h.Distance or maxD
             end
-            local frontMin = measureCorridor(seat.Position, f0, r0, 16, 3.2)
+            local frontMin = measureCorridor(seat.Position, f0, r0, 16, 3.0)
             local rearMin = measureCorridor(seat.Position, -f0, r0, 18, 2.8)
-            if rearMin < 2.2 then return end
-
-            local rearLeftDir = (-f0 * math.cos(-0.42) + r0 * math.sin(-0.42)).Unit
-            local rearRightDir = (-f0 * math.cos(0.42) + r0 * math.sin(0.42)).Unit
-            local rearLeftClr = rayClear(rearLeftDir, 15)
-            local rearRightClr = rayClear(rearRightDir, 15)
+            local fwdLeftClr = rayClear((f0 * math.cos(-0.55) + r0 * math.sin(-0.55)).Unit, 18)
+            local fwdRightClr = rayClear((f0 * math.cos(0.55) + r0 * math.sin(0.55)).Unit, 18)
+            local rearLeftClr = rayClear((-f0 * math.cos(-0.42) + r0 * math.sin(-0.42)).Unit, 15)
+            local rearRightClr = rayClear((-f0 * math.cos(0.42) + r0 * math.sin(0.42)).Unit, 15)
 
             local toGoalNow = Vector3.new(goalRefPos.X - seat.Position.X, 0, goalRefPos.Z - seat.Position.Z)
             local wantNoseRight = (toGoalNow.Magnitude > 0.5) and (toGoalNow.Unit:Dot(r0) >= 0) or (hazardSteer >= 0)
-            if frontMin < 9 then
-                local fwdLeftClr = rayClear((f0 * math.cos(-0.55) + r0 * math.sin(-0.55)).Unit, 18)
-                local fwdRightClr = rayClear((f0 * math.cos(0.55) + r0 * math.sin(0.55)).Unit, 18)
-                if math.abs(fwdRightClr - fwdLeftClr) > 2.5 then
-                    wantNoseRight = fwdRightClr > fwdLeftClr
-                end
+            if frontMin < 9 and math.abs(fwdRightClr - fwdLeftClr) > 2.5 then
+                wantNoseRight = fwdRightClr > fwdLeftClr
             end
 
-            -- Reversing with A (left) swings the front nose right (rear swings left); D swings nose left (rear swings right)
-            local revSteerLeft = wantNoseRight
-            if revSteerLeft and rearLeftClr < 5.0 and rearRightClr > 6.5 then
-                revSteerLeft = false
-            elseif (not revSteerLeft) and rearRightClr < 5.0 and rearLeftClr > 6.5 then
-                revSteerLeft = true
-            end
-
+            -- Choose two-way escape: reverse-turn if rear has room & front is tighter; otherwise forward-turn so rear wall never traps us
+            local useForwardEscape = (rearMin < 4.0) or (frontMin >= 11.0 and rearMin < frontMin + 2.0)
             local startPos = seat.Position
-            local revDeadline = os.clock() + 1.35
-            while os.clock() < revDeadline and K.state.enabled and K.running and not K.panicTriggered and K.IsAlive() and hum.SeatPart == seat do
-                local cf = Vector3.new(seat.CFrame.LookVector.X, 0, seat.CFrame.LookVector.Z)
-                local cr = Vector3.new(seat.CFrame.RightVector.X, 0, seat.CFrame.RightVector.Z)
-                if cf.Magnitude > 0.05 and cr.Magnitude > 0.05 then
-                    cf = cf.Unit; cr = cr.Unit
-                    local curRear = measureCorridor(seat.Position, -cf, cr, 8, 2.8)
-                    if curRear < 2.0 or (seat.Position - startPos).Magnitude >= 14.0 then break end
-                    local curFront = measureCorridor(seat.Position, cf, cr, 14, 4.0)
-                    local aligned = (toGoalNow.Magnitude < 0.5) or (cf:Dot(toGoalNow.Unit) > 0.45)
-                    if curFront >= 12.5 and aligned and (seat.Position - startPos).Magnitude >= 3.5 then
-                        break
-                    end
+            if not useForwardEscape then
+                -- Reversing with A (left) swings the front nose right; D swings nose left
+                local revSteerLeft = wantNoseRight
+                if revSteerLeft and rearLeftClr < 4.5 and rearRightClr > 6.0 then
+                    revSteerLeft = false
+                elseif (not revSteerLeft) and rearRightClr < 4.5 and rearLeftClr > 6.0 then
+                    revSteerLeft = true
                 end
-                setDriveKeys(false, true, revSteerLeft, not revSteerLeft)
-                RunService.Heartbeat:Wait()
+                local revDeadline = os.clock() + 1.35
+                while os.clock() < revDeadline and K.state.enabled and K.running and not K.panicTriggered and K.IsAlive() and hum.SeatPart == seat do
+                    local cf = Vector3.new(seat.CFrame.LookVector.X, 0, seat.CFrame.LookVector.Z)
+                    local cr = Vector3.new(seat.CFrame.RightVector.X, 0, seat.CFrame.RightVector.Z)
+                    if cf.Magnitude > 0.05 and cr.Magnitude > 0.05 then
+                        cf = cf.Unit; cr = cr.Unit
+                        local curRear = measureCorridor(seat.Position, -cf, cr, 8, 2.8)
+                        if curRear < 2.2 or (seat.Position - startPos).Magnitude >= 14.0 then break end
+                        local curFront = measureCorridor(seat.Position, cf, cr, 14, 3.6)
+                        local aligned = (toGoalNow.Magnitude < 0.5) or (cf:Dot(toGoalNow.Unit) > 0.45)
+                        if curFront >= 12.0 and aligned and (seat.Position - startPos).Magnitude >= 3.5 then
+                            break
+                        end
+                    end
+                    setDriveKeys(false, true, revSteerLeft, not revSteerLeft)
+                    RunService.Heartbeat:Wait()
+                end
+            else
+                -- Forward-turn escape toward clearest forward angle (when rear is blocked or front is open)
+                local fwdSteerRight = (math.abs(fwdRightClr - fwdLeftClr) > 2.0) and (fwdRightClr > fwdLeftClr) or wantNoseRight
+                local fwdDeadline = os.clock() + 1.15
+                while os.clock() < fwdDeadline and K.state.enabled and K.running and not K.panicTriggered and K.IsAlive() and hum.SeatPart == seat do
+                    local cf = Vector3.new(seat.CFrame.LookVector.X, 0, seat.CFrame.LookVector.Z)
+                    local cr = Vector3.new(seat.CFrame.RightVector.X, 0, seat.CFrame.RightVector.Z)
+                    if cf.Magnitude > 0.05 and cr.Magnitude > 0.05 then
+                        cf = cf.Unit; cr = cr.Unit
+                        local curFront = measureCorridor(seat.Position, cf, cr, 8, 2.9)
+                        if curFront < 2.2 or (seat.Position - startPos).Magnitude >= 14.0 then break end
+                        local aligned = (toGoalNow.Magnitude < 0.5) or (cf:Dot(toGoalNow.Unit) > 0.55)
+                        if curFront >= 14.0 and aligned and (seat.Position - startPos).Magnitude >= 3.5 then
+                            break
+                        end
+                    end
+                    setDriveKeys(true, false, not fwdSteerRight, fwdSteerRight)
+                    RunService.Heartbeat:Wait()
+                end
             end
             setDriveKeys(false, false, false, false)
             seat.AssemblyLinearVelocity = Vector3.new(0, seat.AssemblyLinearVelocity.Y, 0)
@@ -6273,6 +6764,12 @@ do
                             if rad < 0 then leftBlocked = leftBlocked + 1 else rightBlocked = rightBlocked + 1 end
                         end
                     end
+                    radarFrontClear = minFrontDist
+                    if speed < 18 or minFrontDist < 12 then
+                        radarRearClear = measureCorridor(pos, -fUnit, rUnit, 12, 2.8)
+                    else
+                        radarRearClear = 999
+                    end
 
                     if minFrontDist < probeLen then
                         local eyeMid = pos + Vector3.new(0, 1.65, 0)
@@ -6347,8 +6844,18 @@ do
                     local predictedRight = dotRight + yawRate * ((speed > 55) and 0.14 or 0.07)
                     local steerDz = (distXZ <= 45) and 0.022 or ((speed > 70) and 0.055 or 0.040)
                     if dotFwd < -0.25 and hazardSteer == 0 then
-                        s = true
-                        if dotRight > 0.08 then a = true elseif dotRight < -0.08 then d = true end
+                        -- Only reverse if rear corridor is verified clear AND front is tight; otherwise turn forward (never back into a wall!)
+                        if radarRearClear >= 6.5 and radarFrontClear < 14.0 then
+                            s = true
+                            if dotRight > 0.08 then a = true elseif dotRight < -0.08 then d = true end
+                        else
+                            if radarFrontClear >= 5.5 and speed < 28 then
+                                w = true
+                            elseif speed > 22 then
+                                s = (radarRearClear >= 4.0)
+                            end
+                            if dotRight >= 0 then d = true else a = true end
+                        end
                     else
                         if inBrakeZone then
                             local safeD = math.min(estBrakeDecel * 0.85, 68)
@@ -6380,17 +6887,28 @@ do
                 elseif s then fireDriveAction("S", false); task.wait(0.02); fireDriveAction("S", true) end
             end
 
-            -- Calculated 1-shot reverse-turn + obstacle-aware reroute (no blind reverse loops)
-            if seat.AssemblyLinearVelocity.Magnitude < 2.2 then
-                if not stuckSince then
+            -- Calculated 2-way escape + obstacle-aware reroute (catches both dead-stops AND wall-reverse oscillations)
+            local netMoved = (seat.Position - driveProgressPos).Magnitude
+            local netStalled = distXZ > (stopRadius + 4) and (nowClk - driveProgressAt) >= 2.8 and netMoved < 4.5
+            if (nowClk - driveProgressAt) >= 2.8 then
+                driveProgressPos = seat.Position
+                driveProgressAt = nowClk
+            end
+            if netStalled or seat.AssemblyLinearVelocity.Magnitude < 2.2 then
+                if netStalled then
+                    stuckSince = nowClk - 0.70
+                elseif not stuckSince then
                     stuckSince = nowClk
-                elseif (nowClk - stuckSince) > 0.65 then
+                end
+                if (nowClk - stuckSince) > 0.55 then
                     stuckCount = stuckCount + 1
                     executeCalculatedReverseTurn(nextWp)
                     if distXZ > 14 then
                         refreshRoadFilter()
                         buildRealtimeRoute(seat.Position, targetPos, true)
                     end
+                    driveProgressPos = seat.Position
+                    driveProgressAt = os.clock()
                     stuckSince = nil
                     lastHazardAt = 0
                     if stuckCount >= 5 then stuckCount = 0 end
@@ -7164,6 +7682,21 @@ do
         return true
     end
 
+    local gardenPulse = Instance.new("BindableEvent")
+    local function wakeGardenWaiters()
+        pcall(function() gardenPulse:Fire() end)
+    end
+
+    local function waitGardenPulse(timeoutSec)
+        local fired = false
+        local c = gardenPulse.Event:Connect(function() fired = true end)
+        local dl = os.clock() + (timeoutSec or 0.5)
+        while not fired and os.clock() < dl and K.running and not K.panicTriggered and K.state.enabled do
+            RunService.Heartbeat:Wait()
+        end
+        pcall(function() c:Disconnect() end)
+    end
+
     if GardenEvent then
         addConn(GardenEvent.OnClientEvent:Connect(function(ev, payload)
             if ev == "state" and type(payload) == "table" then
@@ -7172,14 +7705,18 @@ do
                 if payload.help == true and _duckEnv.DuckX_CONFIG.Auto_Carrot == true then
                     task.defer(function() sendGarden("help", false) end)
                 end
+                wakeGardenWaiters()
             elseif ev == "job" and type(payload) == "table" then
                 K.garden.job = payload
+                wakeGardenWaiters()
             elseif ev == "stop" then
                 if K.garden.job and (payload == nil or K.garden.job.token == payload) then
                     K.garden.job = nil
                 end
+                wakeGardenWaiters()
             elseif ev == "message" then
                 K.garden.lastMsg = tostring(payload or "")
+                wakeGardenWaiters()
             end
         end))
     end
@@ -7189,11 +7726,14 @@ do
         if not force and K.garden.state and (os.clock() - K.garden.lastStateAt) < 12 then
             return K.garden.state
         end
-        local prevAt = K.garden.lastStateAt
-        sendGarden("state", nil)
-        local deadline = os.clock() + 1.8
-        while K.running and not K.panicTriggered and K.garden.lastStateAt == prevAt and os.clock() < deadline do
-            task.wait(0.05)
+        for _ = 1, 2 do
+            local prevAt = K.garden.lastStateAt
+            sendGarden("state", nil)
+            local deadline = os.clock() + 1.4
+            while K.running and not K.panicTriggered and K.garden.lastStateAt == prevAt and os.clock() < deadline do
+                waitGardenPulse(math.min(0.35, math.max(0.02, deadline - os.clock())))
+            end
+            if K.garden.lastStateAt ~= prevAt then break end
         end
         return K.garden.state
     end
@@ -7723,54 +8263,73 @@ do
         return bestPos
     end
 
-    local function performGardenAction(action, arg, expectedDuration)
+    local function performGardenAction(action, arg, expectedDuration, targetPos)
         if isGardenBlocked() then return false, "blocked" end
-        local waitOld = os.clock() + 4
+        local waitOld = os.clock() + 3.5
         while K.garden.job and os.clock() < waitOld do
             if isGardenBlocked() then return false, "blocked" end
-            task.wait(0.05)
+            waitGardenPulse(0.25)
         end
         if K.garden.job then
             sendGarden("cancel", K.garden.job.token)
-            task.wait(0.25)
+            waitGardenPulse(0.25)
             K.garden.job = nil
         end
 
-        local ch = LocalPlayer.Character
-        local hum = ch and ch:FindFirstChildOfClass("Humanoid")
-        if hum then hum:Move(Vector3.zero) end
-
-        K.garden.lastMsg = ""
-        K.garden.lastActionAt = os.clock()
-        sendGarden(action, arg)
-
-        local startWait = os.clock() + 1.8
-        while not K.garden.job and os.clock() < startWait do
+        local lastReason = "no_job"
+        for attempt = 1, 3 do
             if isGardenBlocked() then return false, "blocked" end
-            if K.garden.lastMsg ~= "" then break end
-            task.wait(0.05)
-        end
+            local ch = LocalPlayer.Character
+            local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+            if hum then hum:Move(Vector3.zero) end
 
-        if K.garden.job then
-            local maxWait = os.clock() + ((expectedDuration or 5) + 3.0)
-            while K.garden.job and os.clock() < maxWait do
-                if not (K.running and not K.panicTriggered and K.state.enabled and K.IsAlive()) then
-                    sendGarden("cancel", K.garden.job.token)
-                    K.garden.job = nil
-                    return false, "cancelled"
-                end
-                local fin = tonumber(K.garden.job.finish)
-                if fin and workspace:GetServerTimeNow() > (fin + 0.8) then
-                    break
-                end
-                task.wait(0.08)
+            K.garden.lastMsg = ""
+            K.garden.lastActionAt = os.clock()
+            sendGarden(action, arg)
+
+            local startWait = os.clock() + 1.6
+            while not K.garden.job and os.clock() < startWait do
+                if isGardenBlocked() then return false, "blocked" end
+                if K.garden.lastMsg ~= "" then break end
+                waitGardenPulse(math.min(0.25, math.max(0.02, startWait - os.clock())))
             end
-            K.garden.job = nil
-            K.state.lastProgressAt = os.clock()
-            task.wait(0.15)
-            return true, "done"
+
+            if K.garden.job then
+                local maxWait = os.clock() + ((expectedDuration or 5) + 2.5)
+                while K.garden.job and os.clock() < maxWait do
+                    if not (K.running and not K.panicTriggered and K.state.enabled and K.IsAlive()) then
+                        sendGarden("cancel", K.garden.job.token)
+                        K.garden.job = nil
+                        return false, "cancelled"
+                    end
+                    local fin = tonumber(K.garden.job.finish)
+                    if fin and workspace:GetServerTimeNow() > (fin + 0.15) then
+                        break
+                    end
+                    local sliceWait = fin and math.clamp((fin + 0.15) - workspace:GetServerTimeNow(), 0.02, 0.35) or 0.25
+                    waitGardenPulse(sliceWait)
+                end
+                K.garden.job = nil
+                K.state.lastProgressAt = os.clock()
+                return true, "done"
+            end
+
+            lastReason = (K.garden.lastMsg ~= "" and K.garden.lastMsg) or "no_job"
+            -- Non-retryable full-bag / limit messages return immediately so caller can clear bag or handle
+            if lastReason:find("กระเป๋าเต็ม", 1, true) or lastReason:find("ครบ", 1, true) or lastReason:find("ไม่พอ", 1, true) then
+                return false, lastReason
+            end
+            if attempt < 3 then
+                if lastReason:find("เร็ว", 1, true) or lastReason:find("ช้าลง", 1, true) then
+                    task.wait(0.26)
+                elseif (lastReason:find("ไกล", 1, true) or lastReason:find("ใกล้", 1, true)) and typeof(targetPos) == "Vector3" then
+                    K.WalkAndSprintTo(targetPos, 4.2, { allowShore = true, isGarden = true })
+                else
+                    task.wait(0.10)
+                end
+            end
         end
-        return false, (K.garden.lastMsg ~= "" and K.garden.lastMsg) or "no_job"
+        return false, lastReason
     end
 
     local function getSellableItemIds()
@@ -7834,14 +8393,14 @@ do
         end
 
         safeFirePrompt(pp, false)
-        local deadline = os.clock() + 3.0
+        local deadline = os.clock() + 2.6
         local retried = false
         while os.clock() < deadline and not receivedCars and K.state.enabled and K.running do
-            if not retried and os.clock() > (deadline - 2.1) then
+            if not retried and os.clock() > (deadline - 1.8) then
                 retried = true
                 safeFirePrompt(pp, true)
             end
-            task.wait(0.08)
+            RunService.Heartbeat:Wait()
         end
         if conn then pcall(function() conn:Disconnect() end) end
 
@@ -7917,19 +8476,22 @@ do
             end
         end
 
-        K.state.travelInfo = "กำลังเดินไปฝากของที่ตู้ SAIMAI TRUNK..."
-        local walked = K.WalkAndSprintTo(cabPos, 5.5)
-        if not (walked and K.state.enabled and K.running and not K.panicTriggered) then
-            return false, "walk_cabinet_failed"
-        end
-
-        cab = findNearestSaimaiCabinet(cabPos) or cab
-        if not cab then return false, "no_cabinet" end
-
-        local cars, cabErr = openSaimaiCabinet(cab)
-        if not cars then
-            K.WalkAndSprintTo(getCabInteractPos(cab, cabPos), 3.5)
-            cars, cabErr = openSaimaiCabinet(cab)
+        local cars, cabErr = nil, "walk_cabinet_failed"
+        for tryCab = 1, 3 do
+            if not (K.state.enabled and K.running and not K.panicTriggered) then break end
+            K.state.travelInfo = "กำลังเดินไปฝากของที่ตู้ SAIMAI TRUNK..."
+            local radiusTry = (tryCab == 1) and 5.5 or 3.5
+            local walked = K.WalkAndSprintTo(cabPos, radiusTry)
+            if walked and K.state.enabled and K.running and not K.panicTriggered then
+                cab = findNearestSaimaiCabinet(cabPos) or cab
+                if cab then
+                    cars, cabErr = openSaimaiCabinet(cab)
+                    if cars then break end
+                    cabPos = getCabInteractPos(cab, cabPos)
+                else
+                    cabErr = "no_cabinet"
+                end
+            end
         end
         if not cars then
             closeVehicleTrunkSafe()
@@ -7967,7 +8529,20 @@ do
             if not (K.state.enabled and K.running and not K.panicTriggered and K.IsAlive()) then break end
             if not hasAnySellableInBag() then break end
 
-            local okOpen, openRes = safeInvoke(VehicleTrunk, 6, "openGarage", cab, c.slotKey)
+            local okOpen, openRes = false, nil
+            for openTry = 1, 3 do
+                RemoteGate.waitCooldown("trunkOpen", 0.25)
+                okOpen, openRes = safeInvoke(VehicleTrunk, 6, "openGarage", cab, c.slotKey)
+                if okOpen and type(openRes) == "table" and openRes.ok and type(openRes.state) == "table" then
+                    break
+                end
+                local oMsg = (type(openRes) == "table" and tostring(openRes.msg or "")) or ""
+                if oMsg:find("เร็ว", 1, true) then
+                    task.wait(0.28)
+                else
+                    break
+                end
+            end
             if okOpen and type(openRes) == "table" and openRes.ok and type(openRes.state) == "table" then
                 local st = openRes.state
                 local cap = tonumber(st.cap) or c.cap
@@ -7980,7 +8555,18 @@ do
                     local cnt = K.CountItem(itemId)
                     if cnt > 0 then
                         local putQty = math.min(cnt, free)
-                        local okPut, putRes = safeInvoke(VehicleTrunk, 6, "putGarage", cab, c.slotKey, itemId, putQty)
+                        local okPut, putRes = false, nil
+                        for putTry = 1, 3 do
+                            RemoteGate.waitCooldown("trunkPut", 0.20)
+                            okPut, putRes = safeInvoke(VehicleTrunk, 6, "putGarage", cab, c.slotKey, itemId, putQty)
+                            if okPut and type(putRes) == "table" and putRes.ok ~= false then break end
+                            local pMsg = (type(putRes) == "table" and tostring(putRes.msg or "")) or ""
+                            if pMsg:find("เร็ว", 1, true) then
+                                task.wait(0.26)
+                            else
+                                break
+                            end
+                        end
                         if okPut and type(putRes) == "table" and putRes.ok ~= false and type(putRes.state) == "table" then
                             local newUsed = tonumber(putRes.state.used) or (used + putQty)
                             local newFree = math.max(0, (tonumber(putRes.state.cap) or cap) - newUsed)
@@ -8508,7 +9094,7 @@ do
 
         local st = refreshGardenState(true)
         if not st then
-            K.garden.retryAfter = os.clock() + 8
+            K.garden.retryAfter = os.clock() + 2.0
             return false
         end
 
@@ -8585,7 +9171,7 @@ do
                 end
             end
 
-            K.garden.retryAfter = os.clock() + 10
+            K.garden.retryAfter = os.clock() + 2.5
             if K.garden.lastMsg ~= "" then
                 K.state.lastError = "ตักน้ำไม่สำเร็จ: " .. tostring(K.garden.lastMsg)
             end
@@ -8619,7 +9205,7 @@ do
             if d.age >= (GardenRules.total or 360) then
                 if K.CountItem("Carrot") >= carrotBagCap then
                     if not clearCarrotBagForHarvest() then
-                        K.garden.retryAfter = os.clock() + 10
+                        K.garden.retryAfter = os.clock() + 2.5
                         break
                     end
                     if isGardenBlocked() then return false end
@@ -8628,17 +9214,17 @@ do
                 K.state.travelInfo = "กำลังเดินไปเก็บเกี่ยวแครอท..."
                 if walkNear(d.pos, 7.5) then
                     K.state.travelInfo = "กำลังเก็บเกี่ยวแครอท..."
-                    performGardenAction("harvest", d.model.Name, (GardenRules.duration and GardenRules.duration.harvest) or 3)
+                    performGardenAction("harvest", d.model.Name, (GardenRules.duration and GardenRules.duration.harvest) or 3, d.pos)
                     if tostring(K.garden.lastMsg or ""):find("กระเป๋าเต็ม", 1, true) then
                         if clearCarrotBagForHarvest() and not isGardenBlocked() then
                             K.state.phase = "GARDEN_HARVEST"
                             K.state.travelInfo = "กำลังเดินกลับมาเก็บเกี่ยวแครอท..."
                             if walkNear(d.pos, 7.5) then
                                 K.state.travelInfo = "กำลังเก็บเกี่ยวแครอท..."
-                                performGardenAction("harvest", d.model.Name, (GardenRules.duration and GardenRules.duration.harvest) or 3)
+                                performGardenAction("harvest", d.model.Name, (GardenRules.duration and GardenRules.duration.harvest) or 3, d.pos)
                             end
                         else
-                            K.garden.retryAfter = os.clock() + 10
+                            K.garden.retryAfter = os.clock() + 2.5
                             break
                         end
                     end
@@ -8681,14 +9267,14 @@ do
                         K.state.phase = "GARDEN_RESTORE"
                         K.state.travelInfo = "กำลังวางแปลงแครอทคืน..."
                         if walkNear(spot, 7.5) then
-                            performGardenAction("restore", { pos = spot, id = pid }, (GardenRules.duration and GardenRules.duration.restore) or 1)
+                            performGardenAction("restore", { pos = spot, id = pid }, (GardenRules.duration and GardenRules.duration.restore) or 1, spot)
                         end
                     end
                     for _ = 1, math.max(0, maxNewPlants) do
                         if isGardenBlocked() then return false end
                         local spot = plannedSpots[spotIdx]
                         if not spot then
-                            K.garden.retryAfter = os.clock() + 15
+                            K.garden.retryAfter = os.clock() + 3.0
                             break
                         end
                         spotIdx = spotIdx + 1
@@ -8696,7 +9282,7 @@ do
                         K.state.phase = "GARDEN_PLANT"
                         K.state.travelInfo = string.format("กำลังปลูกแครอท (%d/6)...", curPlotCount + 1)
                         if walkNear(spot, 7.5) then
-                            local okPlant = performGardenAction("plant", { pos = spot, id = nil }, (GardenRules.duration and GardenRules.duration.plant) or 5)
+                            local okPlant = performGardenAction("plant", { pos = spot, id = nil }, (GardenRules.duration and GardenRules.duration.plant) or 5, spot)
                             if not okPlant then break end
                             curPlotCount = curPlotCount + 1
                             K.fish.currentSpot = nil
@@ -8705,7 +9291,7 @@ do
                         end
                     end
                 else
-                    K.garden.retryAfter = os.clock() + 15
+                    K.garden.retryAfter = os.clock() + 3.0
                 end
             end
         end
@@ -8725,7 +9311,7 @@ do
                 K.state.travelInfo = "กำลังเดินไปรดน้ำแครอท..."
                 if walkNear(d.pos, 7.5) then
                     K.state.travelInfo = "กำลังรดน้ำแครอท..."
-                    local okW = performGardenAction("water", d.model.Name, (GardenRules.duration and GardenRules.duration.water) or 3)
+                    local okW = performGardenAction("water", d.model.Name, (GardenRules.duration and GardenRules.duration.water) or 3, d.pos)
                     if okW then
                         d.n = d.n + 1
                         st = refreshGardenState(false) or st
@@ -8737,7 +9323,7 @@ do
                 K.state.travelInfo = "กำลังใส่ปุ๋ยแครอท (+1 หัว)..."
                 if walkNear(d.pos, 7.5) then
                     K.state.travelInfo = "กำลังใส่ปุ๋ยแครอท (+1 หัว)..."
-                    performGardenAction("feed", d.model.Name, (GardenRules.duration and GardenRules.duration.feed) or 2)
+                    performGardenAction("feed", d.model.Name, (GardenRules.duration and GardenRules.duration.feed) or 2, d.pos)
                 end
             end
         end
@@ -8764,10 +9350,10 @@ do
             if not hasImmediate and minRem <= 12 then
                 K.state.phase = "GARDEN_WAIT"
                 K.state.travelInfo = string.format("รออีก %.0f วิ เพื่อจัดการแครอทให้ครบทุกแปลง...", minRem)
-                local waitUntil = os.clock() + minRem + 0.6
+                local waitUntil = os.clock() + minRem + 0.15
                 while os.clock() < waitUntil do
                     if isGardenBlocked() then return false end
-                    task.wait(0.25)
+                    waitGardenPulse(math.min(0.25, math.max(0.02, waitUntil - os.clock())))
                 end
                 st = refreshGardenState(true) or st
                 livePlots = getOwnedLivePlots()
@@ -8780,7 +9366,14 @@ do
                 if d.age >= totalAge and walkNear(d.pos, 7.5) then
                     K.state.phase = "GARDEN_HARVEST"
                     K.state.travelInfo = "กำลังเก็บเกี่ยวแครอท..."
-                    performGardenAction("harvest", d.model.Name, (GardenRules.duration and GardenRules.duration.harvest) or 3)
+                    performGardenAction("harvest", d.model.Name, (GardenRules.duration and GardenRules.duration.harvest) or 3, d.pos)
+                    if tostring(K.garden.lastMsg or ""):find("กระเป๋าเต็ม", 1, true) then
+                        if clearCarrotBagForHarvest() and not isGardenBlocked() and walkNear(d.pos, 7.5) then
+                            performGardenAction("harvest", d.model.Name, (GardenRules.duration and GardenRules.duration.harvest) or 3, d.pos)
+                        else
+                            break
+                        end
+                    end
                 end
             end
             st = refreshGardenState(true) or st
@@ -8797,7 +9390,7 @@ do
                         K.state.phase = "GARDEN_PLANT"
                         K.state.travelInfo = string.format("กำลังปลูกแครอท (%d/6)...", curPlotCount + 1)
                         if walkNear(spot, 7.5) then
-                            if not performGardenAction("plant", { pos = spot, id = nil }, (GardenRules.duration and GardenRules.duration.plant) or 5) then break end
+                            if not performGardenAction("plant", { pos = spot, id = nil }, (GardenRules.duration and GardenRules.duration.plant) or 5, spot) then break end
                             curPlotCount = curPlotCount + 1
                         else
                             break
@@ -8813,14 +9406,14 @@ do
                     if walkNear(d.pos, 7.5) then
                         K.state.phase = "GARDEN_WATER"
                         K.state.travelInfo = "กำลังรดน้ำแครอท..."
-                        performGardenAction("water", d.model.Name, (GardenRules.duration and GardenRules.duration.water) or 3)
+                        performGardenAction("water", d.model.Name, (GardenRules.duration and GardenRules.duration.water) or 3, d.pos)
                         d.n = d.n + 1
                     end
                 end
                 if d.n > 0 and not d.fed and K.CountItem("GardenFertilizer") >= 1 and walkNear(d.pos, 7.5) then
                     K.state.phase = "GARDEN_FEED"
                     K.state.travelInfo = "กำลังใส่ปุ๋ยแครอท (+1 หัว)..."
-                    performGardenAction("feed", d.model.Name, (GardenRules.duration and GardenRules.duration.feed) or 2)
+                    performGardenAction("feed", d.model.Name, (GardenRules.duration and GardenRules.duration.feed) or 2, d.pos)
                 end
             end
         end
@@ -9340,6 +9933,8 @@ do
             local humPre = chPre and chPre:FindFirstChildOfClass("Humanoid")
             if humPre and humPre.SeatPart then
                 K.CleanExitAndResetControls(humPre.SeatPart:FindFirstAncestorOfClass("Model"), humPre)
+            elseif K.UnstickFromUnderVehicle then
+                K.UnstickFromUnderVehicle(nil, { requireEnabled = true })
             end
         end
         if not K.WaitReady(15, false, true) then
@@ -9357,6 +9952,28 @@ do
         end
         if not K.state.impoundSynced and os.clock() >= (K.state.impoundCooldownUntil or 0) then
             K.SyncImpoundToGarage(false)
+        end
+
+        -- Active During Fishing Cooldown ("พักตกปลา"): do Garden care & deposit bag to SAIMAI TRUNK instead of idling
+        if os.clock() < (K.fish.restUntil or 0) then
+            if K.HasPendingGardenWork() then
+                K.RunGardenCycle()
+                K.fish.currentSpot = nil
+                return
+            end
+            if (hasAnyFish() or K.CountItem("Carrot") >= 6) and not K.fish.restDepositedThisWindow then
+                K.fish.restDepositedThisWindow = true
+                local okDep, depStatus = K.TryDepositToSaimaiTrunk()
+                if okDep and depStatus == "all_trunks_full" and (isFishFull() or (K.fish.restUntil - os.clock()) > 45) then
+                    sellFish()
+                    return
+                end
+            end
+            local rem = K.fish.restUntil - os.clock()
+            if rem <= 0 then
+                K.fish.restUntil = 0
+                K.fish.restDepositedThisWindow = false
+            end
         end
 
         if isFishFull() then
@@ -9607,13 +10224,23 @@ do
             end
         end
 
-        if ch:GetAttribute("SaimaiRagdoll") ~= true and (os.clock() - K.fish.lastCastAt) > 0.45 and (os.clock() - K.fish.lastCatchAt) > 0.12 then
+        if os.clock() < (K.fish.restUntil or 0) then
+            local rem = K.fish.restUntil - os.clock()
+            K.state.phase = "FISHING"
+            K.state.travelInfo = string.format("พักตกปลาอีก %.0f วิ (พร้อมตกทันที)...", math.max(1, rem))
+            task.wait(math.min(0.25, math.max(0.02, rem)))
+            return
+        end
+
+        if ch:GetAttribute("SaimaiRagdoll") ~= true and (os.clock() - K.fish.lastCastAt) > 0.16 and (os.clock() - K.fish.lastCatchAt) > 0.02 then
             K.state.phase = "FISHING"
             K.state.travelInfo = "กำลังตกปลา..."
             K.fish.lastCastAt = os.clock()
             local okCast, res = safeInvoke(RPSet2Request, 6, "fishCast")
             if okCast and type(res) == "table" and res.ok then
                 K.fish.casting = true
+                K.fish.restUntil = 0
+                K.fish.restDepositedThisWindow = false
                 K.state.lastError = ""
             elseif type(res) == "table" and type(res.check) == "table" then
                 if _duckEnv.DuckX_CONFIG.Manual_FishCheck ~= true then
@@ -9623,23 +10250,28 @@ do
                 K.state.lastError = tostring(res.msg)
                 local m = tostring(res.msg)
                 if m:find("พักตกปลา", 1, true) then
+                    local restSec = tonumber(m:match("(%d+)")) or 5
+                    K.fish.restUntil = os.clock() + restSec
+                    K.fish.restDepositedThisWindow = false
                     K.state.travelInfo = m
-                    task.wait(1.0)
+                elseif m:find("เร็ว", 1, true) or m:find("ช้าลง", 1, true) then
+                    task.wait(0.22)
+                    K.fish.lastCastAt = 0
                 elseif m:find("ริมน้ำ", 1, true) or m:find("ศาลาริมน้ำ", 1, true) then
                     local sPos, wPos, cAnchor = pickNearestUncrowdedBridgeSpot(hrp.Position)
                     K.fish.currentSpot = { stand = sPos, water = wPos, carrotAnchor = cAnchor }
                     K.WalkAndSprintTo(sPos, 2.5, { isFishing = true })
                 elseif m:find("เดินมาจุดตกปลา", 1, true) then
                     hum:Move(Vector3.new(1, 0, 0))
-                    task.wait(0.12)
+                    task.wait(0.08)
                     hum:Move(Vector3.zero)
-                    task.wait(0.2)
+                    K.fish.lastCastAt = 0
                 else
-                    task.wait(0.15)
+                    task.wait(0.08)
                 end
             end
         end
-        task.wait(0.05)
+        RunService.Heartbeat:Wait()
     end
 
     -- Auto FishCheckUI solver: canonical 5x7->2x font with shear + bidirectional Chamfer + interior top/bot verification.
@@ -10720,7 +11352,7 @@ task.spawn(function()
                         phaseSince = os.clock()
                         K.state.lastProgressAt = os.clock()
                     end
-                    task.wait(0.08)
+                    RunService.Heartbeat:Wait()
                 end
             else
                 task.wait(0.15)
@@ -10768,6 +11400,7 @@ local function CleanupAll()
         pcall(function() conn:Disconnect() end)
     end
     K.connections = {}
+    pcall(function() gardenPulse:Destroy() end)
 end
 
 _duckEnv._DuckX_KaitunCleanup = CleanupAll
@@ -10787,6 +11420,9 @@ _duckEnv.DuckX_Kaitun = {
     DriveAndSellAllTrunksAndBag = K.DriveAndSellAllTrunksAndBag,
     SyncImpoundToGarage = K.SyncImpoundToGarage,
     SolveFishCheckRows = K.SolveFishCheckRows,
+    UnstickFromUnderVehicle = K.UnstickFromUnderVehicle,
+    BuyFuelCanAtNearestStation = K.BuyFuelCanAtNearestStation,
+    FindVehicleAboveOrBlocking = K.FindVehicleAboveOrBlocking,
     GetStatus = function()
         local total, cash, bank = K.GetTotalMoney(false)
         return {
