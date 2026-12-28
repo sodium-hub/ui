@@ -3348,7 +3348,17 @@ do
         pcall(function() RunService:UnbindFromRenderStep("DuckX_WalkAnim") end)
     end
 
+    local activeVehicleNoclipRestore = nil
+
+    function K.ReleaseVehicleNoclip()
+        if activeVehicleNoclipRestore then
+            pcall(activeVehicleNoclipRestore)
+            activeVehicleNoclipRestore = nil
+        end
+    end
+
     function K.ReleaseAllBackgroundInputs()
+        K.ReleaseVehicleNoclip()
         local carEv = LocalPlayer:FindFirstChild("SaimaiCarMobileAction")
         if carEv and carEv:IsA("BindableEvent") then
             for _, act in ipairs({ "Car_Gas", "Car_Brake", "Car_Left", "Car_Right" }) do
@@ -5263,8 +5273,9 @@ do
             or (spawnerModel:GetPivot().Position + Vector3.new(0, 3, 0))
         local hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
         local dSp = hrp and (Vector2.new(hrp.Position.X - pos.X, hrp.Position.Z - pos.Z)).Magnitude or math.huge
+        local nearVend = hrp and (Vector2.new(hrp.Position.X - 6549.03, hrp.Position.Z + 331.68)).Magnitude <= 45
         if not hrp or (hrp.Position - pos).Magnitude > 8 then
-            local reached = (noWarp and dSp <= 220)
+            local reached = (noWarp and not nearVend and dSp <= 95 and math.abs(hrp.Position.Y - pos.Y) <= 5.5)
                 and walkAlongRoadNoWarp(pos, 5.5)
                 or moveNearTarget(pos, 5.5, { requireEnabled = true, arriveRadius = 6 })
             if not reached or not K.state.enabled then
@@ -5413,7 +5424,8 @@ do
 
         local hrpEns = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
         local dFallback = hrpEns and (Vector2.new(hrpEns.Position.X - fallbackPos.X, hrpEns.Position.Z - fallbackPos.Z)).Magnitude or math.huge
-        if preferWalk and dFallback <= 220 then
+        local nearVendEns = hrpEns and (Vector2.new(hrpEns.Position.X - 6549.03, hrpEns.Position.Z + 331.68)).Magnitude <= 45
+        if preferWalk and not nearVendEns and dFallback <= 95 and math.abs(hrpEns.Position.Y - fallbackPos.Y) <= 5.5 then
             local walked = walkAlongRoadNoWarp(fallbackPos + Vector3.new(0, 3, 0), 8.0)
             if not walked or not K.state.enabled then return nil, guiName, sourceType end
         else
@@ -6142,6 +6154,219 @@ do
         return seat
     end
 
+    local function createVehicleNoclipController(veh, seat)
+        local noclippedParts = {}
+        local noclipList = {}
+        local listDirty = false
+        local overlapParams = OverlapParams.new()
+        overlapParams.FilterType = Enum.RaycastFilterType.Exclude
+        local groundRayParams = RaycastParams.new()
+        groundRayParams.FilterType = Enum.RaycastFilterType.Exclude
+        groundRayParams.RespectCanCollide = true
+        groundRayParams.IgnoreWater = true
+
+        local roadsFolder = Workspace:FindFirstChild("ถนน")
+        local newRoadsFolder = Workspace:FindFirstChild("NewRoads")
+        local bridgeFolder = Workspace:FindFirstChild("BridgeRestore_FromBackup")
+        local medianFolder = Workspace:FindFirstChild("MedianRamps")
+        local lightFolder = Workspace:FindFirstChild("StreetlightFolder")
+        local tunnelFolder = Workspace:FindFirstChild("Tunnel")
+        local lastFolderRefreshAt = os.clock()
+
+        local function refreshFolders()
+            local nowF = os.clock()
+            if (nowF - lastFolderRefreshAt) < 3.0 then return end
+            lastFolderRefreshAt = nowF
+            if not (roadsFolder and roadsFolder.Parent) then roadsFolder = Workspace:FindFirstChild("ถนน") end
+            if not (newRoadsFolder and newRoadsFolder.Parent) then newRoadsFolder = Workspace:FindFirstChild("NewRoads") end
+            if not (bridgeFolder and bridgeFolder.Parent) then bridgeFolder = Workspace:FindFirstChild("BridgeRestore_FromBackup") end
+            if not (medianFolder and medianFolder.Parent) then medianFolder = Workspace:FindFirstChild("MedianRamps") end
+            if not (lightFolder and lightFolder.Parent) then lightFolder = Workspace:FindFirstChild("StreetlightFolder") end
+            if not (tunnelFolder and tunnelFolder.Parent) then tunnelFolder = Workspace:FindFirstChild("Tunnel") end
+        end
+
+        local function worldExtents(part)
+            local cf = part.CFrame
+            local sz = part.Size
+            local wx = math.abs(cf.XVector.X) * sz.X + math.abs(cf.YVector.X) * sz.Y + math.abs(cf.ZVector.X) * sz.Z
+            local wy = math.abs(cf.XVector.Y) * sz.X + math.abs(cf.YVector.Y) * sz.Y + math.abs(cf.ZVector.Y) * sz.Z
+            local wz = math.abs(cf.XVector.Z) * sz.X + math.abs(cf.YVector.Z) * sz.Y + math.abs(cf.ZVector.Z) * sz.Z
+            return wx, wy, wz
+        end
+
+        local function isOtherEntityPart(part)
+            local cur = part.Parent
+            while cur and cur ~= Workspace do
+                if cur == veh or cur == LocalPlayer.Character then return false end
+                if cur:IsA("Model") then
+                    if string.sub(cur.Name, -8) == "sVehicle" or cur:GetAttribute("SaimaiPlayerVehicle") == true or cur:FindFirstChildWhichIsA("Humanoid") or cur:FindFirstChildWhichIsA("VehicleSeat") then
+                        return true
+                    end
+                end
+                cur = cur.Parent
+            end
+            return false
+        end
+
+        local function isGroundOrRoadPart(part, seatPos, wheelFloorY, supportSet)
+            if not (part and part:IsA("BasePart")) then return true end
+            if part:IsA("Terrain") then return true end
+            if veh and part:IsDescendantOf(veh) then return true end
+            if LocalPlayer.Character and part:IsDescendantOf(LocalPlayer.Character) then return true end
+            if isOtherEntityPart(part) then return false end
+
+            if medianFolder and part:IsDescendantOf(medianFolder) then return false end
+            if lightFolder and part:IsDescendantOf(lightFolder) then return false end
+
+            local wx, wy, wz = worldExtents(part)
+            local topY = part.Position.Y + wy * 0.5
+            local minXZ = math.min(wx, wz)
+
+            if (roadsFolder and part:IsDescendantOf(roadsFolder)) or (newRoadsFolder and part:IsDescendantOf(newRoadsFolder)) then
+                return (minXZ >= 4.0) or (topY <= wheelFloorY + 1.2)
+            end
+            if bridgeFolder and part:IsDescendantOf(bridgeFolder) then
+                -- Keep wide bridge decks & ramps solid; noclip narrow bridge edge guardrails
+                return minXZ >= 8.0
+            end
+            if tunnelFolder and part:IsDescendantOf(tunnelFolder) then
+                return (topY <= wheelFloorY + 0.85) and (minXZ >= 8.0)
+            end
+
+            -- Any flat ground, sidewalk, dock deck, plaza or parking slab at/below tire level
+            if topY <= (wheelFloorY + 0.85) and minXZ >= 4.5 then
+                return true
+            end
+            -- Supporting ramps / sloped decks directly beneath or ahead of wheels
+            if supportSet and supportSet[part] and minXZ >= 6.0 and (wy <= 6.0 or math.abs(part.CFrame.UpVector.Y) < 0.995 or topY <= wheelFloorY + 3.5) then
+                return true
+            end
+            return false
+        end
+
+        local function refreshExcludes()
+            local ex = {}
+            if veh and veh.Parent then table.insert(ex, veh) end
+            if LocalPlayer.Character then table.insert(ex, LocalPlayer.Character) end
+            overlapParams.FilterDescendantsInstances = ex
+            groundRayParams.FilterDescendantsInstances = ex
+        end
+
+        local function rebuildListIfNeeded()
+            if not listDirty then return end
+            listDirty = false
+            table.clear(noclipList)
+            for part in pairs(noclippedParts) do
+                if part and part.Parent and not part:IsA("Terrain") then
+                    table.insert(noclipList, part)
+                else
+                    noclippedParts[part] = nil
+                end
+            end
+        end
+
+        local function update()
+            if not (veh and veh.Parent and seat and seat.Parent) then return end
+            refreshFolders()
+            refreshExcludes()
+
+            local seatPos = seat.Position
+            local centerRay = Workspace:Raycast(seatPos + Vector3.new(0, 0.5, 0), Vector3.new(0, -22, 0), groundRayParams)
+            local wheelFloorY = seatPos.Y - 2.3
+            local supportSet = {}
+            if centerRay and centerRay.Instance and centerRay.Material ~= Enum.Material.Water and centerRay.Normal.Y >= 0.50 then
+                if not isOtherEntityPart(centerRay.Instance) then
+                    wheelFloorY = math.clamp(centerRay.Position.Y, seatPos.Y - 4.5, seatPos.Y - 0.8)
+                    supportSet[centerRay.Instance] = true
+                end
+            end
+
+            -- Probe 4 corners beneath chassis + 2 forward ramp probes so inclined ramps/bridge decks stay solid
+            local cf = seat.CFrame
+            for _, off in ipairs({
+                Vector3.new(-2.8, 0.2, -4.5), Vector3.new(2.8, 0.2, -4.5),
+                Vector3.new(-2.8, 0.2, 4.5), Vector3.new(2.8, 0.2, 4.5),
+            }) do
+                local h = Workspace:Raycast(cf:PointToWorldSpace(off), Vector3.new(0, -8, 0), groundRayParams)
+                if h and h.Instance and h.Material ~= Enum.Material.Water and h.Normal.Y >= 0.50 and h.Position.Y <= (seatPos.Y - 0.6) then
+                    supportSet[h.Instance] = true
+                end
+            end
+            local fXZ = Vector3.new(cf.LookVector.X, 0, cf.LookVector.Z)
+            if fXZ.Magnitude > 0.05 then
+                local fUnit = fXZ.Unit
+                for _, fwdDist in ipairs({ 9, 17 }) do
+                    local h = Workspace:Raycast(seatPos + fUnit * fwdDist + Vector3.new(0, 4.0, 0), Vector3.new(0, -12, 0), groundRayParams)
+                    if h and h.Instance and h.Material ~= Enum.Material.Water and h.Normal.Y >= 0.62 and h.Position.Y <= (wheelFloorY + 3.2) then
+                        supportSet[h.Instance] = true
+                    end
+                end
+            end
+
+            local okBB, bbCF, bbSize = pcall(veh.GetBoundingBox, veh)
+            local boxCF = okBB and bbCF or cf
+            local baseSize = okBB and bbSize or Vector3.new(8, 6, 16)
+            local horizSpeed = Vector3.new(seat.AssemblyLinearVelocity.X, 0, seat.AssemblyLinearVelocity.Z).Magnitude
+            local fwdPad = math.clamp(horizSpeed * 0.22 + 8, 8, 22)
+            local scanCenter = boxCF.Position
+            if fXZ.Magnitude > 0.05 then
+                scanCenter = scanCenter + fXZ.Unit * (fwdPad * 0.35)
+            end
+            local scanSize = Vector3.new(baseSize.X + 8.5, baseSize.Y + 4.5, baseSize.Z + fwdPad + 6)
+            local scanCF = CFrame.lookAt(scanCenter, scanCenter + (fXZ.Magnitude > 0.05 and fXZ.Unit or Vector3.new(0, 0, -1)))
+
+            local nearby = Workspace:GetPartBoundsInBox(scanCF, scanSize, overlapParams)
+            local stillInBox = {}
+            for _, part in ipairs(nearby) do
+                if part and part:IsA("BasePart") and not part:IsA("Terrain") then
+                    if noclippedParts[part] then
+                        stillInBox[part] = true
+                        if part.CanCollide then part.CanCollide = false end
+                    elseif part.CanCollide and not isGroundOrRoadPart(part, seatPos, wheelFloorY, supportSet) then
+                        part.CanCollide = false
+                        noclippedParts[part] = true
+                        stillInBox[part] = true
+                        listDirty = true
+                    end
+                end
+            end
+
+            for part in pairs(noclippedParts) do
+                if not stillInBox[part] then
+                    if part and part.Parent then
+                        pcall(function() part.CanCollide = true end)
+                    end
+                    noclippedParts[part] = nil
+                    listDirty = true
+                end
+            end
+            rebuildListIfNeeded()
+        end
+
+        local function restore()
+            for part in pairs(noclippedParts) do
+                if part and part.Parent then
+                    pcall(function() part.CanCollide = true end)
+                end
+            end
+            table.clear(noclippedParts)
+            table.clear(noclipList)
+            listDirty = false
+        end
+
+        local function getActiveList()
+            rebuildListIfNeeded()
+            return noclipList
+        end
+
+        return {
+            update = update,
+            restore = restore,
+            isNoclipped = function(part) return noclippedParts[part] == true end,
+            getActiveList = getActiveList,
+        }
+    end
+
     local function driveVehicleWithGpsTo(veh, seat, targetPos, stopRadius, storeModel, opts)
         local carMobileAction = LocalPlayer:FindFirstChild("SaimaiCarMobileAction") or LocalPlayer:WaitForChild("SaimaiCarMobileAction", 2)
         local actionMap = { W = "Car_Gas", S = "Car_Brake", A = "Car_Left", D = "Car_Right" }
@@ -6183,6 +6408,10 @@ do
         roadRayParams.FilterType = Enum.RaycastFilterType.Exclude
         roadRayParams.RespectCanCollide = true
         roadRayParams.IgnoreWater = true
+        local noclipWallRayParams = RaycastParams.new()
+        noclipWallRayParams.FilterType = Enum.RaycastFilterType.Include
+        noclipWallRayParams.RespectCanCollide = false
+        noclipWallRayParams.IgnoreWater = true
         local groundRayParams = RaycastParams.new()
         groundRayParams.FilterType = Enum.RaycastFilterType.Exclude
         groundRayParams.RespectCanCollide = true
@@ -6196,11 +6425,31 @@ do
         end
         refreshRoadFilter()
 
+        local vehNoclip = createVehicleNoclipController(veh, seat)
+        K.ReleaseVehicleNoclip()
+        activeVehicleNoclipRestore = vehNoclip.restore
+        vehNoclip.update()
+
         local function isWallHit(hit)
             if not hit then return false end
             -- Ignore drivable flat roads, bridges, and moderate uphill slopes/terrain
             if hit.Normal and hit.Normal.Y > 0.60 then return false end
             return true
+        end
+
+        local function raycastWall(origin, dirVec)
+            local hSolid = Workspace:Raycast(origin, dirVec, roadRayParams)
+            local nList = vehNoclip.getActiveList()
+            if #nList == 0 then
+                return hSolid
+            end
+            -- Keep radar aware of obstacles that are currently noclipped near the car so steering still avoids them
+            noclipWallRayParams.FilterDescendantsInstances = nList
+            local hGhost = Workspace:Raycast(origin, dirVec, noclipWallRayParams)
+            if hSolid and hGhost then
+                return (hGhost.Distance < hSolid.Distance) and hGhost or hSolid
+            end
+            return hSolid or hGhost
         end
 
         local RADAR_HEIGHTS = { 1.15, 2.25 }
@@ -6218,7 +6467,7 @@ do
             for _, hOff in ipairs(RADAR_HEIGHTS) do
                 local originBase = pA + Vector3.new(0, hOff, 0)
                 for _, lat in ipairs({ -hw, 0, hw }) do
-                    local hit = Workspace:Raycast(originBase + right * lat, dir * dist, roadRayParams)
+                    local hit = raycastWall(originBase + right * lat, dir * dist)
                     if isWallHit(hit) then return false end
                 end
             end
@@ -6409,7 +6658,7 @@ do
             for _, hOff in ipairs({ 1.15, 2.25 }) do
                 local eyeBase = originPos + Vector3.new(0, hOff, 0)
                 for _, lat in ipairs({ -hw, 0, hw }) do
-                    local h = Workspace:Raycast(eyeBase + rUnit * lat, dirUnit * maxDist, roadRayParams)
+                    local h = raycastWall(eyeBase + rUnit * lat, dirUnit * maxDist)
                     if isWallHit(h) then
                         if h.Distance < minD then minD = h.Distance end
                         if lat < 0 and h.Distance < leftD then leftD = h.Distance end
@@ -6422,6 +6671,7 @@ do
 
         local function executeCalculatedReverseTurn(goalRefPos)
             if not (seat and seat.Parent and hum and hum.SeatPart == seat) then return end
+            vehNoclip.update()
             local f0 = Vector3.new(seat.CFrame.LookVector.X, 0, seat.CFrame.LookVector.Z)
             local r0 = Vector3.new(seat.CFrame.RightVector.X, 0, seat.CFrame.RightVector.Z)
             if f0.Magnitude < 0.05 or r0.Magnitude < 0.05 then return end
@@ -6429,7 +6679,7 @@ do
 
             local eye0 = seat.Position + Vector3.new(0, 1.8, 0)
             local function rayClear(dirV, maxD)
-                local h = Workspace:Raycast(eye0, dirV * maxD, roadRayParams)
+                local h = raycastWall(eye0, dirV * maxD)
                 return isWallHit(h) and h.Distance or maxD
             end
             local frontMin = measureCorridor(seat.Position, f0, r0, 16, 3.0)
@@ -6494,20 +6744,26 @@ do
                 end
             end
             setDriveKeys(false, false, false, false)
+        K.ReleaseVehicleNoclip()
             seat.AssemblyLinearVelocity = Vector3.new(0, seat.AssemblyLinearVelocity.Y, 0)
             seat.AssemblyAngularVelocity = Vector3.zero
         end
 
-        -- Pre-launch check: if spawned facing a wall/curb, perform 1 calculated reverse-turn before driving
+        -- Pre-launch check: only align if facing away from first route point with a major wall ahead; keep noclip active
         do
             local fInit = Vector3.new(seat.CFrame.LookVector.X, 0, seat.CFrame.LookVector.Z)
             local rInit = Vector3.new(seat.CFrame.RightVector.X, 0, seat.CFrame.RightVector.Z)
             if fInit.Magnitude > 0.05 and rInit.Magnitude > 0.05 then
-                local fClr = measureCorridor(seat.Position, fInit.Unit, rInit.Unit, 11, 4.1)
-                if fClr < 9.5 then
-                    executeCalculatedReverseTurn(routePoints[1] or targetPos)
-                    refreshRoadFilter()
-                    buildRealtimeRoute(seat.Position, targetPos, false)
+                local initGoal = routePoints[1] or targetPos
+                local toInit = Vector3.new(initGoal.X - seat.Position.X, 0, initGoal.Z - seat.Position.Z)
+                local facingAway = (toInit.Magnitude > 1.0) and (fInit.Unit:Dot(toInit.Unit) < 0.15)
+                if facingAway then
+                    local fClr = measureCorridor(seat.Position, fInit.Unit, rInit.Unit, 11, 3.6)
+                    if fClr < 9.0 then
+                        executeCalculatedReverseTurn(initGoal)
+                        refreshRoadFilter()
+                        buildRealtimeRoute(seat.Position, targetPos, false)
+                    end
                 end
             end
         end
@@ -6516,6 +6772,7 @@ do
         local storedInstant = false
         while K.state.enabled and K.running and not K.panicTriggered and K.IsAlive()
             and hum and hum.SeatPart == seat and Workspace:FindFirstChild(vehName) and os.clock() < deadline do
+            vehNoclip.update()
             if K.IsVehicleInWater(veh, seat) then fellInWater = true; break end
             local scrNow = veh:FindFirstChild("Scripts")
             local brkNow = scrNow and scrNow:FindFirstChild("Broken")
@@ -6533,6 +6790,7 @@ do
             end
             if veh:GetAttribute("DriveLocked") == true then
                 setDriveKeys(false, false, false, false)
+        K.ReleaseVehicleNoclip()
                 stuckSince = nil
                 RunService.Heartbeat:Wait()
                 continue
@@ -6564,6 +6822,7 @@ do
                 local groundBelow = Workspace:Raycast(pos + Vector3.new(0, 4, 0), Vector3.new(0, -34, 0), groundRayParams)
                 if not groundBelow then
                     setDriveKeys(false, false, false, false)
+        K.ReleaseVehicleNoclip()
                     local wasAnchored = seat.Anchored
                     seat.Anchored = true
                     seat.AssemblyLinearVelocity = Vector3.zero
@@ -6604,6 +6863,7 @@ do
                 -- Inside store zone: halt smoothly and precisely so we never overshoot the store trigger
                 if distXZ <= math.max(stopRadius, 12.5) then
                     setDriveKeys(false, false, false, false)
+        K.ReleaseVehicleNoclip()
                     seat.AssemblyLinearVelocity = Vector3.new(0, seat.AssemblyLinearVelocity.Y, 0)
                     seat.AssemblyAngularVelocity = Vector3.zero
                     local fastStoreWait = os.clock() + 0.18
@@ -6632,6 +6892,7 @@ do
 
             if distXZ <= stopRadius then
                 setDriveKeys(false, false, false, false)
+        K.ReleaseVehicleNoclip()
                 seat.AssemblyLinearVelocity = Vector3.new(0, seat.AssemblyLinearVelocity.Y, 0)
                 seat.AssemblyAngularVelocity = Vector3.zero
                 break
@@ -6662,6 +6923,7 @@ do
             -- Anti-overshoot clamp: if we passed the closest point while close, stop dead and realign
             if minDistSeen < 22 and distXZ > (minDistSeen + 1.2) and speed > 2.5 then
                 setDriveKeys(false, false, false, false)
+        K.ReleaseVehicleNoclip()
                 seat.AssemblyLinearVelocity = Vector3.new(0, seat.AssemblyLinearVelocity.Y, 0)
                 seat.AssemblyAngularVelocity = Vector3.zero
                 minDistSeen = (Vector2.new(seat.Position.X - targetPos.X, seat.Position.Z - targetPos.Z)).Magnitude
@@ -6774,7 +7036,7 @@ do
                     for _, hOff in ipairs(RADAR_HEIGHTS) do
                         local eyeBase = pos + Vector3.new(0, hOff, 0)
                         for _, lat in ipairs(RADAR_LATS) do
-                            local hit = Workspace:Raycast(eyeBase + rUnit * lat, fUnit * probeLen, roadRayParams)
+                            local hit = raycastWall(eyeBase + rUnit * lat, fUnit * probeLen)
                             if isWallHit(hit) then
                                 if hit.Distance < minFrontDist then minFrontDist = hit.Distance end
                                 if lat < 0 then leftBlocked = leftBlocked + 1
@@ -6789,7 +7051,7 @@ do
                     local eyeArc = pos + Vector3.new(0, 1.65, 0)
                     for _, rad in ipairs(RADAR_ARC_RADS) do
                         local arcDir = fUnit * math.cos(rad) + rUnit * math.sin(rad)
-                        local aHit = Workspace:Raycast(eyeArc, arcDir * arcProbeLen, roadRayParams)
+                        local aHit = raycastWall(eyeArc, arcDir * arcProbeLen)
                         if isWallHit(aHit) then
                             if aHit.Distance < minFrontDist then minFrontDist = aHit.Distance end
                             if rad < 0 then leftBlocked = leftBlocked + 1 else rightBlocked = rightBlocked + 1 end
@@ -6804,8 +7066,8 @@ do
 
                     if minFrontDist < probeLen then
                         local eyeMid = pos + Vector3.new(0, 1.65, 0)
-                        local sideLHit = Workspace:Raycast(eyeMid, -rUnit * 3.8, roadRayParams)
-                        local sideRHit = Workspace:Raycast(eyeMid, rUnit * 3.8, roadRayParams)
+                        local sideLHit = raycastWall(eyeMid, -rUnit * 3.8)
+                        local sideRHit = raycastWall(eyeMid, rUnit * 3.8)
                         local sideLBlocked = isWallHit(sideLHit)
                         local sideRBlocked = isWallHit(sideRHit)
                         local function fanClearance(sign)
@@ -6813,7 +7075,7 @@ do
                             for _, deg in ipairs(RADAR_FAN_DEGS) do
                                 local rad = math.rad(deg * sign)
                                 local d = (fUnit * math.cos(rad) + rUnit * math.sin(rad)).Unit
-                                local h = Workspace:Raycast(eyeMid, d * (probeLen + 6), roadRayParams)
+                                local h = raycastWall(eyeMid, d * (probeLen + 6))
                                 local distClear = isWallHit(h) and h.Distance or (probeLen + 6)
                                 if distClear > best then best = distClear end
                             end
@@ -6832,14 +7094,11 @@ do
                         else
                             hazardSteer = (leftBlocked <= rightBlocked) and -1 or 1
                         end
-                        local reqStop = (speed * speed) / 165 + 6.5
-                        if minFrontDist < reqStop then
+                        local reqStop = (speed * speed) / 185 + 6.0
+                        if minFrontDist < reqStop and speed > 52 then
                             hazardSlow = true
-                            turnBrake = true
-                        elseif minFrontDist < 10 and speed > 22 then
+                        elseif minFrontDist < 10 and speed > 42 then
                             hazardSlow = true
-                        elseif minFrontDist < 6 and speed > 8 then
-                            turnBrake = true
                         end
                     elseif distXZ > 35 and speed > 10 then
                         local probeDist = math.clamp(speed * 0.42, 12, 34)
@@ -6900,7 +7159,7 @@ do
                             if effectiveV > (vTarget + 1.5) then s = true
                             elseif effectiveV < (vTarget - 2.0) and distXZ > stopRadius then w = true end
                         else
-                            if (turnBrake and speed > 45) or (hazardSlow and speed > 36) then s = true
+                            if (turnBrake and speed > 55) or (hazardSlow and speed > 55) then s = true
                             else w = not (turnBrake or hazardSlow or (math.abs(dotRight) > 0.78 and speed > 110)) end
                         end
                         if hazardSteer ~= 0 then
@@ -6957,6 +7216,7 @@ do
             seat.AssemblyAngularVelocity = Vector3.zero
         end
         setDriveKeys(false, false, false, false)
+        K.ReleaseVehicleNoclip()
 
         if vehBroken then
             if hum and hum.SeatPart then K.CleanExitAndResetControls(veh, hum) end
@@ -7084,7 +7344,8 @@ do
                 K.state.phase = "PREP_CAR"
                 K.state.travelInfo = "กำลังเช็ครถใน Garage & Impound..."
                 local curHrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
-                local localSp = curHrp and findNearestSpawnerByPrefix("Spawner", curHrp.Position, 220) or nil
+                local nearVendingHub = curHrp and (Vector2.new(curHrp.Position.X - 6549.03, curHrp.Position.Z + 331.68)).Magnitude <= 45
+                local localSp = (curHrp and not nearVendingHub) and findNearestSpawnerByPrefix("Spawner", curHrp.Position, 95) or nil
                 if localSp then
                     local ip = localSp:FindFirstChild("InteractionPart")
                     local spPos = (ip and ip:IsA("BasePart")) and ip.Position or localSp:GetPivot().Position
@@ -7751,7 +8012,7 @@ do
     end
 
     local function sellFish()
-        if not hasAnyFish() then return true end
+        if not hasAnyFish() and K.CountItem("Carrot") <= 0 then return true end
         return K.DriveAndSellAllTrunksAndBag()
     end
 
@@ -8539,7 +8800,8 @@ do
         return veh:GetPivot().Position
     end
 
-    function K.TryDepositToSaimaiTrunk()
+    function K.TryDepositToSaimaiTrunk(opts)
+        opts = type(opts) == "table" and opts or {}
         if not (VehicleTrunk and VehicleTrunk:IsA("RemoteFunction")) then
             return false, "no_trunk_remote"
         end
@@ -8676,8 +8938,13 @@ do
                             totalFreeRemaining = totalFreeRemaining - free + newFree
                             free = newFree
                             used = newUsed
-                        elseif okPut and type(putRes) == "table" and putRes.ok == false and free <= 0 then
-                            break
+                        elseif okPut and type(putRes) == "table" and putRes.ok == false then
+                            local pMsgFail = tostring(putRes.msg or "")
+                            if free <= 0 or pMsgFail:find("เต็ม", 1, true) then
+                                totalFreeRemaining = totalFreeRemaining - free
+                                free = 0
+                                break
+                            end
                         end
                     end
                 end
@@ -8685,9 +8952,12 @@ do
         end
         closeVehicleTrunkSafe()
 
-        -- Only go sell when ALL trunks have 0 free space AND (fish bag is full OR carrot bag is at/above cap)
+        -- Go sell whenever ALL trunks are full (totalFreeRemaining <= 0) AND either bag is full/blocked or caller requested sellIfTrunksFull
         local carrotBagCap = (GardenRules and tonumber(GardenRules.bag)) or 25
-        if totalFreeRemaining > 0 or (not isFishFull() and K.CountItem("Carrot") < math.max(1, carrotBagCap - 1)) then
+        local carrotNearFull = K.CountItem("Carrot") >= math.max(1, carrotBagCap - 6)
+        local shouldKeepFarming = (totalFreeRemaining > 0)
+            or (not opts.sellIfTrunksFull and not isFishFull() and not carrotNearFull)
+        if shouldKeepFarming then
             K.Notify("SAIMAI TRUNK", string.format("ฝากของเข้าท้ายรถเรียบร้อย (เหลือที่ว่างรวม %d) — กลับไปฟาร์มต่อ", math.max(0, totalFreeRemaining)))
             return true, "deposited_more_room"
         end
@@ -9361,7 +9631,7 @@ do
         local function clearCarrotBagForHarvest()
             K.state.phase = "GARDEN_SELL"
             K.state.travelInfo = "กระเป๋าแครอทเต็ม กำลังนำไปฝากตู้ SAIMAI TRUNK..."
-            local okDep, depStatus = K.TryDepositToSaimaiTrunk()
+            local okDep, depStatus = K.TryDepositToSaimaiTrunk({ sellIfTrunksFull = true })
             if okDep and depStatus == "deposited_more_room" then
                 return true
             end
@@ -9813,7 +10083,16 @@ do
                 local account = accountOrErr
                 local money = tonumber(balance) or 0
                 local maxBait = K.GetLimit("Balt")
-                local needBait = (baitCount < minBait) and math.max(0, maxBait - baitCount) or 0
+                local needBait = (baitCount < math.max(minBait, 15)) and math.max(0, maxBait - baitCount) or 0
+                -- Since we already traveled to Vending, bundle Coke & Garden supplies in the same transaction
+                if K.state.autoEat == true and needCoke == 0 and bagCoke <= 5 and bagCoke < maxCoke then
+                    needCoke = math.max(0, maxCoke - bagCoke)
+                end
+                if _duckEnv.DuckX_CONFIG.Auto_Carrot == true and GardenRules ~= nil and GardenRequest ~= nil then
+                    if bagCan < 1 then needCan = 1 end
+                    if bagSeed < 6 then needSeed = math.max(needSeed, math.max(0, 18 - bagSeed)) end
+                    if bagFert < 6 then needFert = math.max(needFert, math.max(0, 18 - bagFert)) end
+                end
 
                 if not hasRod and money < 500 then
                     K.CloseVendingUI(); task.wait(1.5); return false, "no_cash_for_rod"
@@ -10136,8 +10415,8 @@ do
             if (hasAnyFish() or K.CountItem("Carrot") >= 6) and not K.fish.restDepositedThisWindow then
                 K.fish.restDepositedThisWindow = true
                 local okDep, depStatus = K.TryDepositToSaimaiTrunk()
-                if okDep and depStatus == "all_trunks_full" and (isFishFull() or (K.fish.restUntil - os.clock()) > 45) then
-                    sellFish()
+                if okDep and depStatus == "all_trunks_full" and (isFishFull() or K.CountItem("Carrot") >= 19 or (K.fish.restUntil - os.clock()) > 45) then
+                    K.DriveAndSellAllTrunksAndBag()
                     return
                 end
             end
@@ -10158,7 +10437,7 @@ do
                 task.wait(0.4)
             end
             K.fish.currentSpot = nil
-            local okDep, depStatus = K.TryDepositToSaimaiTrunk()
+            local okDep, depStatus = K.TryDepositToSaimaiTrunk({ sellIfTrunksFull = true })
             if okDep and depStatus == "deposited_more_room" then
                 K.fish.trunkFailCount = 0
                 return
@@ -10172,7 +10451,7 @@ do
                 end
             end
             K.fish.trunkFailCount = 0
-            sellFish()
+            K.DriveAndSellAllTrunksAndBag()
             return
         end
 
@@ -10437,6 +10716,12 @@ do
                     hum:Move(Vector3.new(1, 0, 0))
                     task.wait(0.08)
                     hum:Move(Vector3.zero)
+                    K.fish.lastCastAt = 0
+                elseif m:find("เต็ม", 1, true) then
+                    local okDep, depStatus = K.TryDepositToSaimaiTrunk({ sellIfTrunksFull = true })
+                    if okDep and depStatus == "all_trunks_full" then
+                        K.DriveAndSellAllTrunksAndBag()
+                    end
                     K.fish.lastCastAt = 0
                 else
                     task.wait(0.08)
