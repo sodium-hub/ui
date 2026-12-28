@@ -1668,6 +1668,7 @@ do
 
         local outPos = K.ComputeSafePosOutsideVehicle(blkVeh, hrp.Position, 3.8)
         local savedCollide = {}
+        local savedCharCollide = {}
         local function temporarilyDisableVehCollide()
             for _, obj in ipairs(Workspace:GetChildren()) do
                 if isVehicleCandidateModel(obj) then
@@ -1675,11 +1676,20 @@ do
                     if okP and p and (p - hrp.Position).Magnitude <= 35 then
                         for _, part in ipairs(obj:GetDescendants()) do
                             if part:IsA("BasePart") and part.CanCollide and savedCollide[part] == nil then
-                                savedCollide[part] = true
-                                part.CanCollide = false
+                                local lname = string.lower(part.Name)
+                                if not lname:find("wheel", 1, true) and not lname:find("tire", 1, true) then
+                                    savedCollide[part] = true
+                                    part.CanCollide = false
+                                end
                             end
                         end
                     end
+                end
+            end
+            for _, part in ipairs(ch:GetDescendants()) do
+                if part:IsA("BasePart") and part.CanCollide and part.Name ~= "LeftFoot" and part.Name ~= "RightFoot" and part.Name ~= "Left Leg" and part.Name ~= "Right Leg" then
+                    savedCharCollide[part] = true
+                    part.CanCollide = false
                 end
             end
         end
@@ -1689,7 +1699,13 @@ do
                     part.CanCollide = true
                 end
             end
+            for part in pairs(savedCharCollide) do
+                if part and part.Parent then
+                    part.CanCollide = true
+                end
+            end
             savedCollide = {}
+            savedCharCollide = {}
         end
 
         temporarilyDisableVehCollide()
@@ -4347,16 +4363,14 @@ do
         local focusConn = UserInputService.WindowFocusReleased:Connect(function()
             task.defer(function()
                 if K.state.enabled and K.running and not K.panicTriggered and not arrived and shifting then
-                    if K.UnstickFromUnderVehicle then
-            K.UnstickFromUnderVehicle(nil, { requireEnabled = true })
-            refreshLosFilter()
-            computeWaypoints()
-        end
-        setSprint(true, true)
+                    setSprint(true, true)
                 end
             end)
         end)
 
+        if hum.SeatPart ~= nil and K.CleanExitAndResetControls then
+            K.CleanExitAndResetControls(hum.SeatPart:FindFirstAncestorOfClass("Model"), hum)
+        end
         if K.UnstickFromUnderVehicle then
             K.UnstickFromUnderVehicle(nil, { requireEnabled = true })
             refreshLosFilter()
@@ -4408,7 +4422,14 @@ do
                         computeWaypoints()
                     end
                     if stuckCount >= 2 then
-                        if K.FindVehicleAboveOrBlocking and K.FindVehicleAboveOrBlocking(hrp.Position, 0.5) and K.UnstickFromUnderVehicle then
+                        if hum.SeatPart ~= nil and K.CleanExitAndResetControls then
+                            K.CleanExitAndResetControls(hum.SeatPart:FindFirstAncestorOfClass("Model"), hum)
+                            refreshLosFilter()
+                            computeWaypoints()
+                            stuckCount = 0
+                            stuckSince = nowStuckCheck
+                            lastPos = hrp.Position
+                        elseif K.FindVehicleAboveOrBlocking and K.FindVehicleAboveOrBlocking(hrp.Position, 0.5) and K.UnstickFromUnderVehicle then
                             if K.UnstickFromUnderVehicle(nil, { requireEnabled = true }) then
                                 refreshLosFilter()
                                 computeWaypoints()
@@ -5179,6 +5200,10 @@ do
         if dXZ <= rad and math.abs(hrp.Position.Y - goalPos.Y) <= 4.5 then
             return true
         end
+        -- Strictly forbid cross-zone foot walks (> 220 studs); caller must drive or SafeTP to a Spawner
+        if dXZ > 220 then
+            return false
+        end
         if dXZ <= 180 then
             return K.WalkAndSprintTo(goalPos, rad)
         end
@@ -5237,8 +5262,9 @@ do
         local pos = (pp.Parent and pp.Parent:IsA("BasePart")) and (pp.Parent.Position + Vector3.new(0, 3, 0))
             or (spawnerModel:GetPivot().Position + Vector3.new(0, 3, 0))
         local hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+        local dSp = hrp and (Vector2.new(hrp.Position.X - pos.X, hrp.Position.Z - pos.Z)).Magnitude or math.huge
         if not hrp or (hrp.Position - pos).Magnitude > 8 then
-            local reached = noWarp
+            local reached = (noWarp and dSp <= 220)
                 and walkAlongRoadNoWarp(pos, 5.5)
                 or moveNearTarget(pos, 5.5, { requireEnabled = true, arriveRadius = 6 })
             if not reached or not K.state.enabled then
@@ -5385,7 +5411,9 @@ do
         local sp = findNearestSpawnerByPrefix(prefix, searchRef, 260)
         if sp then return sp, guiName, sourceType end
 
-        if preferWalk then
+        local hrpEns = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+        local dFallback = hrpEns and (Vector2.new(hrpEns.Position.X - fallbackPos.X, hrpEns.Position.Z - fallbackPos.Z)).Magnitude or math.huge
+        if preferWalk and dFallback <= 220 then
             local walked = walkAlongRoadNoWarp(fallbackPos + Vector3.new(0, 3, 0), 8.0)
             if not walked or not K.state.enabled then return nil, guiName, sourceType end
         else
@@ -5432,12 +5460,15 @@ do
                     local slotAttr = tostring(existing:GetAttribute("SpawnId") or existing:GetAttribute("Slot") or "")
                     existingMatches = (preferredNames[modelAttr] == true or preferredNames[slotAttr] == true)
                 end
+                local hrpSpawn = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+                local maxExistDist = tonumber(opts.maxExistingDist) or 120
+                local existingNear = existing and hrpSpawn and ((hrpSpawn.Position - existing:GetPivot().Position).Magnitude <= maxExistDist)
 
-                if existing and not forceRespawn and existingMatches and not K.IsVehicleInWater(existing) then
+                if existing and existingNear and not forceRespawn and existingMatches and not K.IsVehicleInWater(existing) then
                     spawnedVeh = existing
                     return true, existing
                 end
-                local oldSunkenVeh = (existing and (forceRespawn or not existingMatches or K.IsVehicleInWater(existing))) and existing or nil
+                local oldSunkenVeh = (existing and (forceRespawn or not existingMatches or not existingNear or K.IsVehicleInWater(existing))) and existing or nil
                 if oldSunkenVeh then
                     local hum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
                     if hum and hum.SeatPart then K.CleanExitAndResetControls(oldSunkenVeh, hum) end
@@ -5718,7 +5749,7 @@ do
                         K.SafeTP(fallbackBay, { requireEnabled = true, exactPos = true, arriveRadius = 2.5 })
                     end
                     return false, msg
-                elseif msg:find("เงิน", 1, true) or msg:find("เต็ม", 1, true) then
+                elseif msg:find("เงิน", 1, true) or msg:find("เต็ม", 1, true) or msg:find("สูงสุด", 1, true) or msg:find("รับเพิ่มได้ 0", 1, true) then
                     return false, "fatal_fuel:" .. msg
                 end
                 return false, msg ~= "" and msg or "buy_fuel_retry"
@@ -7015,113 +7046,164 @@ do
         K.state.phase = "PREP_CAR"
         K.state.lastError = ""
         local vehName = LocalPlayer.Name .. "sVehicle"
-        local hum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
-        local veh = Workspace:FindFirstChild(vehName)
-        local forceRespawn = (K.fish.forceRespawnNext == true)
-        K.fish.forceRespawnNext = false
-
-        if forceRespawn then
-            if hum and hum.SeatPart then K.CleanExitAndResetControls(veh, hum) end
-            veh = nil
-        elseif veh and K.IsVehicleInWater(veh) then
-            K.state.travelInfo = "พบรถตกน้ำ กำลังพาวรถใหม่..."
-            if hum and hum.SeatPart then K.CleanExitAndResetControls(veh, hum) end
-            veh = nil
-            forceRespawn = true
-        end
-
-        if not veh then
-            K.state.phase = "PREP_CAR"
-            K.state.travelInfo = "กำลังเช็ครถใน Garage & Impound..."
-            veh = K.FindAndSpawnFastestVehicle(forceRespawn)
-        end
-        if not veh then
-            K.state.lastError = "ไม่พบรถที่พาวได้ (Garage/Impound)"
-            task.wait(1.5)
-            return false
-        end
-
-        if not K.EnsureVehicleReady(veh) then
-            task.wait(1.2)
-            return false
-        end
-        if not (K.state.enabled and K.running and not K.panicTriggered) then return false end
-
-        K.state.phase = "DRIVE_TO_FISH"
         local fz = Workspace:FindFirstChild("SaimaiFishingZone")
         local fzCenter = (fz and fz:IsA("BasePart")) and fz.Position or Vector3.new(7267, 634, -112)
         local storeModel = findNearestSpawnerByPrefix("Store", fzCenter, 300)
         local storePos = (storeModel and (storeModel:FindFirstChild("InteractionPart") and storeModel.InteractionPart.Position or storeModel:GetPivot().Position)) or FISH_STORE_POS
 
-        -- Pre-set waypoint while entering so GpsRoute computes in parallel before the car starts moving
-        pcall(function()
-            LocalPlayer:SetAttribute("SaimaiWaypointX", storePos.X)
-            LocalPlayer:SetAttribute("SaimaiWaypointZ", storePos.Z)
-        end)
-
-        local seat = K.EnterAndLockVehicle(veh)
-        if not seat then
-            K.state.lastError = "ขึ้นรถไม่สำเร็จ กำลังพาวรถใหม่..."
-            K.fish.forceRespawnNext = true
-            task.wait(0.8)
-            return false
-        end
-        K.state.lastError = ""
-
-        local carStored = false
-        for driveAttempt = 1, 4 do
+        for travelAttempt = 1, 5 do
             if not (K.state.enabled and K.running and not K.panicTriggered and K.IsAlive()) then return false end
-            local curVeh = Workspace:FindFirstChild(vehName)
-            if not curVeh then carStored = true; break end
-            if K.IsVehicleInWater(curVeh) then
-                local curHum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
-                if curHum and curHum.SeatPart then K.CleanExitAndResetControls(curVeh, curHum) end
-                task.wait(0.25)
-                return false
+            local chNow = LocalPlayer.Character
+            local hrpNow = chNow and chNow:FindFirstChild("HumanoidRootPart")
+            local hum = chNow and chNow:FindFirstChildOfClass("Humanoid")
+            if hrpNow and (Vector2.new(hrpNow.Position.X - storePos.X, hrpNow.Position.Z - storePos.Z)).Magnitude <= 140
+                and not Workspace:FindFirstChild(vehName) then
+                return true
             end
-            local curHumNow = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
-            local curSeat = (driveAttempt == 1 and curHumNow and curHumNow.SeatPart == seat) and seat or K.EnterAndLockVehicle(curVeh)
-            if not curSeat then
-                task.wait(0.5)
-            else
-                local okDrive, driveReason = driveVehicleWithGpsTo(curVeh, curSeat, storePos, 9.5, storeModel, { autoStore = true })
-                if not (K.state.enabled and K.running) then return false end
-                if not okDrive and (driveReason == "BROKEN" or driveReason == "NO_FUEL") then
-                    local curHum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
-                    if curHum and curHum.SeatPart then K.CleanExitAndResetControls(curVeh, curHum) end
-                    if not K.EnsureVehicleReady(curVeh) then K.fish.forceRespawnNext = true; return false end
-                elseif not okDrive and driveReason == "IN_WATER" then
-                    local curHum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
-                    if curHum and curHum.SeatPart then K.CleanExitAndResetControls(curVeh, curHum) end
-                    task.wait(0.25)
-                    return false
-                end
-                if (okDrive and driveReason == "STORED") or not Workspace:FindFirstChild(vehName) then
-                    carStored = true
-                    break
-                end
-                local nearStoreNow = curSeat and curSeat.Parent and ((Vector2.new(curSeat.Position.X - storePos.X, curSeat.Position.Z - storePos.Z)).Magnitude <= 65)
-                if okDrive or nearStoreNow then
-                    K.state.travelInfo = "กำลังเก็บรถเข้าการาจ..."
-                    local okStore, storeReason = storeVehicleAtNearestStore(storeModel, curVeh, curSeat, storePos)
-                    if okStore or not Workspace:FindFirstChild(vehName) then carStored = true; break end
-                    if storeReason == "IN_WATER" then task.wait(0.4); return false end
-                    if storeReason == "NO_FUEL" or storeReason == "BROKEN" then
-                        local curHum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
-                        if curHum and curHum.SeatPart then K.CleanExitAndResetControls(curVeh, curHum) end
-                        if not K.EnsureVehicleReady(curVeh) then K.fish.forceRespawnNext = true; return false end
-                    end
-                end
-                K.state.travelInfo = string.format("ขับ/เก็บรถลองใหม่ (%d/4)...", driveAttempt)
-                task.wait(0.35)
-            end
-        end
 
-        if not carStored and Workspace:FindFirstChild(vehName) then
-            K.fish.forceRespawnNext = true
-            return false
+            local veh = Workspace:FindFirstChild(vehName)
+            local forceRespawn = (K.fish.forceRespawnNext == true) or (travelAttempt > 1)
+            K.fish.forceRespawnNext = false
+
+            if veh and hrpNow and (hrpNow.Position - veh:GetPivot().Position).Magnitude > 120 then
+                -- Do not walk/warp to an abandoned car stranded mid-map; respawn at nearest Spawner/SafeZone
+                forceRespawn = true
+            end
+
+            if forceRespawn then
+                if hum and hum.SeatPart then K.CleanExitAndResetControls(veh, hum) end
+                veh = nil
+            elseif veh and K.IsVehicleInWater(veh) then
+                K.state.travelInfo = "พบรถตกน้ำ กำลังพาวรถใหม่..."
+                if hum and hum.SeatPart then K.CleanExitAndResetControls(veh, hum) end
+                veh = nil
+                forceRespawn = true
+            end
+
+            if not veh then
+                K.state.phase = "PREP_CAR"
+                K.state.travelInfo = "กำลังเช็ครถใน Garage & Impound..."
+                local curHrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+                local localSp = curHrp and findNearestSpawnerByPrefix("Spawner", curHrp.Position, 220) or nil
+                if localSp then
+                    local ip = localSp:FindFirstChild("InteractionPart")
+                    local spPos = (ip and ip:IsA("BasePart")) and ip.Position or localSp:GetPivot().Position
+                    veh = K.SpawnVehicleByCriteria({
+                        refPos = spPos,
+                        fallbackPos = spPos,
+                        storeRefPos = spPos,
+                        forceRespawn = forceRespawn,
+                        preferWalk = true,
+                        maxExistingDist = 120,
+                    })
+                end
+                if not veh then
+                    veh = K.FindAndSpawnFastestVehicle(forceRespawn)
+                end
+            end
+            if not veh then
+                K.state.lastError = "ไม่พบรถที่พาวได้ (Garage/Impound)"
+                task.wait(1.0)
+            elseif not K.EnsureVehicleReady(veh) then
+                K.fish.forceRespawnNext = true
+                task.wait(0.8)
+            else
+                if not (K.state.enabled and K.running and not K.panicTriggered) then return false end
+                K.state.phase = "DRIVE_TO_FISH"
+                fz = Workspace:FindFirstChild("SaimaiFishingZone")
+                fzCenter = (fz and fz:IsA("BasePart")) and fz.Position or Vector3.new(7267, 634, -112)
+                storeModel = findNearestSpawnerByPrefix("Store", fzCenter, 300)
+                storePos = (storeModel and (storeModel:FindFirstChild("InteractionPart") and storeModel.InteractionPart.Position or storeModel:GetPivot().Position)) or FISH_STORE_POS
+
+                pcall(function()
+                    LocalPlayer:SetAttribute("SaimaiWaypointX", storePos.X)
+                    LocalPlayer:SetAttribute("SaimaiWaypointZ", storePos.Z)
+                end)
+
+                local seat = K.EnterAndLockVehicle(veh)
+                if not seat then
+                    K.state.lastError = "ขึ้นรถไม่สำเร็จ กำลังพาวรถใหม่..."
+                    K.fish.forceRespawnNext = true
+                    task.wait(0.6)
+                else
+                    K.state.lastError = ""
+                    local carStored = false
+                    for driveAttempt = 1, 4 do
+                        if not (K.state.enabled and K.running and not K.panicTriggered and K.IsAlive()) then return false end
+                        local curHrpD = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+                        local curVeh = Workspace:FindFirstChild(vehName)
+                        if not curVeh then
+                            if curHrpD and (Vector2.new(curHrpD.Position.X - storePos.X, curHrpD.Position.Z - storePos.Z)).Magnitude <= 140 then
+                                carStored = true
+                            end
+                            break
+                        end
+                        if K.IsVehicleInWater(curVeh) then
+                            local curHum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+                            if curHum and curHum.SeatPart then K.CleanExitAndResetControls(curVeh, curHum) end
+                            break
+                        end
+                        if curHrpD and (curHrpD.Position - curVeh:GetPivot().Position).Magnitude > 120 then
+                            break
+                        end
+                        if K.UnstickFromUnderVehicle then K.UnstickFromUnderVehicle(curVeh, { requireEnabled = true }) end
+                        local curHumNow = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+                        local curSeat = (driveAttempt == 1 and curHumNow and curHumNow.SeatPart == seat) and seat or K.EnterAndLockVehicle(curVeh)
+                        if not curSeat then
+                            task.wait(0.4)
+                        else
+                            local okDrive, driveReason = driveVehicleWithGpsTo(curVeh, curSeat, storePos, 9.5, storeModel, { autoStore = true })
+                            if not (K.state.enabled and K.running) then return false end
+                            if not okDrive and (driveReason == "BROKEN" or driveReason == "NO_FUEL") then
+                                local curHum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+                                if curHum and curHum.SeatPart then K.CleanExitAndResetControls(curVeh, curHum) end
+                                if not K.EnsureVehicleReady(curVeh) then break end
+                            elseif not okDrive and driveReason == "IN_WATER" then
+                                local curHum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+                                if curHum and curHum.SeatPart then K.CleanExitAndResetControls(curVeh, curHum) end
+                                break
+                            elseif not okDrive and (driveReason == "DRIVER_LOST" or driveReason == "FAILED") then
+                                local curHum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+                                if curHum and curHum.SeatPart then K.CleanExitAndResetControls(curVeh, curHum) end
+                                if K.UnstickFromUnderVehicle then K.UnstickFromUnderVehicle(curVeh, { requireEnabled = true }) end
+                                if driveAttempt >= 3 then break end
+                            end
+                            local curHrpAfter = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+                            local nearStoreCheck = curHrpAfter and (Vector2.new(curHrpAfter.Position.X - storePos.X, curHrpAfter.Position.Z - storePos.Z)).Magnitude <= 140
+                            if (okDrive and driveReason == "STORED") or (not Workspace:FindFirstChild(vehName) and nearStoreCheck) then
+                                carStored = true
+                                break
+                            end
+                            local nearStoreNow = curSeat and curSeat.Parent and ((Vector2.new(curSeat.Position.X - storePos.X, curSeat.Position.Z - storePos.Z)).Magnitude <= 65)
+                            if okDrive or nearStoreNow then
+                                K.state.travelInfo = "กำลังเก็บรถเข้าการาจ..."
+                                local okStore, storeReason = storeVehicleAtNearestStore(storeModel, curVeh, curSeat, storePos)
+                                curHrpAfter = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+                                nearStoreCheck = curHrpAfter and (Vector2.new(curHrpAfter.Position.X - storePos.X, curHrpAfter.Position.Z - storePos.Z)).Magnitude <= 140
+                                if okStore or (not Workspace:FindFirstChild(vehName) and nearStoreCheck) then
+                                    carStored = true
+                                    break
+                                end
+                                if storeReason == "IN_WATER" then break end
+                                if storeReason == "NO_FUEL" or storeReason == "BROKEN" then
+                                    local curHum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+                                    if curHum and curHum.SeatPart then K.CleanExitAndResetControls(curVeh, curHum) end
+                                    if not K.EnsureVehicleReady(curVeh) then break end
+                                end
+                            end
+                            K.state.travelInfo = string.format("ขับ/เก็บรถลองใหม่ (%d/4)...", driveAttempt)
+                            task.wait(0.3)
+                        end
+                    end
+
+                    if carStored then
+                        return true
+                    end
+                    K.fish.forceRespawnNext = true
+                end
+            end
         end
-        return true
+        return false
     end
 
     function K.DriveVehicleGpsTo(veh, seat, targetPos, stopRadius, storeModel, opts)
@@ -7364,7 +7446,9 @@ do
         end
 
         if not walkAlongRoadNoWarp(impTarget, 7.5) then
-            return false
+            if not moveNearTarget(impTarget, 7.5, { requireEnabled = true, arriveRadius = 7.5 }) then
+                return false
+            end
         end
 
         local triedIds = {}
@@ -7414,17 +7498,28 @@ do
                 local stored = false
                 for _ = 1, 3 do
                     if not (K.state.enabled and K.running and not K.panicTriggered and K.IsAlive()) then break end
+                    local hrpD = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
                     local curVeh = Workspace:FindFirstChild(vehName)
-                    if not curVeh then stored = true break end
+                    if not curVeh then
+                        if hrpD and (Vector2.new(hrpD.Position.X - destPos.X, hrpD.Position.Z - destPos.Z)).Magnitude <= 140 then
+                            stored = true
+                        end
+                        break
+                    end
                     local seat = K.EnterAndLockVehicle(curVeh)
                     if seat then
                         local okD, reason = driveVehicleWithGpsTo(curVeh, seat, destPos, 9.5, destStore, { autoStore = true })
-                        if (okD and reason == "STORED") or not Workspace:FindFirstChild(vehName) then
+                        hrpD = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+                        local nearDest = hrpD and (Vector2.new(hrpD.Position.X - destPos.X, hrpD.Position.Z - destPos.Z)).Magnitude <= 140
+                        if (okD and reason == "STORED") or (not Workspace:FindFirstChild(vehName) and nearDest) then
                             stored = true
                             break
                         end
                         if okD then
-                            if storeVehicleAtNearestStore(destStore, curVeh, seat, destPos) or not Workspace:FindFirstChild(vehName) then
+                            local okS = storeVehicleAtNearestStore(destStore, curVeh, seat, destPos)
+                            hrpD = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+                            nearDest = hrpD and (Vector2.new(hrpD.Position.X - destPos.X, hrpD.Position.Z - destPos.Z)).Magnitude <= 140
+                            if okS or (not Workspace:FindFirstChild(vehName) and nearDest) then
                                 stored = true
                                 break
                             end
@@ -7444,7 +7539,9 @@ do
                 if isLastImpound then
                     break
                 end
-                walkAlongRoadNoWarp(impTarget, 7.5)
+                if not walkAlongRoadNoWarp(impTarget, 7.5) then
+                    moveNearTarget(impTarget, 7.5, { requireEnabled = true, arriveRadius = 7.5 })
+                end
             end
         end
 
@@ -8469,10 +8566,16 @@ do
         local cabPos = getCabInteractPos(cab, refs.cabinetPos)
         do
             local hrpCab = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
-            if hrpCab and (hrpCab.Position - cabPos).Magnitude > 220 then
-                K.TravelToFishingBridgeByVehicle()
+            if hrpCab and (Vector2.new(hrpCab.Position.X - cabPos.X, hrpCab.Position.Z - cabPos.Z)).Magnitude > 220 then
+                if not K.TravelToFishingBridgeByVehicle() then
+                    return false, "travel_to_cabinet_failed"
+                end
                 cab = findNearestSaimaiCabinet(refs.cabinetPos)
                 cabPos = getCabInteractPos(cab, refs.cabinetPos)
+            end
+            hrpCab = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+            if not hrpCab or (Vector2.new(hrpCab.Position.X - cabPos.X, hrpCab.Position.Z - cabPos.Z)).Magnitude > 235 then
+                return false, "cabinet_out_of_range"
             end
         end
 
@@ -8596,6 +8699,10 @@ do
         K.RefreshCoords()
         local npcPos = Coords.sellerPos
         local standPos = getSellerSurfaceStandPos(Coords.sellerModel, npcPos)
+        local hrpM = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+        if not hrpM or (Vector2.new(hrpM.Position.X - standPos.X, hrpM.Position.Z - standPos.Z)).Magnitude > 220 then
+            return false, "too_far_from_market"
+        end
         if not K.WalkAndSprintTo(standPos, 4.5) then
             return false, "walk_npc_failed"
         end
@@ -8753,12 +8860,15 @@ do
             local cab = findNearestSaimaiCabinet(refs.cabinetPos)
             local cabPos = getCabInteractPos(cab, refs.cabinetPos)
             local hrpCab = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
-            if hrpCab and not spawnedAtMarketEntry and (hrpCab.Position - cabPos).Magnitude > 220 then
-                K.TravelToFishingBridgeByVehicle()
+            if hrpCab and not spawnedAtMarketEntry and (Vector2.new(hrpCab.Position.X - cabPos.X, hrpCab.Position.Z - cabPos.Z)).Magnitude > 220 then
+                if not K.TravelToFishingBridgeByVehicle() then
+                    return false
+                end
                 cab = findNearestSaimaiCabinet(refs.cabinetPos)
                 cabPos = getCabInteractPos(cab, refs.cabinetPos)
+                hrpCab = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
             end
-            if hrpCab and (hrpCab.Position - cabPos).Magnitude <= 220 then
+            if hrpCab and (Vector2.new(hrpCab.Position.X - cabPos.X, hrpCab.Position.Z - cabPos.Z)).Magnitude <= 235 then
                 K.WalkAndSprintTo(cabPos, 5.5)
                 cab = findNearestSaimaiCabinet(cabPos) or cab
                 if cab then
@@ -8833,15 +8943,28 @@ do
                 if carTarget.label and carTarget.label ~= "" then prefNames[carTarget.label] = true end
             end
 
-            -- First car spawns at Spawner4 near Fishing (or uses existing Market car); subsequent cars spawn at Spawner11 near Market
+            -- First car spawns at Spawner4 near Fishing (or uses existing Market car / nearest Spawner if bag-only); subsequent cars spawn at Spawner11 near Market
             local spawnRefPos = refs.spawnerPos
             local spawnStoreRefPos = refs.storePos
-            local useWalkSpawn = true
+            local hrpFirst = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+            local useWalkSpawn = hrpFirst ~= nil and (Vector2.new(hrpFirst.Position.X - spawnRefPos.X, hrpFirst.Position.Z - spawnRefPos.Z)).Magnitude <= 220
             local veh = nil
             if carTarget.alreadySpawned then
                 local existingNow = Workspace:FindFirstChild(vehName)
                 if existingNow and not K.IsVehicleInWater(existingNow) then
                     veh = existingNow
+                end
+            end
+            if carTarget.slotKey == nil and not carTarget.alreadySpawned and hrpFirst and (Vector2.new(hrpFirst.Position.X - spawnRefPos.X, hrpFirst.Position.Z - spawnRefPos.Z)).Magnitude > 220 then
+                local nearSp = K.FindNearestSpawnerModel(hrpFirst.Position, 220)
+                if nearSp then
+                    local ip = nearSp:FindFirstChild("InteractionPart")
+                    spawnRefPos = (ip and ip:IsA("BasePart")) and ip.Position or nearSp:GetPivot().Position
+                    useWalkSpawn = true
+                else
+                    spawnRefPos = SAFEZONE_GARAGE_POS
+                    spawnStoreRefPos = SAFEZONE_STORE6_POS
+                    useWalkSpawn = false
                 end
             end
             if not isFirst or carTarget.alreadySpawned then
@@ -8860,7 +8983,7 @@ do
                     spawnStoreRefPos = refs.marketStorePos
                 end
                 local hrpNow = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
-                useWalkSpawn = hrpNow ~= nil and (hrpNow.Position - spawnRefPos).Magnitude <= 260
+                useWalkSpawn = hrpNow ~= nil and (Vector2.new(hrpNow.Position.X - spawnRefPos.X, hrpNow.Position.Z - spawnRefPos.Z)).Magnitude <= 220
             end
 
             if not veh then
@@ -8872,6 +8995,7 @@ do
                     preferredNames = prefNames,
                     preferWalk = useWalkSpawn,
                     allowFallbackAny = (carTarget.slotKey == nil),
+                    maxExistingDist = 120,
                 })
             end
             if not veh then
@@ -8888,10 +9012,12 @@ do
 
             K.state.travelInfo = string.format("ขับรถไปตลาดขายของ (%d/%d)...", idx, #carsQueue)
             local reachedMarket = false
-            for driveTry = 1, 4 do
+            for driveTry = 1, 5 do
                 if not (K.state.enabled and K.running and not K.panicTriggered and K.IsAlive()) then return false end
+                local curHrpDrv = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
                 local curVeh = Workspace:FindFirstChild(vehName)
-                if not curVeh or K.IsVehicleInWater(curVeh) then
+                local strandedFar = curVeh and curHrpDrv and ((curHrpDrv.Position - curVeh:GetPivot().Position).Magnitude > 120)
+                if not curVeh or K.IsVehicleInWater(curVeh) or strandedFar then
                     K.state.impoundSynced = false
                     local hum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
                     if hum and hum.SeatPart then K.CleanExitAndResetControls(curVeh, hum) end
@@ -8901,12 +9027,14 @@ do
                         storeRefPos = spawnStoreRefPos,
                         preferredNames = prefNames,
                         forceRespawn = true,
-                        preferWalk = useWalkSpawn,
+                        preferWalk = curHrpDrv ~= nil and (Vector2.new(curHrpDrv.Position.X - spawnRefPos.X, curHrpDrv.Position.Z - spawnRefPos.Z)).Magnitude <= 220,
                         allowFallbackAny = (carTarget.slotKey == nil),
+                        maxExistingDist = 120,
                     })
                     if not curVeh or not K.EnsureVehicleReady(curVeh) then break end
                     veh = curVeh
                 end
+                if K.UnstickFromUnderVehicle then K.UnstickFromUnderVehicle(curVeh, { requireEnabled = true }) end
                 local seat = K.EnterAndLockVehicle(curVeh)
                 if seat then
                     -- Pass nil storeModel and disableGameGps so car parks near Market NPC using our own RoadRouter + PathfindingService
@@ -8919,6 +9047,22 @@ do
                         local hum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
                         if hum and hum.SeatPart then K.CleanExitAndResetControls(curVeh, hum) end
                         K.EnsureVehicleReady(curVeh)
+                    elseif reason == "DRIVER_LOST" or reason == "FAILED" then
+                        local hum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+                        if hum and hum.SeatPart then K.CleanExitAndResetControls(curVeh, hum) end
+                        if K.UnstickFromUnderVehicle then K.UnstickFromUnderVehicle(curVeh, { requireEnabled = true }) end
+                        if driveTry >= 3 then
+                            K.SpawnVehicleByCriteria({
+                                refPos = spawnRefPos,
+                                fallbackPos = spawnRefPos,
+                                storeRefPos = spawnStoreRefPos,
+                                preferredNames = prefNames,
+                                forceRespawn = true,
+                                preferWalk = false,
+                                allowFallbackAny = (carTarget.slotKey == nil),
+                                maxExistingDist = 120,
+                            })
+                        end
                     end
                 end
                 task.wait(0.3)
@@ -8982,33 +9126,61 @@ do
                 K.state.travelInfo = string.format("ขายครบทุกคันแล้ว — ขับรถกลับ Store4 (%d/%d)...", idx, #carsQueue)
             end
 
-            for retTry = 1, 4 do
+            local returnedOrStored = false
+            for retTry = 1, 5 do
                 if not (K.state.enabled and K.running and not K.panicTriggered and K.IsAlive()) then return false end
+                local curHrpRet = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
                 local curVeh = Workspace:FindFirstChild(vehName)
-                if not curVeh then break end
-                if K.IsVehicleInWater(curVeh) then
+                if not curVeh then
+                    if curHrpRet and (Vector2.new(curHrpRet.Position.X - destStorePos.X, curHrpRet.Position.Z - destStorePos.Z)).Magnitude <= 140 then
+                        returnedOrStored = true
+                    elseif not isLast then
+                        returnedOrStored = true
+                    end
+                    break
+                end
+                if K.IsVehicleInWater(curVeh) or (curHrpRet and (curHrpRet.Position - curVeh:GetPivot().Position).Magnitude > 120) then
                     K.state.impoundSynced = false
                     local hum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
                     if hum and hum.SeatPart then K.CleanExitAndResetControls(curVeh, hum) end
                     break
                 end
                 if not K.EnsureVehicleReady(curVeh) then break end
+                if K.UnstickFromUnderVehicle then K.UnstickFromUnderVehicle(curVeh, { requireEnabled = true }) end
                 local seat = K.EnterAndLockVehicle(curVeh)
                 if seat then
                     local okDrive, reason = K.DriveVehicleGpsTo(curVeh, seat, destStorePos, 9.5, destStoreModel, { autoStore = true })
-                    if (okDrive and reason == "STORED") or not Workspace:FindFirstChild(vehName) then
+                    curHrpRet = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+                    local nearDestRet = curHrpRet and (Vector2.new(curHrpRet.Position.X - destStorePos.X, curHrpRet.Position.Z - destStorePos.Z)).Magnitude <= 140
+                    if (okDrive and reason == "STORED") or (not Workspace:FindFirstChild(vehName) and nearDestRet) then
+                        returnedOrStored = true
                         break
                     end
                     if okDrive then
                         local okStore = K.StoreVehicleAt(destStoreModel, curVeh, seat, destStorePos)
-                        if okStore or not Workspace:FindFirstChild(vehName) then break end
+                        curHrpRet = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+                        nearDestRet = curHrpRet and (Vector2.new(curHrpRet.Position.X - destStorePos.X, curHrpRet.Position.Z - destStorePos.Z)).Magnitude <= 140
+                        if okStore or (not Workspace:FindFirstChild(vehName) and nearDestRet) then
+                            returnedOrStored = true
+                            break
+                        end
                     elseif reason == "BROKEN" or reason == "NO_FUEL" then
                         local hum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
                         if hum and hum.SeatPart then K.CleanExitAndResetControls(curVeh, hum) end
                         K.EnsureVehicleReady(curVeh)
+                    elseif reason == "DRIVER_LOST" or reason == "FAILED" then
+                        local hum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+                        if hum and hum.SeatPart then K.CleanExitAndResetControls(curVeh, hum) end
+                        if K.UnstickFromUnderVehicle then K.UnstickFromUnderVehicle(curVeh, { requireEnabled = true }) end
                     end
                 end
                 task.wait(0.3)
+            end
+            if isLast and not returnedOrStored then
+                local curHrpEnd = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+                if not curHrpEnd or (Vector2.new(curHrpEnd.Position.X - refs.storePos.X, curHrpEnd.Position.Z - refs.storePos.Z)).Magnitude > 235 then
+                    K.TravelToFishingBridgeByVehicle()
+                end
             end
         end
 
@@ -10054,7 +10226,7 @@ do
         local alreadyInFishZone = (fz and fz:IsA("BasePart")) and (not RPSet2Config or RPSet2Config.inFishingZone(hrp.Position)) and (not inWater) and hrp.Position.Y >= 632.0
         local fzCenter = (fz and fz:IsA("BasePart")) and fz.Position or Vector3.new(7267, 634, -112)
         local alreadyNearBridge = hrp.Position.Y >= 615.0
-            and (Vector2.new(hrp.Position.X - fzCenter.X, hrp.Position.Z - fzCenter.Z)).Magnitude <= 450
+            and (Vector2.new(hrp.Position.X - fzCenter.X, hrp.Position.Z - fzCenter.Z)).Magnitude <= 235
             and not Workspace:FindFirstChild(LocalPlayer.Name .. "sVehicle")
         local atBridge = alreadyInFishZone or alreadyNearBridge
 
@@ -10084,7 +10256,7 @@ do
         alreadyInFishZone = (fz and fz:IsA("BasePart")) and (not RPSet2Config or RPSet2Config.inFishingZone(hrp.Position)) and (not inWater) and hrp.Position.Y >= 632.0
         fzCenter = (fz and fz:IsA("BasePart")) and fz.Position or Vector3.new(7267, 634, -112)
         alreadyNearBridge = hrp.Position.Y >= 615.0
-            and (Vector2.new(hrp.Position.X - fzCenter.X, hrp.Position.Z - fzCenter.Z)).Magnitude <= 450
+            and (Vector2.new(hrp.Position.X - fzCenter.X, hrp.Position.Z - fzCenter.Z)).Magnitude <= 235
             and not Workspace:FindFirstChild(LocalPlayer.Name .. "sVehicle")
 
         if not alreadyInFishZone and not alreadyNearBridge then
