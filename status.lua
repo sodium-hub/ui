@@ -6559,6 +6559,7 @@ do
                 local maxExistDist = tonumber(opts.maxExistingDist) or 120
                 local existingNear = existing and hrpSpawn and ((hrpSpawn.Position - existing:GetPivot().Position).Magnitude <= maxExistDist)
 
+                local existingReady = false
                 if existing and existingNear and not forceRespawn and existingMatches and not K.IsVehicleInWater(existing) then
                     spawnedVeh = existing
                     return true, existing
@@ -6573,15 +6574,22 @@ do
                     local storeNear = findNearestSpawnerByPrefix("Store", storeRefPos, 300)
                         or findNearestSpawnerByPrefix("Store", SAFEZONE_HUB_POS, 250)
                     if storeNear and VehicleGarageAction then
-                        pcall(function() VehicleGarageAction:FireServer("store", storeNear) end)
-                        local despawnWait = os.clock() + 1.0
-                        while os.clock() < despawnWait and Workspace:FindFirstChild(vehName) == oldSunkenVeh do
-                            task.wait(0.05)
+                        local stIp = storeNear:FindFirstChild("InteractionPart")
+                        local stPos = (stIp and stIp:IsA("BasePart")) and stIp.Position or storeNear:GetPivot().Position
+                        local vDistToStore = (oldSunkenVeh:GetPivot().Position - stPos).Magnitude
+                        if vDistToStore <= 24 then
+                            pcall(function() VehicleGarageAction:FireServer("store", storeNear) end)
+                            local despawnWait = os.clock() + 1.0
+                            while os.clock() < despawnWait and Workspace:FindFirstChild(vehName) == oldSunkenVeh do
+                                task.wait(0.05)
+                            end
                         end
                     end
                 end
 
                 local readOk, sawAnyCar, sawInteractable = false, false, false
+                local garageEmptyThisCall = K._spawnGarageEmptyUntil and (os.clock() < K._spawnGarageEmptyUntil)
+                local impoundEmptyThisCall = K._spawnImpoundEmptyUntil and (os.clock() < K._spawnImpoundEmptyUntil)
 
                 local function trySpawnFromSource(sourceType)
                     if not (K.state.enabled and K.running and not K.panicTriggered) then
@@ -6630,20 +6638,36 @@ do
                     return nil, "none"
                 end
 
-                local vehG, stG = trySpawnFromSource("garage")
-                if vehG then
-                    spawnedVeh = vehG
-                    return true, vehG
-                elseif stG == "disabled" then
-                    return false, "disabled"
+                if not garageEmptyThisCall then
+                    local vehG, stG = trySpawnFromSource("garage")
+                    if vehG then
+                        K._spawnGarageEmptyUntil = nil
+                        spawnedVeh = vehG
+                        return true, vehG
+                    elseif stG == "disabled" then
+                        return false, "disabled"
+                    elseif stG == "none" and readOk and not sawInteractable then
+                        K._spawnGarageEmptyUntil = os.clock() + 12
+                    end
                 end
 
-                local vehI, stI = trySpawnFromSource("impound")
-                if vehI then
-                    spawnedVeh = vehI
-                    return true, vehI
-                elseif stI == "disabled" then
-                    return false, "disabled"
+                local bankBal = K.GetBank and K.GetBank(true) or 0
+                if bankBal < 1000 then
+                    if K.SetNoMoneyCooldown then K.SetNoMoneyCooldown("impound", 1000, 25) end
+                    return false, "no_money_impound"
+                end
+
+                if not impoundEmptyThisCall then
+                    local vehI, stI = trySpawnFromSource("impound")
+                    if vehI then
+                        K._spawnImpoundEmptyUntil = nil
+                        spawnedVeh = vehI
+                        return true, vehI
+                    elseif stI == "disabled" then
+                        return false, "disabled"
+                    elseif stI == "none" and readOk and not sawInteractable then
+                        K._spawnImpoundEmptyUntil = os.clock() + 12
+                    end
                 end
 
                 if readOk and not sawAnyCar then return false, "no_owned_cars" end
@@ -6652,7 +6676,7 @@ do
             end,
             verify = function(ok, res)
                 if ok and typeof(res) == "Instance" and res.Parent then return true end
-                if res == "no_owned_cars" then return false, "fatal" end
+                if res == "no_owned_cars" or res == "no_money_impound" or res == "no_interactable_cars" then return false, "fatal" end
                 return false, tostring(res)
             end,
         })
@@ -7168,6 +7192,9 @@ do
             return true
         end
 
+        local ownerAttr = veh:GetAttribute("SaimaiVehicleOwnerId")
+        if ownerAttr ~= nil and tonumber(ownerAttr) ~= LocalPlayer.UserId then return nil end
+
         local scriptsDeadline = os.clock() + 3.0
         while os.clock() < scriptsDeadline and veh and veh.Parent and not veh:FindFirstChild("Scripts") and K.state.enabled and K.running do
             task.wait(0.08)
@@ -7178,6 +7205,18 @@ do
         while os.clock() < ragWait and ch and ch.Parent and ch:GetAttribute("SaimaiRagdoll") == true and K.state.enabled and K.running do
             task.wait(0.05)
         end
+
+        if seat.Occupant ~= nil and seat.Occupant ~= hum then
+            local occWait = os.clock() + 0.35
+            while os.clock() < occWait and seat.Occupant ~= nil and seat.Occupant ~= hum and K.state.enabled and K.running do
+                task.wait(0.05)
+            end
+            if seat.Occupant ~= nil and seat.Occupant ~= hum then
+                return nil
+            end
+        end
+
+        pcall(function() RunService:UnbindFromRenderStep("SaimaiCarWalkDrive") end)
 
         if hum.SeatPart == seat then
             local settleWait = os.clock() + 2.0
@@ -7208,6 +7247,10 @@ do
                 hrp = ch and ch:FindFirstChild("HumanoidRootPart")
                 if not (ch and hum and hrp) then return nil end
                 if isTrulySeated(hum) and isVehicleControlsHealthy(veh, seat) then break end
+                if seat.Occupant ~= nil and seat.Occupant ~= hum then
+                    -- Another player is sitting in the driver seat; fail fast instead of looping 6 retries
+                    return nil
+                end
                 if hum.SeatPart ~= nil then K.CleanExitAndResetControls(veh, hum) end
 
                 local ragClear = os.clock() + 1.2
@@ -7591,14 +7634,30 @@ do
         groundRayParams.FilterType = Enum.RaycastFilterType.Exclude
         groundRayParams.RespectCanCollide = true
         groundRayParams.IgnoreWater = false
-        local function refreshRoadFilter()
+        local nextRoadFilterAt = 0
+        local function refreshRoadFilter(force)
+            local nowF = os.clock()
+            if not force and nowF < nextRoadFilterAt then return end
+            nextRoadFilterAt = nowF + 0.75
             local ex = {}
             if veh and veh.Parent then table.insert(ex, veh) end
             if LocalPlayer.Character then table.insert(ex, LocalPlayer.Character) end
+            for _, p in ipairs(Players:GetPlayers()) do
+                if p ~= LocalPlayer and p.Character then
+                    table.insert(ex, p.Character)
+                end
+            end
+            for _, child in ipairs(Workspace:GetChildren()) do
+                if child ~= veh and child:IsA("Model") then
+                    if string.sub(child.Name, -8) == "sVehicle" or child:GetAttribute("SaimaiPlayerVehicle") == true then
+                        table.insert(ex, child)
+                    end
+                end
+            end
             roadRayParams.FilterDescendantsInstances = ex
             groundRayParams.FilterDescendantsInstances = ex
         end
-        refreshRoadFilter()
+        refreshRoadFilter(true)
 
         local vehNoclip = createVehicleNoclipController(veh, seat)
         K.ReleaseVehicleNoclip()
@@ -7613,7 +7672,8 @@ do
         end
 
         local function raycastWall(origin, dirVec)
-            -- Cast only solid obstacles; parts already noclipped by vehNoclip must not hijack radar/reverse in tight lots
+            -- Cast only solid obstacles; parts already noclipped by vehNoclip or other players/vehicles must not hijack radar/reverse
+            refreshRoadFilter(false)
             return Workspace:Raycast(origin, dirVec, roadRayParams)
         end
 
@@ -7934,7 +7994,7 @@ do
                     local rClr = measureCorridor(seat.Position, -fInit.Unit, rInit.Unit, 10, 2.8)
                     if fClr < 6.5 or (shortTripDist <= 165 and initDot < -0.50 and rClr >= 6.0 and fClr < 11.0) then
                         executeCalculatedReverseTurn(initGoal)
-                        refreshRoadFilter()
+                        refreshRoadFilter(true)
                         buildRealtimeRoute(seat.Position, targetPos, false)
                         driveProgressPos = seat.Position
                         driveProgressAt = os.clock()
@@ -8496,12 +8556,21 @@ do
             end
 
             local veh = Workspace:FindFirstChild(vehName)
-            local forceRespawn = (K.fish.forceRespawnNext == true) or (travelAttempt > 1)
+            local forceRespawn = (K.fish.forceRespawnNext == true)
             K.fish.forceRespawnNext = false
 
             if veh and hrpNow and (hrpNow.Position - veh:GetPivot().Position).Magnitude > 320 then
                 -- Do not walk/warp to an abandoned car stranded mid-map; respawn at nearest Spawner/SafeZone
                 forceRespawn = true
+            end
+
+            if veh and not forceRespawn and not K.IsVehicleInWater(veh) then
+                local seatCheck = veh:FindFirstChildWhichIsA("VehicleSeat", true)
+                local chNow = LocalPlayer.Character
+                local humNow = chNow and chNow:FindFirstChildOfClass("Humanoid")
+                if seatCheck and seatCheck.Occupant and humNow and seatCheck.Occupant ~= humNow then
+                    forceRespawn = true
+                end
             end
 
             if forceRespawn then
@@ -8906,6 +8975,14 @@ do
             end
         end
 
+        local bankImp = K.GetBank and K.GetBank(true) or 0
+        if bankImp < 1000 then
+            K.state.lastCarKeySig = keySig
+            K.state.impoundCooldownUntil = os.clock() + 45
+            if K.SetNoMoneyCooldown then K.SetNoMoneyCooldown("impound", 1000, 45) end
+            return true
+        end
+
         K.state.phase = "PREP_CAR"
         K.state.travelInfo = "กำลังเดินทางไปตรวจสอบรถใน Impound (ไม่วาป)..."
 
@@ -9026,12 +9103,25 @@ do
                     local hum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
                     if hum and hum.SeatPart then K.CleanExitAndResetControls(Workspace:FindFirstChild(vehName), hum) end
                 end
-                if isLastImpound then
+                if isLastImpound or failedOrUnpullable then
+                    break
+                end
+                local bankRem = K.GetBank and K.GetBank(true) or 0
+                if bankRem < 1000 then
+                    failedOrUnpullable = true
                     break
                 end
                 if not walkAlongRoadNoWarp(impTarget, 7.5) then
                     moveNearTarget(impTarget, 7.5, { requireEnabled = true, arriveRadius = 7.5 })
                 end
+            else
+                failedOrUnpullable = true
+                local curV = Workspace:FindFirstChild(vehName)
+                local hum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+                if curV and hum and hum.SeatPart then
+                    K.CleanExitAndResetControls(curV, hum)
+                end
+                break
             end
         end
 
