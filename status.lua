@@ -32,8 +32,6 @@ local CONFIG_DEFAULTS = {
     Transfer_At = 25000,
     Transfer_Keep = 6000,
     Auto_Reward = true,
-    Auto_Claim_Starter_Cars = true,
-    Auto_Settings = true,
     Auto_Uncrouch = true,
     Auto_Carrot = true,
     Fpscap = 60,
@@ -805,302 +803,9 @@ do
     function K.StartStatusHUD()
 
 -- ============================================================================
--- 4B. Auto Settings (Min Scene Range, FOV 100, Graphics Ultra-Low) & Auto Uncrouch
+-- 4B. Auto Uncrouch
 -- ============================================================================
 do
-    local TARGET_SCENE_RANGE = 1
-    local TARGET_FOV = 100
-    local TARGET_GRAPHICS = "Ultra-Low"
-
-    local settingsBusy = false
-    local lastSettingsApplyAt = 0
-    local settingsHooked = false
-
-    local function fireGuiButton(btn)
-        if not (btn and typeof(btn) == "Instance") then return false end
-        if type(getconnections) == "function" then
-            local okList, conns = pcall(getconnections, btn.Activated)
-            if okList and type(conns) == "table" and #conns > 0 then
-                local firedAny = false
-                for _, conn in ipairs(conns) do
-                    if conn.Enabled ~= false then
-                        if type(conn.Function) == "function" then
-                            local okFn = pcall(conn.Function)
-                            if okFn then firedAny = true end
-                        elseif type(conn.Fire) == "function" then
-                            local okF = pcall(function() conn:Fire() end)
-                            if okF then firedAny = true end
-                        end
-                    end
-                end
-                if firedAny then return true end
-            end
-        end
-        if type(firesignal) == "function" then
-            local okSig = pcall(firesignal, btn.Activated)
-            if okSig then return true end
-        end
-        return false
-    end
-
-    local function ensureSettingsPagePopulated()
-        local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
-        local am = pg and pg:FindFirstChild("AllMenu")
-        if not am then return nil end
-
-        local pageSettings = am:FindFirstChild("Page_Settings", true)
-        if not pageSettings then return am end
-
-        local frameRoot = pageSettings:FindFirstChild("Frame")
-        local scroll = frameRoot and frameRoot:FindFirstChild("ScrollingFrame")
-        if scroll then
-            local hasScene = scroll:FindFirstChild("SceneDown", true) ~= nil
-            if not hasScene then
-                local navSettings = am:FindFirstChild("Nav_Settings", true)
-                local navHome = am:FindFirstChild("Nav_Home", true)
-                local wasPanelVisible = am:FindFirstChild("Panel") and am.Panel.Visible
-                if navSettings then fireGuiButton(navSettings) end
-                local displayTabBtn = nil
-                for _, d in ipairs(pageSettings:GetDescendants()) do
-                    if d:IsA("TextLabel") and d.Text == "การแสดงผล" and d.Parent and d.Parent:IsA("TextButton") then
-                        displayTabBtn = d.Parent
-                        break
-                    end
-                end
-                if displayTabBtn then
-                    fireGuiButton(displayTabBtn)
-                    RunService.Heartbeat:Wait()
-                end
-                if not wasPanelVisible and navHome then
-                    pcall(fireGuiButton, navHome)
-                end
-            end
-        end
-        return am
-    end
-
-    local function findSettingControlRow(scroll, titleText, descSubstr)
-        if not scroll then return nil end
-        for _, child in ipairs(scroll:GetDescendants()) do
-            if child:IsA("TextLabel") and (child.Text == titleText or (descSubstr and child.Text:find(descSubstr, 1, true))) then
-                local p = child.Parent
-                if p and p:IsA("GuiObject") then
-                    for _ = 1, 3 do
-                        if not p then break end
-                        local minusBtn, plusBtn, valLbl = nil, nil, nil
-                        for _, sub in ipairs(p:GetDescendants()) do
-                            if sub:IsA("TextButton") then
-                                if sub.Name == "SceneDown" or sub.Text == "−" or sub.Text == "-" then
-                                    minusBtn = sub
-                                elseif sub.Name == "SceneUp" or sub.Text == "+" then
-                                    plusBtn = sub
-                                end
-                            elseif sub:IsA("TextLabel") and (sub.Text == "ประหยัด" or sub.Text == "สมดุล" or sub.Text == "สูง" or sub.Text == "สูงสุด" or sub.Text:match("^%d+°$")) then
-                                valLbl = sub
-                            end
-                        end
-                        if minusBtn and plusBtn then
-                            return p, minusBtn, plusBtn, valLbl
-                        end
-                        p = p.Parent
-                    end
-                end
-            end
-        end
-        return nil
-    end
-
-    function K.ApplyAutoSettings(forceServerSync)
-        if not K.running or K.panicTriggered then return false, "stopped" end
-        local cfg = getCfg()
-        if cfg.Auto_Settings == false then return false, "disabled" end
-        if settingsBusy then return false, "busy" end
-
-        settingsBusy = true
-        lastSettingsApplyAt = os.clock()
-
-        local okAll, resultTbl = pcall(function()
-            local rainbowRemotes = ReplicatedStorage:FindFirstChild("RainbowRemotes")
-            local loadSettings = rainbowRemotes and rainbowRemotes:FindFirstChild("LoadSettings")
-            local saveSettings = rainbowRemotes and rainbowRemotes:FindFirstChild("SaveSettings")
-            local graphicsPref = rainbowRemotes and rainbowRemotes:FindFirstChild("GraphicsPreference")
-            local saimaiUI = ReplicatedStorage:FindFirstChild("SaimaiUI")
-            local menuAction = saimaiUI and saimaiUI:FindFirstChild("MenuAction")
-
-            local am = ensureSettingsPagePopulated()
-            local pageSettings = am and am:FindFirstChild("Page_Settings", true)
-            local frameRoot = pageSettings and pageSettings:FindFirstChild("Frame")
-            local scroll = frameRoot and frameRoot:FindFirstChild("ScrollingFrame")
-
-            -- 1) Graphics Quality -> Ultra-Low
-            local needGfx = (LocalPlayer:GetAttribute("SaimaiGraphicsTier") ~= TARGET_GRAPHICS)
-                or (LocalPlayer:GetAttribute("Setting_graphicsMode") ~= TARGET_GRAPHICS)
-            if needGfx or forceServerSync then
-                local gq = frameRoot and frameRoot:FindFirstChild("GraphicsQuality")
-                local ultraBtn = gq and gq:FindFirstChild("Frame") and gq.Frame:FindFirstChild(TARGET_GRAPHICS)
-                if ultraBtn and ultraBtn:IsA("TextButton") then
-                    fireGuiButton(ultraBtn)
-                end
-                if LocalPlayer:GetAttribute("SaimaiGraphicsTier") ~= TARGET_GRAPHICS or LocalPlayer:GetAttribute("Setting_graphicsMode") ~= TARGET_GRAPHICS then
-                    pcall(function() LocalPlayer:SetAttribute("SaimaiJoinGraphicsChoice", TARGET_GRAPHICS) end)
-                end
-                RunService.Heartbeat:Wait()
-                if LocalPlayer:GetAttribute("SaimaiGraphicsTier") ~= TARGET_GRAPHICS or LocalPlayer:GetAttribute("Setting_graphicsMode") ~= TARGET_GRAPHICS then
-                    pcall(function()
-                        LocalPlayer:SetAttribute("Setting_graphicsMode", TARGET_GRAPHICS)
-                        LocalPlayer:SetAttribute("SaimaiGraphicsTier", TARGET_GRAPHICS)
-                        LocalPlayer:SetAttribute("SaimaiFastMode", true)
-                    end)
-                end
-                if graphicsPref and graphicsPref:IsA("RemoteEvent") then
-                    local isMobile = LocalPlayer:GetAttribute("SaimaiMobileMemory") == true
-                    pcall(function()
-                        graphicsPref:FireServer(isMobile and ("Mobile/" .. TARGET_GRAPHICS) or TARGET_GRAPHICS)
-                    end)
-                end
-            end
-
-            -- 2) Scene Load Distance -> Lowest (1 = "ประหยัด")
-            local sceneVal = tonumber(LocalPlayer:GetAttribute("Setting_sceneRange"))
-            if sceneVal ~= TARGET_SCENE_RANGE or forceServerSync then
-                if scroll then
-                    local _, sceneDown, _, sceneLbl = findSettingControlRow(scroll, "ระยะโหลดฉาก", "1 ประหยัด")
-                    if sceneDown then
-                        for _ = 1, 4 do
-                            local curAttr = tonumber(LocalPlayer:GetAttribute("Setting_sceneRange"))
-                            local curTxt = sceneLbl and sceneLbl.Text or ""
-                            if curAttr == TARGET_SCENE_RANGE and curTxt == "ประหยัด" then
-                                break
-                            end
-                            fireGuiButton(sceneDown)
-                            RunService.Heartbeat:Wait()
-                        end
-                    end
-                end
-                pcall(function() LocalPlayer:SetAttribute("Setting_sceneRange", TARGET_SCENE_RANGE) end)
-                if menuAction and menuAction:IsA("BindableEvent") then
-                    pcall(function() menuAction:Fire("Setting", { id = "sceneRange", value = TARGET_SCENE_RANGE }) end)
-                end
-            end
-
-            -- 3) Camera FOV -> 100
-            local cam = Workspace.CurrentCamera
-            local fovAttr = tonumber(LocalPlayer:GetAttribute("Setting_fov"))
-            local camAttr = tonumber(LocalPlayer:GetAttribute("SaimaiCameraFov"))
-            if fovAttr ~= TARGET_FOV or camAttr ~= TARGET_FOV or (cam and math.abs(cam.FieldOfView - TARGET_FOV) > 0.25) or forceServerSync then
-                if scroll then
-                    local _, _, fovPlus, fovLbl = findSettingControlRow(scroll, "มุมมองกล้อง", "FOV 45")
-                    if fovPlus then
-                        for _ = 1, 14 do
-                            local curAttr = tonumber(LocalPlayer:GetAttribute("Setting_fov"))
-                            local curTxt = fovLbl and fovLbl.Text or ""
-                            if curAttr == TARGET_FOV and curTxt == "100°" then
-                                break
-                            end
-                            fireGuiButton(fovPlus)
-                            RunService.Heartbeat:Wait()
-                        end
-                    end
-                end
-                pcall(function()
-                    LocalPlayer:SetAttribute("Setting_fov", TARGET_FOV)
-                    LocalPlayer:SetAttribute("SaimaiCameraFov", TARGET_FOV)
-                end)
-                if menuAction and menuAction:IsA("BindableEvent") then
-                    pcall(function() menuAction:Fire("Setting", { id = "fov", value = TARGET_FOV }) end)
-                end
-                if Workspace.CurrentCamera then
-                    pcall(function() Workspace.CurrentCamera.FieldOfView = TARGET_FOV end)
-                end
-            end
-
-            -- 4) Guarantee server SaveSettings persistence (AllMenu debounces 1s and mobile-mem skips sceneRange)
-            local serverState = nil
-            if loadSettings and loadSettings:IsA("RemoteFunction") then
-                local okL, resL = safeInvoke(loadSettings, 5)
-                if okL and type(resL) == "table" then
-                    serverState = resL
-                end
-            end
-            if saveSettings and saveSettings:IsA("RemoteEvent") then
-                if not serverState or tonumber(serverState.fov) ~= TARGET_FOV or tonumber(serverState.sceneRange) ~= TARGET_SCENE_RANGE then
-                    local payload = serverState and table.clone(serverState) or {}
-                    payload.fov = TARGET_FOV
-                    payload.sceneRange = TARGET_SCENE_RANGE
-                    pcall(function() saveSettings:FireServer(payload) end)
-                    task.wait(0.25)
-                    if loadSettings and loadSettings:IsA("RemoteFunction") then
-                        local okL2, resL2 = safeInvoke(loadSettings, 5)
-                        if okL2 and type(resL2) == "table" then
-                            serverState = resL2
-                        end
-                    end
-                end
-            end
-
-            return {
-                sceneRange = tonumber(LocalPlayer:GetAttribute("Setting_sceneRange")),
-                fov = tonumber(LocalPlayer:GetAttribute("Setting_fov")),
-                cameraFovAttr = tonumber(LocalPlayer:GetAttribute("SaimaiCameraFov")),
-                cameraFov = Workspace.CurrentCamera and Workspace.CurrentCamera.FieldOfView or nil,
-                graphicsMode = LocalPlayer:GetAttribute("Setting_graphicsMode"),
-                graphicsTier = LocalPlayer:GetAttribute("SaimaiGraphicsTier"),
-                serverFov = serverState and serverState.fov or nil,
-                serverSceneRange = serverState and serverState.sceneRange or nil,
-            }
-        end)
-
-        settingsBusy = false
-        if not okAll then
-            return false, tostring(resultTbl)
-        end
-        return true, resultTbl
-    end
-
-    function K.StartAutoSettings()
-        if not settingsHooked then
-            settingsHooked = true
-            local driftScheduled = false
-            local function onDrift()
-                if not K.running or K.panicTriggered or settingsBusy then return end
-                local cfg = getCfg()
-                if cfg.Auto_Settings == false then return end
-                local drifted = (tonumber(LocalPlayer:GetAttribute("Setting_sceneRange")) ~= TARGET_SCENE_RANGE)
-                    or (tonumber(LocalPlayer:GetAttribute("Setting_fov")) ~= TARGET_FOV)
-                    or (tonumber(LocalPlayer:GetAttribute("SaimaiCameraFov")) ~= TARGET_FOV)
-                    or (LocalPlayer:GetAttribute("SaimaiGraphicsTier") ~= TARGET_GRAPHICS)
-                    or (LocalPlayer:GetAttribute("Setting_graphicsMode") ~= TARGET_GRAPHICS)
-                    or (Workspace.CurrentCamera and math.abs(Workspace.CurrentCamera.FieldOfView - TARGET_FOV) > 0.25)
-                if not drifted or driftScheduled then return end
-                driftScheduled = true
-                task.delay(0.35, function()
-                    driftScheduled = false
-                    if not K.running or K.panicTriggered or settingsBusy then return end
-                    if (os.clock() - lastSettingsApplyAt) < 1.2 then
-                        task.wait(1.2 - (os.clock() - lastSettingsApplyAt))
-                    end
-                    if K.running and not K.panicTriggered then
-                        pcall(K.ApplyAutoSettings, false)
-                    end
-                end)
-            end
-
-            addConn(LocalPlayer:GetAttributeChangedSignal("Setting_sceneRange"):Connect(onDrift))
-            addConn(LocalPlayer:GetAttributeChangedSignal("Setting_fov"):Connect(onDrift))
-            addConn(LocalPlayer:GetAttributeChangedSignal("SaimaiCameraFov"):Connect(onDrift))
-            addConn(LocalPlayer:GetAttributeChangedSignal("Setting_graphicsMode"):Connect(onDrift))
-            addConn(LocalPlayer:GetAttributeChangedSignal("SaimaiGraphicsTier"):Connect(onDrift))
-            addConn(Workspace:GetPropertyChangedSignal("CurrentCamera"):Connect(onDrift))
-        end
-
-        task.spawn(function()
-            task.wait(0.2)
-            if K.running and not K.panicTriggered then
-                pcall(K.ApplyAutoSettings, false)
-            end
-        end)
-    end
-
     -- Auto Uncrouch
     local uncrouchHooked = false
     local lastUncrouchAt = 0
@@ -1203,7 +908,6 @@ do
     end
 end
 
-K.StartAutoSettings()
 K.StartAutoUncrouch()
         local TweenService = game:GetService("TweenService")
         local parentGui = nil
@@ -1578,302 +1282,9 @@ end
 K.StartStatusHUD()
 
 -- ============================================================================
--- 4B. Auto Settings (Min Scene Range, FOV 100, Graphics Ultra-Low) & Auto Uncrouch
+-- 4B. Auto Uncrouch
 -- ============================================================================
 do
-    local TARGET_SCENE_RANGE = 1
-    local TARGET_FOV = 100
-    local TARGET_GRAPHICS = "Ultra-Low"
-
-    local settingsBusy = false
-    local lastSettingsApplyAt = 0
-    local settingsHooked = false
-
-    local function fireGuiButton(btn)
-        if not (btn and typeof(btn) == "Instance") then return false end
-        if type(getconnections) == "function" then
-            local okList, conns = pcall(getconnections, btn.Activated)
-            if okList and type(conns) == "table" and #conns > 0 then
-                local firedAny = false
-                for _, conn in ipairs(conns) do
-                    if conn.Enabled ~= false then
-                        if type(conn.Function) == "function" then
-                            local okFn = pcall(conn.Function)
-                            if okFn then firedAny = true end
-                        elseif type(conn.Fire) == "function" then
-                            local okF = pcall(function() conn:Fire() end)
-                            if okF then firedAny = true end
-                        end
-                    end
-                end
-                if firedAny then return true end
-            end
-        end
-        if type(firesignal) == "function" then
-            local okSig = pcall(firesignal, btn.Activated)
-            if okSig then return true end
-        end
-        return false
-    end
-
-    local function ensureSettingsPagePopulated()
-        local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
-        local am = pg and pg:FindFirstChild("AllMenu")
-        if not am then return nil end
-
-        local pageSettings = am:FindFirstChild("Page_Settings", true)
-        if not pageSettings then return am end
-
-        local frameRoot = pageSettings:FindFirstChild("Frame")
-        local scroll = frameRoot and frameRoot:FindFirstChild("ScrollingFrame")
-        if scroll then
-            local hasScene = scroll:FindFirstChild("SceneDown", true) ~= nil
-            if not hasScene then
-                local navSettings = am:FindFirstChild("Nav_Settings", true)
-                local navHome = am:FindFirstChild("Nav_Home", true)
-                local wasPanelVisible = am:FindFirstChild("Panel") and am.Panel.Visible
-                if navSettings then fireGuiButton(navSettings) end
-                local displayTabBtn = nil
-                for _, d in ipairs(pageSettings:GetDescendants()) do
-                    if d:IsA("TextLabel") and d.Text == "การแสดงผล" and d.Parent and d.Parent:IsA("TextButton") then
-                        displayTabBtn = d.Parent
-                        break
-                    end
-                end
-                if displayTabBtn then
-                    fireGuiButton(displayTabBtn)
-                    RunService.Heartbeat:Wait()
-                end
-                if not wasPanelVisible and navHome then
-                    pcall(fireGuiButton, navHome)
-                end
-            end
-        end
-        return am
-    end
-
-    local function findSettingControlRow(scroll, titleText, descSubstr)
-        if not scroll then return nil end
-        for _, child in ipairs(scroll:GetDescendants()) do
-            if child:IsA("TextLabel") and (child.Text == titleText or (descSubstr and child.Text:find(descSubstr, 1, true))) then
-                local p = child.Parent
-                if p and p:IsA("GuiObject") then
-                    for _ = 1, 3 do
-                        if not p then break end
-                        local minusBtn, plusBtn, valLbl = nil, nil, nil
-                        for _, sub in ipairs(p:GetDescendants()) do
-                            if sub:IsA("TextButton") then
-                                if sub.Name == "SceneDown" or sub.Text == "−" or sub.Text == "-" then
-                                    minusBtn = sub
-                                elseif sub.Name == "SceneUp" or sub.Text == "+" then
-                                    plusBtn = sub
-                                end
-                            elseif sub:IsA("TextLabel") and (sub.Text == "ประหยัด" or sub.Text == "สมดุล" or sub.Text == "สูง" or sub.Text == "สูงสุด" or sub.Text:match("^%d+°$")) then
-                                valLbl = sub
-                            end
-                        end
-                        if minusBtn and plusBtn then
-                            return p, minusBtn, plusBtn, valLbl
-                        end
-                        p = p.Parent
-                    end
-                end
-            end
-        end
-        return nil
-    end
-
-    function K.ApplyAutoSettings(forceServerSync)
-        if not K.running or K.panicTriggered then return false, "stopped" end
-        local cfg = getCfg()
-        if cfg.Auto_Settings == false then return false, "disabled" end
-        if settingsBusy then return false, "busy" end
-
-        settingsBusy = true
-        lastSettingsApplyAt = os.clock()
-
-        local okAll, resultTbl = pcall(function()
-            local rainbowRemotes = ReplicatedStorage:FindFirstChild("RainbowRemotes")
-            local loadSettings = rainbowRemotes and rainbowRemotes:FindFirstChild("LoadSettings")
-            local saveSettings = rainbowRemotes and rainbowRemotes:FindFirstChild("SaveSettings")
-            local graphicsPref = rainbowRemotes and rainbowRemotes:FindFirstChild("GraphicsPreference")
-            local saimaiUI = ReplicatedStorage:FindFirstChild("SaimaiUI")
-            local menuAction = saimaiUI and saimaiUI:FindFirstChild("MenuAction")
-
-            local am = ensureSettingsPagePopulated()
-            local pageSettings = am and am:FindFirstChild("Page_Settings", true)
-            local frameRoot = pageSettings and pageSettings:FindFirstChild("Frame")
-            local scroll = frameRoot and frameRoot:FindFirstChild("ScrollingFrame")
-
-            -- 1) Graphics Quality -> Ultra-Low
-            local needGfx = (LocalPlayer:GetAttribute("SaimaiGraphicsTier") ~= TARGET_GRAPHICS)
-                or (LocalPlayer:GetAttribute("Setting_graphicsMode") ~= TARGET_GRAPHICS)
-            if needGfx or forceServerSync then
-                local gq = frameRoot and frameRoot:FindFirstChild("GraphicsQuality")
-                local ultraBtn = gq and gq:FindFirstChild("Frame") and gq.Frame:FindFirstChild(TARGET_GRAPHICS)
-                if ultraBtn and ultraBtn:IsA("TextButton") then
-                    fireGuiButton(ultraBtn)
-                end
-                if LocalPlayer:GetAttribute("SaimaiGraphicsTier") ~= TARGET_GRAPHICS or LocalPlayer:GetAttribute("Setting_graphicsMode") ~= TARGET_GRAPHICS then
-                    pcall(function() LocalPlayer:SetAttribute("SaimaiJoinGraphicsChoice", TARGET_GRAPHICS) end)
-                end
-                RunService.Heartbeat:Wait()
-                if LocalPlayer:GetAttribute("SaimaiGraphicsTier") ~= TARGET_GRAPHICS or LocalPlayer:GetAttribute("Setting_graphicsMode") ~= TARGET_GRAPHICS then
-                    pcall(function()
-                        LocalPlayer:SetAttribute("Setting_graphicsMode", TARGET_GRAPHICS)
-                        LocalPlayer:SetAttribute("SaimaiGraphicsTier", TARGET_GRAPHICS)
-                        LocalPlayer:SetAttribute("SaimaiFastMode", true)
-                    end)
-                end
-                if graphicsPref and graphicsPref:IsA("RemoteEvent") then
-                    local isMobile = LocalPlayer:GetAttribute("SaimaiMobileMemory") == true
-                    pcall(function()
-                        graphicsPref:FireServer(isMobile and ("Mobile/" .. TARGET_GRAPHICS) or TARGET_GRAPHICS)
-                    end)
-                end
-            end
-
-            -- 2) Scene Load Distance -> Lowest (1 = "ประหยัด")
-            local sceneVal = tonumber(LocalPlayer:GetAttribute("Setting_sceneRange"))
-            if sceneVal ~= TARGET_SCENE_RANGE or forceServerSync then
-                if scroll then
-                    local _, sceneDown, _, sceneLbl = findSettingControlRow(scroll, "ระยะโหลดฉาก", "1 ประหยัด")
-                    if sceneDown then
-                        for _ = 1, 4 do
-                            local curAttr = tonumber(LocalPlayer:GetAttribute("Setting_sceneRange"))
-                            local curTxt = sceneLbl and sceneLbl.Text or ""
-                            if curAttr == TARGET_SCENE_RANGE and curTxt == "ประหยัด" then
-                                break
-                            end
-                            fireGuiButton(sceneDown)
-                            RunService.Heartbeat:Wait()
-                        end
-                    end
-                end
-                pcall(function() LocalPlayer:SetAttribute("Setting_sceneRange", TARGET_SCENE_RANGE) end)
-                if menuAction and menuAction:IsA("BindableEvent") then
-                    pcall(function() menuAction:Fire("Setting", { id = "sceneRange", value = TARGET_SCENE_RANGE }) end)
-                end
-            end
-
-            -- 3) Camera FOV -> 100
-            local cam = Workspace.CurrentCamera
-            local fovAttr = tonumber(LocalPlayer:GetAttribute("Setting_fov"))
-            local camAttr = tonumber(LocalPlayer:GetAttribute("SaimaiCameraFov"))
-            if fovAttr ~= TARGET_FOV or camAttr ~= TARGET_FOV or (cam and math.abs(cam.FieldOfView - TARGET_FOV) > 0.25) or forceServerSync then
-                if scroll then
-                    local _, _, fovPlus, fovLbl = findSettingControlRow(scroll, "มุมมองกล้อง", "FOV 45")
-                    if fovPlus then
-                        for _ = 1, 14 do
-                            local curAttr = tonumber(LocalPlayer:GetAttribute("Setting_fov"))
-                            local curTxt = fovLbl and fovLbl.Text or ""
-                            if curAttr == TARGET_FOV and curTxt == "100°" then
-                                break
-                            end
-                            fireGuiButton(fovPlus)
-                            RunService.Heartbeat:Wait()
-                        end
-                    end
-                end
-                pcall(function()
-                    LocalPlayer:SetAttribute("Setting_fov", TARGET_FOV)
-                    LocalPlayer:SetAttribute("SaimaiCameraFov", TARGET_FOV)
-                end)
-                if menuAction and menuAction:IsA("BindableEvent") then
-                    pcall(function() menuAction:Fire("Setting", { id = "fov", value = TARGET_FOV }) end)
-                end
-                if Workspace.CurrentCamera then
-                    pcall(function() Workspace.CurrentCamera.FieldOfView = TARGET_FOV end)
-                end
-            end
-
-            -- 4) Guarantee server SaveSettings persistence (AllMenu debounces 1s and mobile-mem skips sceneRange)
-            local serverState = nil
-            if loadSettings and loadSettings:IsA("RemoteFunction") then
-                local okL, resL = safeInvoke(loadSettings, 5)
-                if okL and type(resL) == "table" then
-                    serverState = resL
-                end
-            end
-            if saveSettings and saveSettings:IsA("RemoteEvent") then
-                if not serverState or tonumber(serverState.fov) ~= TARGET_FOV or tonumber(serverState.sceneRange) ~= TARGET_SCENE_RANGE then
-                    local payload = serverState and table.clone(serverState) or {}
-                    payload.fov = TARGET_FOV
-                    payload.sceneRange = TARGET_SCENE_RANGE
-                    pcall(function() saveSettings:FireServer(payload) end)
-                    task.wait(0.25)
-                    if loadSettings and loadSettings:IsA("RemoteFunction") then
-                        local okL2, resL2 = safeInvoke(loadSettings, 5)
-                        if okL2 and type(resL2) == "table" then
-                            serverState = resL2
-                        end
-                    end
-                end
-            end
-
-            return {
-                sceneRange = tonumber(LocalPlayer:GetAttribute("Setting_sceneRange")),
-                fov = tonumber(LocalPlayer:GetAttribute("Setting_fov")),
-                cameraFovAttr = tonumber(LocalPlayer:GetAttribute("SaimaiCameraFov")),
-                cameraFov = Workspace.CurrentCamera and Workspace.CurrentCamera.FieldOfView or nil,
-                graphicsMode = LocalPlayer:GetAttribute("Setting_graphicsMode"),
-                graphicsTier = LocalPlayer:GetAttribute("SaimaiGraphicsTier"),
-                serverFov = serverState and serverState.fov or nil,
-                serverSceneRange = serverState and serverState.sceneRange or nil,
-            }
-        end)
-
-        settingsBusy = false
-        if not okAll then
-            return false, tostring(resultTbl)
-        end
-        return true, resultTbl
-    end
-
-    function K.StartAutoSettings()
-        if not settingsHooked then
-            settingsHooked = true
-            local driftScheduled = false
-            local function onDrift()
-                if not K.running or K.panicTriggered or settingsBusy then return end
-                local cfg = getCfg()
-                if cfg.Auto_Settings == false then return end
-                local drifted = (tonumber(LocalPlayer:GetAttribute("Setting_sceneRange")) ~= TARGET_SCENE_RANGE)
-                    or (tonumber(LocalPlayer:GetAttribute("Setting_fov")) ~= TARGET_FOV)
-                    or (tonumber(LocalPlayer:GetAttribute("SaimaiCameraFov")) ~= TARGET_FOV)
-                    or (LocalPlayer:GetAttribute("SaimaiGraphicsTier") ~= TARGET_GRAPHICS)
-                    or (LocalPlayer:GetAttribute("Setting_graphicsMode") ~= TARGET_GRAPHICS)
-                    or (Workspace.CurrentCamera and math.abs(Workspace.CurrentCamera.FieldOfView - TARGET_FOV) > 0.25)
-                if not drifted or driftScheduled then return end
-                driftScheduled = true
-                task.delay(0.35, function()
-                    driftScheduled = false
-                    if not K.running or K.panicTriggered or settingsBusy then return end
-                    if (os.clock() - lastSettingsApplyAt) < 1.2 then
-                        task.wait(1.2 - (os.clock() - lastSettingsApplyAt))
-                    end
-                    if K.running and not K.panicTriggered then
-                        pcall(K.ApplyAutoSettings, false)
-                    end
-                end)
-            end
-
-            addConn(LocalPlayer:GetAttributeChangedSignal("Setting_sceneRange"):Connect(onDrift))
-            addConn(LocalPlayer:GetAttributeChangedSignal("Setting_fov"):Connect(onDrift))
-            addConn(LocalPlayer:GetAttributeChangedSignal("SaimaiCameraFov"):Connect(onDrift))
-            addConn(LocalPlayer:GetAttributeChangedSignal("Setting_graphicsMode"):Connect(onDrift))
-            addConn(LocalPlayer:GetAttributeChangedSignal("SaimaiGraphicsTier"):Connect(onDrift))
-            addConn(Workspace:GetPropertyChangedSignal("CurrentCamera"):Connect(onDrift))
-        end
-
-        task.spawn(function()
-            task.wait(0.2)
-            if K.running and not K.panicTriggered then
-                pcall(K.ApplyAutoSettings, false)
-            end
-        end)
-    end
-
     -- Auto Uncrouch
     local uncrouchHooked = false
     local lastUncrouchAt = 0
@@ -1976,7 +1387,6 @@ do
     end
 end
 
-K.StartAutoSettings()
 K.StartAutoUncrouch()
 
 -- ============================================================================
@@ -2143,6 +1553,13 @@ function K.GetLimit(id)
     end
     if RPItems and RPItems.CarryLimits and RPItems.CarryLimits[id] then
         return tonumber(RPItems.CarryLimits[id]) or 50
+    end
+    if VendingConfig and type(VendingConfig.Items) == "table" then
+        for _, vItem in ipairs(VendingConfig.Items) do
+            if vItem.id == id and tonumber(vItem.max) then
+                return tonumber(vItem.max)
+            end
+        end
     end
     return (RPItems and tonumber(RPItems.OreLimit)) or 50
 end
@@ -2325,13 +1742,42 @@ function K.WaitReady(timeoutSec, allowVehicle, requireEnabled)
     return K.IsReady(allowVehicle)
 end
 
+function K.JitterWait(minSec, maxSec, reqEnabled)
+    local lo = tonumber(minSec) or 1.0
+    local hi = tonumber(maxSec) or 1.5
+    if hi < lo then lo, hi = hi, lo end
+    local dur = lo + math.random() * (hi - lo)
+    local deadline = os.clock() + dur
+    while K.running and not K.panicTriggered and os.clock() < deadline do
+        if reqEnabled and not K.state.enabled then return false end
+        local rem = deadline - os.clock()
+        task.wait(math.min(0.15, math.max(0.01, rem)))
+    end
+    return K.running and not K.panicTriggered
+end
+
+function K.IsOtherPlayerNearby(pos, radius)
+    if typeof(pos) ~= "Vector3" then return false end
+    local r = tonumber(radius) or 45
+    for _, pl in ipairs(Players:GetPlayers()) do
+        if pl ~= LocalPlayer then
+            local ch = pl.Character
+            local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
+            if hrp and (hrp.Position - pos).Magnitude <= r then
+                return true, pl
+            end
+        end
+    end
+    return false
+end
+
 function K.RetryUntil(opts)
     local interval = math.max(0.05, tonumber(opts.interval) or 0.6)
     local reqEnabled = (opts.requireEnabled ~= false)
     local reqAlive = (opts.requireAlive ~= false)
     local maxAttempts = opts.untilGoal and nil or tonumber(opts.maxAttempts)
     local maxInterval = tonumber(opts.maxInterval) or math.max(interval * 2.5, 1.5)
-    local progressive = (opts.progressive ~= false)
+    local progressive = (opts.progressive == true)
     local escalateEvery = math.max(1, math.floor(tonumber(opts.escalateEvery) or 3))
     local verifyGoalFn = type(opts.verifyGoal) == "function" and opts.verifyGoal or nil
     local verifyFn = type(opts.verify) == "function" and opts.verify or verifyGoalFn
@@ -2410,12 +1856,12 @@ function K.RetryUntil(opts)
             K.state.lastError = tostring(reason or ((opts.name or "action") .. " retry #" .. tostring(attempt)))
         end
 
-        local waitSec = interval
+        local waitSec = (opts.useJitter == false) and interval or (1.0 + math.random() * 0.5)
         if progressive and attempt >= 2 then
             waitSec = math.min(maxInterval, interval * math.min(2.5, 1 + (attempt - 1) * 0.25))
         end
         if isRateLimited then
-            waitSec = math.max(waitSec, rateLimitWait)
+            waitSec = math.max(waitSec, rateLimitWait, 1.0 + math.random() * 0.5)
         end
         if not sleepCancelable(waitSec, reqEnabled) then
             return false, "disabled"
@@ -3146,11 +2592,14 @@ do
             end
             if hum.SeatPart ~= nil then
                 hum.Sit = false
-                local fbEnd = os.clock() + 0.2
+                local fbEnd = os.clock() + 0.3
                 while os.clock() < fbEnd and hum.SeatPart ~= nil do
                     task.wait(0.03)
                 end
             end
+            K.ZeroVelocity(ch, hrp)
+            pcall(function() hum:Move(Vector3.zero, false) end)
+            task.wait(0.08)
         end
 
         local goalPos = (typeof(opts.targetCFrame) == "CFrame") and opts.targetCFrame.Position or targetPos
@@ -3375,9 +2824,15 @@ do
                 local stepConn = nil
                 local ok, err = pcall(function()
                     if not opts.exactPos then
-                        local streamDeadline = os.clock() + 0.80
+                        local streamDeadline = os.clock() + 2.40
+                        local lastStreamReqAt = 0
                         local gHit = raycastGround(ch, goalPos)
                         while not gHit and os.clock() < streamDeadline do
+                            if opts.requireEnabled and not K.state.enabled then break end
+                            if (os.clock() - lastStreamReqAt) >= 0.6 then
+                                lastStreamReqAt = os.clock()
+                                pcall(function() LocalPlayer:RequestStreamAroundAsync(goalPos, 3) end)
+                            end
                             ch:PivotTo(CFrame.new(goalPos + Vector3.new(0, 3, 0)))
                             K.ZeroVelocity(ch, hrp)
                             RunService.Heartbeat:Wait()
@@ -3467,11 +2922,17 @@ do
                     end
                     K.FastRecoveryApply()
 
-                    if not opts.fastExit then
-                        local verifyEnd = os.clock() + 0.18
-                        while K.running and not K.panicTriggered and ch.Parent and hrp.Parent and hum.Health > 0 and os.clock() < verifyEnd do
-                            if opts.requireEnabled and not K.state.enabled then break end
-                            RunService.Heartbeat:Wait()
+                    local verifyDur = opts.fastExit and 0.12 or 0.28
+                    local verifyEnd = os.clock() + verifyDur
+                    while K.running and not K.panicTriggered and ch.Parent and hrp.Parent and hum.Health > 0 and os.clock() < verifyEnd do
+                        if opts.requireEnabled and not K.state.enabled then break end
+                        RunService.Heartbeat:Wait()
+                    end
+                    if not opts.exactPos and ch.Parent and hrp.Parent and hum.Health > 0 then
+                        local postGround = findSafeGroundPos(ch, hrp.Position)
+                        if hrp.Position.Y < (postGround.Y - 3.5) then
+                            ch:PivotTo(makeTargetCFrame(postGround, opts, hrp.CFrame))
+                            K.ZeroVelocity(ch, hrp)
                         end
                     end
                 end)
@@ -3501,6 +2962,9 @@ do
                     K.state.isGliding = false
                     K.state.travelInfo = ""
                     return false, tostring(err)
+                end
+                if tpAttempt < maxAttempts then
+                    task.wait(0.35 + math.random() * 0.30)
                 end
             end
         end
@@ -3843,7 +3307,7 @@ do
                     st = resSt
                     break
                 end
-                task.wait(1.0)
+                K.JitterWait(1.0, 1.5, false)
             end
             if not st then
                 rewardRetryPending = true
@@ -3855,14 +3319,14 @@ do
                 attemptedAny = true
                 for _ = 1, 3 do
                     if not K.running or K.panicTriggered then break end
-                    task.wait(0.4)
+                    K.JitterWait(1.0, 1.5, false)
                     local okD, resD = safeInvoke(RPEconomyRequest, 6, "claimDaily")
                     if okD and type(resD) == "table" and resD.ok == true then
                         claimedAny = true
                         K.Notify("Auto Reward", tostring(resD.msg or "รับรางวัล Daily Login สำเร็จ!"))
                         break
                     end
-                    task.wait(0.4)
+                    K.JitterWait(1.0, 1.5, false)
                 end
             end
 
@@ -3881,7 +3345,7 @@ do
                     attemptedAny = true
                     for _ = 1, 3 do
                         if not K.running or K.panicTriggered then break end
-                        task.wait(0.4)
+                        K.JitterWait(1.0, 1.5, false)
                         local okO, resO = safeInvoke(RPEconomyRequest, 6, "claimOnline", i)
                         if okO and type(resO) == "table" and resO.ok == true then
                             onlineMask = bit32.bor(onlineMask, bit)
@@ -3889,7 +3353,7 @@ do
                             K.Notify("Auto Reward", tostring(resO.msg or ("รับรางวัลออนไลน์ขั้นที่ " .. tostring(i) .. " สำเร็จ!")))
                             break
                         end
-                        task.wait(0.4)
+                        K.JitterWait(1.0, 1.5, false)
                     end
                 end
             end
@@ -4097,7 +3561,7 @@ do
                 return false, "insufficient_keep"
             end
 
-            task.wait(0.25)
+            K.JitterWait(1.0, 1.5, false)
             local liveCfg = getTransferConfig()
             if not (K.running and not K.panicTriggered and liveCfg and liveCfg.acct == tCfg.acct) then
                 return false, "disabled"
@@ -4290,13 +3754,13 @@ do
                 hum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
                 distToPP = hrp and (hrp.Position - exactPPPos).Magnitude or distToPP
             end
-            if distToPP > 8.2 and hum and exactPos then
-                local walkDeadline = os.clock() + 1.5
+            if distToPP > 6.5 and hum and exactPos then
+                local walkDeadline = os.clock() + 1.8
                 while os.clock() < walkDeadline and K.state.enabled and K.running do
                     hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
-                    if not hrp or (hrp.Position - exactPPPos).Magnitude <= 7.8 then break end
+                    if not hrp or (hrp.Position - exactPPPos).Magnitude <= 5.8 then break end
                     hum:MoveTo(exactPos)
-                    task.wait(0.1)
+                    task.wait(0.08)
                 end
                 if hum then hum:Move(Vector3.zero) end
             end
@@ -5100,6 +4564,7 @@ do
             if hum:GetState() == Enum.HumanoidStateType.Swimming then return end
             if isUnderOverhead(curPos) then return end
             if K.FindVehicleAboveOrBlocking and K.FindVehicleAboveOrBlocking(curPos, 2.5) then return end
+            if K.IsOtherPlayerNearby and K.IsOtherPlayerNearby(curPos, 45) then return end
 
             local minSlideDist = isFishingWalk and 22.0 or 14.5
             local stam = tonumber(LocalPlayer:GetAttribute("Stamina")) or 100
@@ -5532,48 +4997,43 @@ do
                 if oscillatingInPlace or not stuckSince then
                     stuckSince = oscillatingInPlace and (nowStuckCheck - 0.75) or nowStuckCheck
                 end
-                if (nowStuckCheck - stuckSince) > 0.70 then
+                if (nowStuckCheck - stuckSince) >= 2.6 then
+                    -- Stop pushing into wall immediately (0.45 - 0.85s natural pause)
+                    activeMoveDir = Vector3.zero
+                    smoothDir = Vector3.zero
+                    setSprint(false, true)
+                    pcall(function() hum:Move(Vector3.zero, false) end)
+                    K.state.travelInfo = "ติดขัด: หยุดเช็กเส้นทาง..."
+                    local pauseEnd = os.clock() + (0.45 + math.random() * 0.40)
+                    while K.running and not K.panicTriggered and K.state.enabled and K.IsAlive() and os.clock() < pauseEnd do
+                        RunService.Heartbeat:Wait()
+                    end
+                    if not (K.running and not K.panicTriggered and K.state.enabled and K.IsAlive()) then break end
+
                     stuckCount = stuckCount + 1
                     lastSteerAt = 0
                     cachedMoveDir = nil
-                    if (nowStuckCheck - recomputeAt) > 0.85 then
-                        recomputeAt = nowStuckCheck
-                        refreshLosFilter()
-                        computeWaypoints()
+                    if hum.SeatPart ~= nil and K.CleanExitAndResetControls then
+                        K.CleanExitAndResetControls(hum.SeatPart:FindFirstAncestorOfClass("Model"), hum)
+                    elseif K.FindVehicleAboveOrBlocking and K.FindVehicleAboveOrBlocking(hrp.Position, 0.5) and K.UnstickFromUnderVehicle then
+                        K.UnstickFromUnderVehicle(nil, { requireEnabled = true })
                     end
-                    if stuckCount >= 2 then
-                        if hum.SeatPart ~= nil and K.CleanExitAndResetControls then
-                            K.CleanExitAndResetControls(hum.SeatPart:FindFirstAncestorOfClass("Model"), hum)
-                            refreshLosFilter()
-                            computeWaypoints()
-                            stuckCount = 0
-                            stuckSince = nowStuckCheck
-                            lastPos = hrp.Position
-                        elseif K.FindVehicleAboveOrBlocking and K.FindVehicleAboveOrBlocking(hrp.Position, 0.5) and K.UnstickFromUnderVehicle then
-                            if K.UnstickFromUnderVehicle(nil, { requireEnabled = true }) then
-                                refreshLosFilter()
-                                computeWaypoints()
-                                stuckCount = 0
-                                stuckSince = nowStuckCheck
-                                lastPos = hrp.Position
-                            end
-                        else
-                            if (nowStuckCheck - lastSteerFlipAt) > 1.6 then
-                                steerSign = (steerSign ~= 0) and -steerSign or 1
-                                lastSteerFlipAt = nowStuckCheck
-                            end
-                            if not hasValidPath then
-                                local esc = findOpenEscapeDir(hrp.Position)
-                                if esc then
-                                    escapeDir = esc
-                                    escapeUntil = nowStuckCheck + 0.40
-                                end
-                            else
-                                pcall(function() hum.Jump = true end)
-                            end
-                        end
+                    refreshLosFilter()
+                    computeWaypoints()
+                    if (nowStuckCheck - lastSteerFlipAt) > 1.6 then
+                        steerSign = (steerSign ~= 0) and -steerSign or 1
+                        lastSteerFlipAt = os.clock()
                     end
-                    stuckSince = nowStuckCheck
+                    local esc = findOpenEscapeDir(hrp.Position)
+                    if esc then
+                        escapeDir = esc
+                        escapeUntil = os.clock() + (0.65 + math.random() * 0.35)
+                    end
+                    setSprint(true, true)
+                    stuckSince = os.clock()
+                    progressAnchorPos = hrp.Position
+                    progressAnchorAt = os.clock()
+                    lastPos = hrp.Position
                 end
             else
                 stuckSince = nil
@@ -10984,9 +10444,9 @@ do
 
             local triedSpots = { hrp.Position }
             for _ = 1, 3 do
-                if isGardenBlocked() then return false end
-                hrp = LocalPlayer.Character and LocalPlayer:FindFirstChild("HumanoidRootPart")
-                if not hrp then return false end
+                if isGardenBlocked() then K.garden.retryAfter = os.clock() + 2.5; return false end
+                hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+                if not hrp then K.garden.retryAfter = os.clock() + 2.5; return false end
                 K.state.phase = "GARDEN_FILL"
                 K.state.travelInfo = "กำลังคำนวณจุดตักน้ำริมชายหาด..."
                 local seaSpot = findNearestSeaRefillSpot(hrp.Position, triedSpots)
@@ -10996,14 +10456,14 @@ do
                 if (hrp.Position - seaSpot).Magnitude > 2.2 then
                     K.WalkAndSprintTo(seaSpot, 2.0, { allowShore = true })
                 end
-                if isGardenBlocked() then return false end
-                hrp = LocalPlayer.Character and LocalPlayer:FindFirstChild("HumanoidRootPart")
+                if isGardenBlocked() then K.garden.retryAfter = os.clock() + 2.5; return false end
+                hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
                 local humNow = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
                 if hrp and humNow and (Vector2.new(hrp.Position.X - seaSpot.X, hrp.Position.Z - seaSpot.Z).Magnitude > 2.5 or not isCloseToWaterEdge(hrp.Position)) then
                     humNow:MoveTo(seaSpot)
                     local nudgeEnd = os.clock() + 2.2
                     while os.clock() < nudgeEnd and not isGardenBlocked() do
-                        hrp = LocalPlayer.Character and LocalPlayer:FindFirstChild("HumanoidRootPart")
+                        hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
                         if not hrp or (Vector2.new(hrp.Position.X - seaSpot.X, hrp.Position.Z - seaSpot.Z).Magnitude <= 2.2 and isCloseToWaterEdge(hrp.Position)) then
                             break
                         end
@@ -11011,8 +10471,8 @@ do
                     end
                     humNow:Move(Vector3.zero)
                 end
-                if isGardenBlocked() then return false end
-                hrp = LocalPlayer.Character and LocalPlayer:FindFirstChild("HumanoidRootPart")
+                if isGardenBlocked() then K.garden.retryAfter = os.clock() + 2.5; return false end
+                hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
                 if hrp and hrp.Position.Y < 632.0 and GardenRules.sea(hrp.Position) then
                     K.state.travelInfo = "กำลังตักน้ำใส่ถัง..."
                     local okFill = performGardenAction("fill", nil, (GardenRules.duration and GardenRules.duration.fill) or 2)
@@ -11119,7 +10579,14 @@ do
                         K.state.phase = "GARDEN_RESTORE"
                         K.state.travelInfo = "กำลังวางแปลงแครอทคืน..."
                         if walkNear(spot, 8.6) then
-                            performGardenAction("restore", { pos = spot, id = pid }, (GardenRules.duration and GardenRules.duration.restore) or 1, spot)
+                            local okRestore = performGardenAction("restore", { pos = spot, id = pid }, (GardenRules.duration and GardenRules.duration.restore) or 1, spot)
+                            if not okRestore then
+                                K.garden.retryAfter = os.clock() + 3.0
+                                break
+                            end
+                        else
+                            K.garden.retryAfter = os.clock() + 3.0
+                            break
                         end
                     end
                     for _ = 1, math.max(0, maxNewPlants) do
@@ -13418,185 +12885,23 @@ task.spawn(function()
     end
 end)
 
--- Auto Claim Starter Bag Rewards (NewPlayerChest -> ONLY Picco & SAIMAI 10F GT3)
-do
-    local starterBagBusy = false
-    local STARTER_CAR_KEYS = {
-        { id = "CarStarterPerm", label = "Picco" },
-        { id = "CarSupercar7d", label = "SAIMAI 10F GT3" },
-    }
-
-    local function isStarterBagTerminalMsg(msg)
-        if type(msg) ~= "string" or msg == "" then return false end
-        local lower = msg:lower()
-        return msg:find("แล้ว", 1, true) ~= nil
-            or msg:find("ไม่มี", 1, true) ~= nil
-            or msg:find("ปลดล็อก", 1, true) ~= nil
-            or lower:find("already", 1, true) ~= nil
-            or lower:find("owned", 1, true) ~= nil
-    end
-
-    local function useSkinItemVerified(itemId, displayLabel)
-        local initialCount = K.CountItem(itemId)
-        if initialCount <= 0 then
-            return false, "not_in_bag"
-        end
-        local remote = UseSkinItem
-        if not (remote and remote:IsA("RemoteFunction")) then
-            local rr = ReplicatedStorage:FindFirstChild("RainbowRemotes")
-            remote = rr and rr:FindFirstChild("UseSkinItem")
-        end
-        if not (remote and remote:IsA("RemoteFunction")) then
-            return false, "no_use_skin_remote"
-        end
-
-        local lastMsg = ""
-        local terminalErr = false
-        local okUse = false
-        local okRetry, reason = K.RetryUntil({
-            name = "UseSkinItem:" .. tostring(itemId),
-            maxAttempts = 4,
-            interval = 0.45,
-            maxInterval = 1.8,
-            requireEnabled = false,
-            requireAlive = false,
-            silentError = true,
-            gateKey = "UseSkinItem_" .. tostring(itemId),
-            rateLimitWait = 1.2,
-            verifyGoal = function()
-                if okUse then return true end
-                return K.CountItem(itemId) < initialCount
-            end,
-            action = function()
-                return safeInvoke(remote, 6, itemId)
-            end,
-            verify = function(okCall, res)
-                if okCall and type(res) == "table" and res.ok == true then
-                    okUse = true
-                    return true
-                end
-                if K.CountItem(itemId) < initialCount then
-                    okUse = true
-                    return true
-                end
-                local msg = type(res) == "table" and tostring(res.msg or res.error or "") or tostring(res or "")
-                lastMsg = msg
-                if isStarterBagTerminalMsg(msg) then
-                    terminalErr = true
-                    return false, "fatal"
-                end
-                return false, (msg ~= "" and msg or "invoke_failed")
-            end,
-        })
-
-        if okUse or K.CountItem(itemId) < initialCount then
-            K.Notify("Auto Bag Reward", "กดรับ " .. tostring(displayLabel) .. " สำเร็จ!")
-            return true, "claimed"
-        end
-        if terminalErr then
-            return false, lastMsg ~= "" and lastMsg or "terminal_skip"
-        end
-        return okRetry, reason or lastMsg
-    end
-
-    function K.ClaimStarterBagRewards()
-        if not K.running or K.panicTriggered then return false, "stopped" end
-        local cfg = getCfg()
-        if cfg.Auto_Claim_Starter_Cars == false then return false, "disabled" end
-        if starterBagBusy then return false, "busy" end
-
-        starterBagBusy = true
-        local summary = {
-            chestOpened = false,
-            claimedCars = {},
-            skipped = {},
-        }
-
-        local okRun, errRun = pcall(function()
-            if not LocalPlayer:FindFirstChild("PlayerData") then
-                local waitUntil = os.clock() + 5
-                while K.running and not K.panicTriggered and not LocalPlayer:FindFirstChild("PlayerData") and os.clock() < waitUntil do
-                    task.wait(0.1)
-                end
-            end
-
-            -- Step 1: Open NewPlayerChest (กล่องผู้เล่นใหม่) if available
-            if K.CountItem("NewPlayerChest") > 0 then
-                local chestOk = useSkinItemVerified("NewPlayerChest", "กล่องผู้เล่นใหม่")
-                summary.chestOpened = chestOk == true
-                if summary.chestOpened then
-                    local grantDeadline = os.clock() + 2.5
-                    while K.running and not K.panicTriggered and os.clock() < grantDeadline do
-                        if K.CountItem("CarStarterPerm") > 0 or K.CountItem("CarSupercar7d") > 0 then
-                            break
-                        end
-                        task.wait(0.1)
-                    end
-                end
-            end
-
-            -- Step 2: Claim ONLY Picco (CarStarterPerm) & 10F GT3 (CarSupercar7d)
-            for _, entry in ipairs(STARTER_CAR_KEYS) do
-                if not K.running or K.panicTriggered then break end
-                if K.CountItem(entry.id) > 0 then
-                    local okCar, carRes = useSkinItemVerified(entry.id, entry.label)
-                    if okCar then
-                        table.insert(summary.claimedCars, entry.id)
-                    else
-                        summary.skipped[entry.id] = tostring(carRes)
-                    end
-                end
-            end
-
-            if #summary.claimedCars > 0 then
-                local keyDeadline = os.clock() + 1.5
-                while K.running and not K.panicTriggered and os.clock() < keyDeadline do
-                    local rawKeys = tostring(LocalPlayer:GetAttribute("SaimaiCarKeys") or "[]")
-                    if rawKeys ~= "[]" and rawKeys ~= "" then
-                        break
-                    end
-                    task.wait(0.1)
-                end
-                K.state.impoundSynced = false
-            end
-        end)
-
-        starterBagBusy = false
-        if not okRun then
-            return false, tostring(errRun)
-        end
-        return (summary.chestOpened or #summary.claimedCars > 0), summary
-    end
-end
-
 -- Startup Sequence (Step 3 -> Auto-Start Step 4)
 task.spawn(function()
-    task.wait(1.5)
-    if not K.running or K.panicTriggered then return end
-
-    -- 0) Apply Auto Settings & Claim NewPlayerChest + Picco / 10F GT3 first
-    if K.running and not K.panicTriggered then
-        pcall(K.ApplyAutoSettings, true)
-    end
-    if K.running and not K.panicTriggered then
-        pcall(K.ClaimStarterBagRewards)
-    end
+    if not K.JitterWait(5.0, 8.0, false) then return end
 
     -- 1) Dress first if possible
     pcall(K.RunAutoAvatar, false, false)
+    if not K.JitterWait(1.0, 1.5, false) then return end
 
     -- 2) Claim Daily & Online rewards, then re-check Avatar if rewards gave enough money
-    if K.running and not K.panicTriggered then
-        pcall(K.TryRewardsOnce)
-        if K.running and not K.panicTriggered then
-            pcall(K.RunAutoAvatar, false, false)
-        end
-    end
+    pcall(K.TryRewardsOnce)
+    if not K.JitterWait(1.0, 1.5, false) then return end
+    pcall(K.RunAutoAvatar, false, false)
+    if not K.JitterWait(1.0, 1.5, false) then return end
 
     -- 3) Check Auto Transfer
-    if K.running and not K.panicTriggered then
-        pcall(K.TryTransferOnce)
-    end
+    pcall(K.TryTransferOnce)
+    if not K.JitterWait(1.0, 1.5, false) then return end
 
     -- 4) Auto-start Auto Farm immediately after Startup Sequence
     if K.running and not K.panicTriggered then
@@ -13626,8 +12931,6 @@ local apiTable = {
     VendingBuyCart = K.VendingBuyCart,
     CloseVendingUI = K.CloseVendingUI,
     RefreshCoords = K.RefreshCoords,
-    ApplyAutoSettings = K.ApplyAutoSettings,
-    ClaimStarterBagRewards = K.ClaimStarterBagRewards,
     UncrouchIfNeeded = K.UncrouchIfNeeded,
     IsPlayerCrouching = K.IsPlayerCrouching,
     RunAutoAvatar = function(force) return K.RunAutoAvatar(force, false) end,
