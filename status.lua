@@ -8532,11 +8532,19 @@ do
 
     local function refreshGardenState(force)
         if not (GardenRequest and GardenRules) then return nil end
-        if not force and K.garden.state and (os.clock() - K.garden.lastStateAt) < 12 then
-            return K.garden.state
+        local age = os.clock() - (K.garden.lastStateAt or 0)
+        if force ~= "now" then
+            if K.garden.state and age < (force and 0.45 or 12) then
+                return K.garden.state
+            end
         end
         for _ = 1, 2 do
+            local sinceReq = os.clock() - (K.garden.lastStateReqAt or 0)
+            if sinceReq < 0.25 then
+                waitGardenPulse(0.25 - sinceReq)
+            end
             local prevAt = K.garden.lastStateAt
+            K.garden.lastStateReqAt = os.clock()
             sendGarden("state", nil)
             local deadline = os.clock() + 1.4
             while K.running and not K.panicTriggered and K.garden.lastStateAt == prevAt and os.clock() < deadline do
@@ -9188,6 +9196,7 @@ do
             sendGarden(action, arg)
 
             local startWait = os.clock() + 1.6
+            local stateAtBefore = K.garden.lastStateAt or 0
             while not K.garden.job and os.clock() < startWait do
                 if isGardenBlocked() then return false, "blocked" end
                 if K.garden.lastMsg ~= "" then break end
@@ -9210,22 +9219,30 @@ do
                     waitGardenPulse(sliceWait)
                 end
                 K.garden.job = nil
+                -- Wait briefly for the server's post-job "state" event (updated can / plots) before continuing
+                if (K.garden.lastStateAt or 0) <= stateAtBefore then
+                    local stWaitEnd = os.clock() + 0.25
+                    while (K.garden.lastStateAt or 0) <= stateAtBefore and os.clock() < stWaitEnd and not isGardenBlocked() do
+                        waitGardenPulse(math.min(0.08, math.max(0.02, stWaitEnd - os.clock())))
+                    end
+                end
                 K.state.lastProgressAt = os.clock()
+                K.state.lastError = ""
                 return true, "done"
             end
 
             lastReason = (K.garden.lastMsg ~= "" and K.garden.lastMsg) or "no_job"
-            -- Non-retryable full-bag / limit messages return immediately so caller can clear bag or handle
-            if lastReason:find("กระเป๋าเต็ม", 1, true) or lastReason:find("ครบ", 1, true) or lastReason:find("ไม่พอ", 1, true) then
+            -- Non-retryable full-bag / limit / empty-can messages return immediately so caller can handle
+            if lastReason:find("กระเป๋าเต็ม", 1, true) or lastReason:find("ครบ", 1, true) or lastReason:find("ไม่พอ", 1, true) or (action == "water" and (lastReason:find("น้ำหมด", 1, true) or lastReason:find("ไม่มีน้ำ", 1, true))) then
                 return false, lastReason
             end
             if attempt < 3 then
-                if lastReason:find("เร็ว", 1, true) or lastReason:find("ช้าลง", 1, true) then
-                    task.wait(0.26)
+                if lastReason:find("เร็ว", 1, true) or lastReason:find("ช้าลง", 1, true) or lastReason:find("รอสักครู่", 1, true) then
+                    task.wait(0.75 + 0.25 * attempt)
                 elseif (lastReason:find("ไกล", 1, true) or lastReason:find("ใกล้", 1, true)) and typeof(targetPos) == "Vector3" then
                     K.WalkAndSprintTo(targetPos, 4.2, { allowShore = true, isGarden = true })
                 else
-                    task.wait(0.10)
+                    task.wait(0.18)
                 end
             end
         end
@@ -10067,7 +10084,7 @@ do
         if d.age >= totalAge then return 0, "harvest" end
         if GardenRules.canWater(d) and canDoWater then return 0, "water" end
         if d.n > 0 and not d.fed and ferts >= 1 then return 0, "feed" end
-        if d.n <= 0 then return 0, "water" end
+        if d.n <= 0 then return (canDoWater and 0 or math.huge), "water" end
         local cap = math.min(totalAge, d.n * dose)
         return math.max(0, cap - d.age), "grow"
     end
@@ -10141,11 +10158,12 @@ do
             return K.WalkAndSprintTo(targetPos, rUse, { allowShore = true, isGarden = true })
         end
 
-        local function isCloseToWaterEdge(pos)
+        local function isCloseToWaterEdge(pos, maxDistOverride)
             if typeof(pos) ~= "Vector3" or pos.Y >= 632.0 then return false end
             local wPos = (GardenRules.sea(pos))
             if typeof(wPos) ~= "Vector3" then return false end
-            return Vector2.new(pos.X - wPos.X, pos.Z - wPos.Z).Magnitude <= 5.5
+            local scoopCap = maxDistOverride or math.max(5.5, (tonumber(GardenRules.scoopRadius) or 9) - 1.2)
+            return Vector2.new(pos.X - wPos.X, pos.Z - wPos.Z).Magnitude <= scoopCap
         end
 
         local canCap = (GardenRules and tonumber(GardenRules.capacity)) or 6
@@ -10158,11 +10176,11 @@ do
             if K.CountItem("GardenCan") < 1 then return false end
             local hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
             if not hrp then return false end
+            K.state.phase = "GARDEN_FILL"
             if isCloseToWaterEdge(hrp.Position) then
-                K.state.phase = "GARDEN_FILL"
                 K.state.travelInfo = "กำลังตักน้ำใส่ถัง..."
                 local okNow = performGardenAction("fill", nil, (GardenRules.duration and GardenRules.duration.fill) or 2)
-                st = refreshGardenState(true) or st
+                st = refreshGardenState("now") or st
                 local nowAmt = tonumber(st.can) or 0
                 if (okNow and nowAmt >= needTarget) or (not forceFill and nowAmt >= 1) or nowAmt >= canCap then
                     return true
@@ -10172,7 +10190,7 @@ do
             local triedSpots = { hrp.Position }
             for _ = 1, 3 do
                 if isGardenBlocked() then return false end
-                hrp = LocalPlayer.Character and LocalPlayer:FindFirstChild("HumanoidRootPart")
+                hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
                 if not hrp then return false end
                 K.state.phase = "GARDEN_FILL"
                 K.state.travelInfo = "กำลังคำนวณจุดตักน้ำริมชายหาด..."
@@ -10184,14 +10202,14 @@ do
                     K.WalkAndSprintTo(seaSpot, 2.0, { allowShore = true, isGarden = true })
                 end
                 if isGardenBlocked() then return false end
-                hrp = LocalPlayer.Character and LocalPlayer:FindFirstChild("HumanoidRootPart")
+                hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
                 local humNow = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
-                if hrp and humNow and (Vector2.new(hrp.Position.X - seaSpot.X, hrp.Position.Z - seaSpot.Z).Magnitude > 2.5 or not isCloseToWaterEdge(hrp.Position)) then
+                if hrp and humNow and (not isCloseToWaterEdge(hrp.Position)) then
                     humNow:MoveTo(seaSpot)
                     local nudgeEnd = os.clock() + 2.2
                     while os.clock() < nudgeEnd and not isGardenBlocked() do
-                        hrp = LocalPlayer.Character and LocalPlayer:FindFirstChild("HumanoidRootPart")
-                        if not hrp or (Vector2.new(hrp.Position.X - seaSpot.X, hrp.Position.Z - seaSpot.Z).Magnitude <= 2.2 and isCloseToWaterEdge(hrp.Position)) then
+                        hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+                        if not hrp or isCloseToWaterEdge(hrp.Position) then
                             break
                         end
                         task.wait(0.08)
@@ -10199,19 +10217,32 @@ do
                     humNow:Move(Vector3.zero)
                 end
                 if isGardenBlocked() then return false end
-                hrp = LocalPlayer.Character and LocalPlayer:FindFirstChild("HumanoidRootPart")
+                hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
                 if hrp and hrp.Position.Y < 632.0 and GardenRules.sea(hrp.Position) then
                     K.state.travelInfo = "กำลังตักน้ำใส่ถัง..."
                     local okFill = performGardenAction("fill", nil, (GardenRules.duration and GardenRules.duration.fill) or 2)
-                    st = refreshGardenState(true) or st
+                    st = refreshGardenState("now") or st
                     local nowAmt = tonumber(st.can) or 0
-                    if (okFill and nowAmt >= 1) or nowAmt >= 1 then
+                    if (okFill and nowAmt >= needTarget) or (not forceFill and nowAmt >= 1) or nowAmt >= canCap then
                         return true
                     end
                 end
             end
 
-            K.garden.retryAfter = os.clock() + 2.5
+            -- Fallback: if already standing within server sea() range (e.g. scoopRadius edge) try direct fill before backing off
+            hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+            if hrp and not isGardenBlocked() and hrp.Position.Y < 632.0 and GardenRules.sea(hrp.Position) then
+                K.state.phase = "GARDEN_FILL"
+                K.state.travelInfo = "กำลังตักน้ำใส่ถัง..."
+                local okFallback = performGardenAction("fill", nil, (GardenRules.duration and GardenRules.duration.fill) or 2)
+                st = refreshGardenState("now") or st
+                local nowAmt = tonumber(st.can) or 0
+                if (okFallback and nowAmt >= 1) or nowAmt >= 1 then
+                    return true
+                end
+            end
+
+            K.garden.retryAfter = os.clock() + 3.0
             if K.garden.lastMsg ~= "" then
                 K.state.lastError = "ตักน้ำไม่สำเร็จ: " .. tostring(K.garden.lastMsg)
             end
@@ -10344,18 +10375,23 @@ do
             if not hrp then return false end
             return (a.pos - hrp.Position).Magnitude < (b.pos - hrp.Position).Magnitude
         end)
+        local fillFailedThisCycle = false
         for _, d in ipairs(livePlots) do
             if isGardenBlocked() then return false end
-            if GardenRules.canWater(d) then
-                if not ensureWaterInCan() then break end
-                K.state.phase = "GARDEN_WATER"
-                K.state.travelInfo = "กำลังเดินไปรดน้ำแครอท..."
-                if walkNear(d.pos, 8.6) then
-                    K.state.travelInfo = "กำลังรดน้ำแครอท..."
-                    local okW = performGardenAction("water", d.model.Name, (GardenRules.duration and GardenRules.duration.water) or 3, d.pos)
-                    if okW then
-                        d.n = d.n + 1
-                        st = refreshGardenState(false) or st
+            if GardenRules.canWater(d) and not fillFailedThisCycle then
+                if not ensureWaterInCan() then
+                    fillFailedThisCycle = true
+                    K.garden.retryAfter = math.max(K.garden.retryAfter or 0, os.clock() + 3.0)
+                else
+                    K.state.phase = "GARDEN_WATER"
+                    K.state.travelInfo = "กำลังเดินไปรดน้ำแครอท..."
+                    if walkNear(d.pos, 8.6) then
+                        K.state.travelInfo = "กำลังรดน้ำแครอท..."
+                        local okW = performGardenAction("water", d.model.Name, (GardenRules.duration and GardenRules.duration.water) or 3, d.pos)
+                        if okW then
+                            d.n = d.n + 1
+                            st = K.garden.state or refreshGardenState(false) or st
+                        end
                     end
                 end
             end
@@ -10374,9 +10410,9 @@ do
         local dose = GardenRules.dose or 120
         for _ = 1, 2 do
             if isGardenBlocked() then return false end
-            st = refreshGardenState(true) or st
+            st = refreshGardenState(false) or st
             livePlots = getOwnedLivePlots()
-            local canDoWater = ((tonumber(st.can) or 0) > 0 or K.CountItem("GardenCan") >= 1)
+            local canDoWater = (not fillFailedThisCycle) and ((tonumber(st.can) or 0) > 0 or K.CountItem("GardenCan") >= 1)
             local ferts = K.CountItem("GardenFertilizer")
             local minRem = math.huge
             local hasImmediate = false
@@ -10397,7 +10433,7 @@ do
                     K.TouchProgress()
                     waitGardenPulse(math.min(0.25, math.max(0.02, waitUntil - os.clock())))
                 end
-                st = refreshGardenState(true) or st
+                st = refreshGardenState("now") or st
                 livePlots = getOwnedLivePlots()
                 hasImmediate = true
             end
@@ -10418,7 +10454,7 @@ do
                     end
                 end
             end
-            st = refreshGardenState(true) or st
+            st = refreshGardenState(false) or st
             curPlotCount = type(st.plots) == "table" and #st.plots or 0
             local sweepNeed = math.min((GardenRules.limit or 6) - curPlotCount, K.CountItem("CarrotSeed"))
             if sweepNeed > 0 then
@@ -10443,13 +10479,18 @@ do
             livePlots = getOwnedLivePlots()
             for _, d in ipairs(livePlots) do
                 if isGardenBlocked() then return false end
-                if GardenRules.canWater(d) then
-                    if not ensureWaterInCan() then break end
+                if GardenRules.canWater(d) and not fillFailedThisCycle then
+                    if not ensureWaterInCan() then
+                        fillFailedThisCycle = true
+                        K.garden.retryAfter = math.max(K.garden.retryAfter or 0, os.clock() + 3.0)
+                        break
+                    end
                     if walkNear(d.pos, 8.6) then
                         K.state.phase = "GARDEN_WATER"
                         K.state.travelInfo = "กำลังรดน้ำแครอท..."
                         performGardenAction("water", d.model.Name, (GardenRules.duration and GardenRules.duration.water) or 3, d.pos)
                         d.n = d.n + 1
+                        st = K.garden.state or refreshGardenState(false) or st
                     end
                 end
                 if d.n > 0 and not d.fed and K.CountItem("GardenFertilizer") >= 1 and walkNear(d.pos, 8.6) then
@@ -10471,11 +10512,11 @@ do
             end
         end
         local aboutToWarpAway = isFishFull() or (K.CountItem("Balt") <= 2) or (K.CountItem("Carrot") >= math.max(1, carrotBagCap - 3))
-        if anyNeedsWaterFuture and not aboutToWarpAway and (tonumber(st.can) or 0) <= 2 and K.CountItem("GardenCan") >= 1 then
+        if not fillFailedThisCycle and anyNeedsWaterFuture and not aboutToWarpAway and (tonumber(st.can) or 0) <= 2 and K.CountItem("GardenCan") >= 1 then
             ensureWaterInCan(true)
         end
 
-        return true
+        return not fillFailedThisCycle
     end
 
     local eatLatchActive = false
