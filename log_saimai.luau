@@ -55,6 +55,8 @@ end
 local running = true
 local activeSock = nil
 local logQueue = {}
+local transferQueue = {}
+local seenTx = {}
 local MAX_QUEUE = 100
 local conns = {}
 
@@ -62,6 +64,91 @@ local conns = {}
 local cachedBank = nil
 local lastBankFetchAt = 0
 local bankFetchInFlight = false
+
+local function enqueueTransferOut(amount, target, txId)
+    local amt = math.floor(tonumber(amount) or 0)
+    if amt <= 0 then return end
+    local tgt = tostring(target or "-")
+    local idStr = txId and tostring(txId) or string.format("%d_%d_%s_%d", LocalPlayer.UserId, amt, tgt, math.floor(os.time() / 2))
+    if seenTx[idStr] then return end
+    seenTx[idStr] = true
+    if #transferQueue >= MAX_QUEUE then
+        table.remove(transferQueue, 1)
+    end
+    table.insert(transferQueue, {
+        type = "transfer_out",
+        id = tostring(LocalPlayer.UserId),
+        name = LocalPlayer.Name,
+        target = tgt,
+        amount = amt,
+        txId = idStr,
+        ts = os.time() * 1000,
+    })
+end
+
+local function isTransferSuccessResult(res)
+    if res == true then return true end
+    if type(res) == "table" then
+        if res.ok == false or res.success == false then return false end
+        if res.error ~= nil or res.err ~= nil then return false end
+        if res.ok == true or res.success == true or type(res.bank) == "number" or type(res.view) == "table" then
+            return true
+        end
+    end
+    return false
+end
+
+local function extractTransferArgs(...)
+    local argc = select("#", ...)
+    if argc == 0 then return nil end
+    local a1, a2, a3 = ...
+    if type(a1) == "table" then
+        local act = tostring(a1.action or a1.type or a1.cmd or ""):lower()
+        if act:find("transfer") or act == "send" or act == "pay" then
+            local amt = tonumber(a1.amount or a1.value or a1.money)
+            local tgt = a1.target or a1.to or a1.recipient or a1.userId or a1.account or "-"
+            return amt, tgt
+        end
+        return nil
+    end
+    local act = tostring(a1 or ""):lower()
+    if act:find("transfer") or act == "send" or act == "pay" then
+        if type(a2) == "table" then
+            local amt = tonumber(a2.amount or a2.value or a2.money)
+            local tgt = a2.target or a2.to or a2.recipient or a2.userId or a2.account or "-"
+            return amt, tgt
+        end
+        local amt = tonumber(a3) or tonumber(a2)
+        local tgt = (tonumber(a3) ~= nil and a2) or a3 or "-"
+        return amt, tgt
+    end
+    return nil
+end
+
+local function installBankTransferHook()
+    local pr = ReplicatedStorage:FindFirstChild("PhoneRemotes")
+    local br = pr and pr:FindFirstChild("BankRequest")
+    if not br or not br:IsA("RemoteFunction") then return end
+
+    if type(hookmetamethod) == "function" and type(getnamecallmethod) == "function" and not _env._DuckX_BankNamecallHooked then
+        _env._DuckX_BankNamecallHooked = true
+        local oldNamecall
+        oldNamecall = hookmetamethod(game, "__namecall", function(self, ...)
+            local method = getnamecallmethod()
+            if running and self == br and method == "InvokeServer" then
+                local amt, tgt = extractTransferArgs(...)
+                local res = oldNamecall(self, ...)
+                if amt and amt > 0 and isTransferSuccessResult(res) then
+                    local txId = (type(res) == "table" and (res.txId or res.id)) or nil
+                    enqueueTransferOut(amt, tgt, txId)
+                end
+                return res
+            end
+            return oldNamecall(self, ...)
+        end)
+    end
+end
+task.spawn(installBankTransferHook)
 
 local function hookBankEvent()
     local pr = ReplicatedStorage:FindFirstChild("PhoneRemotes")
@@ -73,6 +160,23 @@ local function hookBankEvent()
                     cachedBank = math.floor(payload.bank)
                 elseif type(payload.view) == "table" and type(payload.view.bank) == "number" then
                     cachedBank = math.floor(payload.view.bank)
+                end
+
+                local evType = tostring(payload.type or payload.action or payload.kind or ""):lower()
+                if evType:find("transfer") and tonumber(payload.amount) and tonumber(payload.amount) > 0 then
+                    local dir = tostring(payload.direction or payload.dir or "out"):lower()
+                    if dir ~= "in" and dir ~= "receive" then
+                        enqueueTransferOut(payload.amount, payload.target or payload.to or "-", payload.txId or payload.id)
+                    end
+                elseif type(payload.tx) == "table" then
+                    local tx = payload.tx
+                    local txType = tostring(tx.type or tx.action or ""):lower()
+                    if txType:find("transfer") and tonumber(tx.amount) and tonumber(tx.amount) > 0 then
+                        local dir = tostring(tx.direction or tx.dir or "out"):lower()
+                        if dir ~= "in" and dir ~= "receive" then
+                            enqueueTransferOut(tx.amount, tx.target or tx.to or "-", tx.txId or tx.id)
+                        end
+                    end
                 end
             end
         end))
@@ -275,6 +379,16 @@ task.spawn(function()
                     end
                     lastSig = sig
                     lastSentAt = now
+                end
+
+                if #transferQueue > 0 then
+                    local tBatch = transferQueue
+                    transferQueue = {}
+                    for _, tx in ipairs(tBatch) do
+                        if not sendJson(sock, tx) then
+                            break
+                        end
+                    end
                 end
 
                 if #logQueue > 0 then
